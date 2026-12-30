@@ -328,30 +328,45 @@ private:
         }
 
         const bool is_rgbOrder = frame.format == PixelFormat::Rgb8;
-        for (int y = 0; y < output_height; ++y) {
-            const int source_y = std::min(
-                frame.height - 1,
-                static_cast<int>((static_cast<std::int64_t>(y) * frame.height) / output_height));
-            const auto* row = bytes + static_cast<std::size_t>(source_y) * frame.stride;
-            for (int x = 0; x < output_width; ++x) {
-                const int source_x = std::min(
-                    frame.width - 1,
-                    static_cast<int>((static_cast<std::int64_t>(x) * frame.width) / output_width));
-                const auto* pixel = row + static_cast<std::size_t>(source_x) * channels;
-                std::uint8_t red = 0;
-                std::uint8_t green = pixel[1];
-                std::uint8_t blue = 0;
-                if (is_rgbOrder) {
-                    red = pixel[0];
-                    blue = pixel[2];
-                } else {
-                    blue = pixel[0];
-                    red = pixel[2];
+        x_byte_offsets_.resize(static_cast<std::size_t>(output_width));
+        for (int x = 0; x < output_width; ++x) {
+            const int source_x = std::min(
+                frame.width - 1,
+                static_cast<int>((static_cast<std::int64_t>(x) * frame.width) / output_width));
+            x_byte_offsets_[static_cast<std::size_t>(x)] =
+                static_cast<std::size_t>(source_x) * static_cast<std::size_t>(channels);
+        }
+        float* r_plane = input_tensor_.data();
+        float* g_plane = r_plane + plane;
+        float* b_plane = g_plane + plane;
+        const std::size_t* x_offsets = x_byte_offsets_.data();
+        if (is_rgbOrder) {
+            for (int y = 0; y < output_height; ++y) {
+                const int source_y = std::min(
+                    frame.height - 1,
+                    static_cast<int>((static_cast<std::int64_t>(y) * frame.height) / output_height));
+                const auto* row = bytes + static_cast<std::size_t>(source_y) * frame.stride;
+                const std::size_t row_base = static_cast<std::size_t>(y) * output_width;
+                for (int x = 0; x < output_width; ++x) {
+                    const auto* pixel = row + x_offsets[x];
+                    r_plane[row_base + x] = static_cast<float>(pixel[0]) * kInv255;
+                    g_plane[row_base + x] = static_cast<float>(pixel[1]) * kInv255;
+                    b_plane[row_base + x] = static_cast<float>(pixel[2]) * kInv255;
                 }
-                const std::size_t index = static_cast<std::size_t>(y) * output_width + x;
-                input_tensor_[index] = static_cast<float>(red) * kInv255;
-                input_tensor_[plane + index] = static_cast<float>(green) * kInv255;
-                input_tensor_[2 * plane + index] = static_cast<float>(blue) * kInv255;
+            }
+        } else {
+            for (int y = 0; y < output_height; ++y) {
+                const int source_y = std::min(
+                    frame.height - 1,
+                    static_cast<int>((static_cast<std::int64_t>(y) * frame.height) / output_height));
+                const auto* row = bytes + static_cast<std::size_t>(source_y) * frame.stride;
+                const std::size_t row_base = static_cast<std::size_t>(y) * output_width;
+                for (int x = 0; x < output_width; ++x) {
+                    const auto* pixel = row + x_offsets[x];
+                    b_plane[row_base + x] = static_cast<float>(pixel[0]) * kInv255;
+                    g_plane[row_base + x] = static_cast<float>(pixel[1]) * kInv255;
+                    r_plane[row_base + x] = static_cast<float>(pixel[2]) * kInv255;
+                }
             }
         }
     }
@@ -393,6 +408,7 @@ private:
     OrtMemoryInfo* memory_info_ = nullptr;
     bool dml_enabled_ = false;
     std::vector<float> input_tensor_;
+    std::vector<std::size_t> x_byte_offsets_;
 };
 
 } // namespace

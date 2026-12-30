@@ -155,11 +155,22 @@ double EquipmentDetector::thresholdFor(const std::string& key) {
 bool EquipmentDetector::setEnabled(bool enabled, Callback cb) {
     std::lock_guard lifecycle_lock(lifecycle_mutex_);
     if (cb) { std::lock_guard lock(mutex_); callback_ = std::move(cb); }
+    if (!enabled) {
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = true;
+        }
+        wake_cv_.notify_all();
+    } else if (!worker_.enabled()) {
+        std::lock_guard lock(mutex_);
+        stopping_ = false;
+    }
     std::uint64_t reset_session = 0;
     const bool result = worker_.setEnabled(enabled, [this] { run(); }, [&] {
         active_ = false;
         reset_session = ++session_id_;
         scan_requested_ = false;
+        urgent_scan_ = false;
         std::lock_guard lock(mutex_);
         confirming_until_time_ = 0.0;
         consecutive_no_numbers_ = 0;
@@ -215,12 +226,9 @@ bool EquipmentDetector::detectWeaponNumber(IFrameCapture& capture, int slot, con
     }
     cv::Mat bgr = capture.grabBgr(*rect);
     if (bgr.empty()) throw std::runtime_error("Equipment number capture unavailable");
-    cv::Mat resized;
+    thread_local cv::Mat resized, gray, res;
     cv::resize(bgr, resized, {32, 32});
-    bgr = resized;
-    cv::Mat gray;
-    cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-    cv::Mat res;
+    cv::cvtColor(resized, gray, cv::COLOR_BGR2GRAY);
     for (const auto& [_, tpl] : number_templates_) {
         if (tpl.rows > gray.rows || tpl.cols > gray.cols) {
             continue;
@@ -245,11 +253,9 @@ WeaponSlotInfo EquipmentDetector::detectWeapon(IFrameCapture& capture, int slot,
         {
             auto [w, h] = nameTargetSize(name_region, layout);
             if (w <= 0 || h <= 0) return info;
-            cv::Mat resized;
+            thread_local cv::Mat resized, gray;
             cv::resize(bgr, resized, {w, h});
-            bgr = resized;
-            cv::Mat gray;
-            cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+            cv::cvtColor(resized, gray, cv::COLOR_BGR2GRAY);
             auto [name, score] = TemplateMatcher::matchGray(gray, name_templates_);
             info.name_score = score;
             if (score >= thresholdFor("names")) {
@@ -270,10 +276,9 @@ WeaponSlotInfo EquipmentDetector::detectWeapon(IFrameCapture& capture, int slot,
         }
         cv::Mat bgr = capture.grabBgr(*rect);
         if (bgr.empty()) throw std::runtime_error("Equipment attachment capture unavailable");
-        cv::Mat resized;
-        cv::resize(bgr, resized, {50, 50});
-        bgr = resized;
-        return TemplateMatcher::matchMasked(bgr, templates);
+        thread_local cv::Mat part_resized;
+        cv::resize(bgr, part_resized, {50, 50});
+        return TemplateMatcher::matchMasked(part_resized, templates);
     };
 
     auto [scope, scope_score] = detectPart("scope", scope_templates_);
@@ -301,21 +306,28 @@ void EquipmentDetector::requestEquipmentConfirmation() {
         return;
     }
 
-    active_ = true;
-    ++session_id_;
-    scan_requested_ = true;
     {
         std::lock_guard lock(mutex_);
+        active_ = true;
+        ++session_id_;
+        scan_requested_ = true;
+        urgent_scan_ = true;
         confirming_until_time_ = nowSeconds() + 1.2;
         consecutive_no_numbers_ = 0;
     }
+    wake_cv_.notify_all();
     emitStatus("confirming");
 }
 
 void EquipmentDetector::requestScan() {
     // 鼠标左键松开等外部事件触发：只在装备栏激活期间强制扫一次。
     if (worker_.enabled() && active_) {
-        scan_requested_.store(true);
+        {
+            std::lock_guard lock(mutex_);
+            scan_requested_.store(true);
+            urgent_scan_.store(true);
+        }
+        wake_cv_.notify_all();
     }
 }
 
@@ -323,7 +335,22 @@ void EquipmentDetector::run() {
     std::unique_ptr<IFrameCapture> capture;
     Slot2CoWorker slot2_worker(*this);
     bool was_open = false;
-    while (!worker_.stopRequested()) {
+    while (!stopping_.load() && !worker_.stopRequested()) {
+        {
+            std::unique_lock lock(mutex_);
+            if (capture && !active_.load() && !stopping_.load() && !worker_.stopRequested()) {
+                was_open = false;
+                scan_requested_.store(false);
+                urgent_scan_.store(false);
+                wake_cv_.wait(lock, [this] {
+                    return stopping_.load() || worker_.stopRequested() || active_.load();
+                });
+            }
+            if (stopping_.load() || worker_.stopRequested()) {
+                break;
+            }
+            urgent_scan_.store(false);
+        }
         const double start = nowSeconds();
         worker_.guardedStep([&] {
             if (!capture) capture = capture_factory_();
@@ -345,6 +372,7 @@ void EquipmentDetector::run() {
             }
             const bool equipment_open = n1 || n2;
             const bool forced = scan_requested_.exchange(false);
+            urgent_scan_.store(false);
 
             if (equipment_open) {
                 double confirming_until = 0.0;
@@ -398,11 +426,16 @@ void EquipmentDetector::run() {
         }, [&] {
             capture.reset();
             scan_requested_ = true;
+            urgent_scan_.store(false);
             was_open = false;
             if (active_) emitStatus("confirming");
         });
-        if (worker_.stopRequested()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)));
+        std::unique_lock lock(mutex_);
+        if (stopping_.load() || worker_.stopRequested()) break;
+        if (capture && !active_.load()) continue;
+        wake_cv_.wait_for(lock, std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)), [this] {
+            return stopping_.load() || worker_.stopRequested() || urgent_scan_.load();
+        });
     }
 }
 

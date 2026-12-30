@@ -4,6 +4,7 @@
 #include "FrameCapture.hpp"
 #include "TemplateMatcher.hpp"
 
+#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include "WeaponSlotInfo.hpp"
@@ -84,10 +85,13 @@ private:
     mutable std::mutex lifecycle_mutex_;
     // 后台线程、回调和最近一次稳定识别结果。
     mutable std::mutex mutex_;
+    std::condition_variable wake_cv_;
+    std::atomic_bool stopping_{false};
     std::atomic_bool active_{false};
     std::atomic_uint64_t session_id_{0};
     // 外部请求强制扫描一次（Tab 打开、鼠标左键松开）。worker 线程消费后清零。
     std::atomic_bool scan_requested_{false};
+    std::atomic_bool urgent_scan_{false};
     FrameCaptureFactory capture_factory_;
     RecognitionThread worker_{"equipment-recognition"};
     Callback callback_;
