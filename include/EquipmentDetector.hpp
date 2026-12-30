@@ -62,7 +62,7 @@ private:
     void run();
 
     // 根据 region_scaling_settings 返回武器名称 ROI 的缩放目标尺寸。
-    std::pair<int, int> nameTargetSize(const std::string& region_key, const RegionLayout& layout) const;
+    std::pair<int, int> nameTargetSize(std::string_view region_key, const RegionLayout& layout) const;
 
     // 外部依赖只提供一致的区域及模板尺寸快照。
     IRegionLayoutSource& regions_;
@@ -71,7 +71,7 @@ private:
     int fps_ = 15;
 
     // 各类别模板匹配阈值。名称阈值和配件阈值分开，便于后续调参。
-    static double thresholdFor(const std::string& key);
+    static double thresholdFor(std::string_view key);
 
     // 装备栏模板缓存：武器名走灰度模板，配件走带 mask 的彩色模板，编号用于判断装备栏打开。
     std::unordered_map<std::string, std::vector<cv::Mat>> name_templates_;

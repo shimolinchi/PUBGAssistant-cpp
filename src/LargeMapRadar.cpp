@@ -231,14 +231,9 @@ void LargeMapRadar::workerLoop() {
 }
 
 DistanceMap LargeMapRadar::measuredDistance() const {
-    std::shared_ptr<const RegionLayout> layout;
-    DistanceMap result;
-    {
-        std::lock_guard lock(mutex_);
-        layout = published_layout_;
-        result = distances_;
-    }
-    return layout == regions_.layoutSnapshot() ? result : DistanceMap{};
+    const auto current_layout = regions_.layoutSnapshot();
+    std::lock_guard lock(mutex_);
+    return published_layout_ == current_layout ? distances_ : DistanceMap{};
 }
 
 bool LargeMapRadar::isBusy() const {

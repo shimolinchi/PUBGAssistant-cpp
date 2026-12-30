@@ -114,6 +114,7 @@ private:
 #endif
 
     std::vector<Hotkey> hotkeys_;
+    bool has_custom_intercept_ = false;
     std::mutex mutex_;
     std::atomic_bool running_{false};
 

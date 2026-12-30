@@ -49,10 +49,9 @@ void ElevationRadar::setMarkerColors(std::vector<MarkerColor> colors) {
 }
 
 ElevationMap ElevationRadar::measuredElevations() const {
-    std::shared_ptr<const RegionLayout> layout;
-    ElevationMap result;
-    { std::lock_guard lock(mutex_); layout = published_layout_; result = elevations_; }
-    return layout == regions_.layoutSnapshot() ? result : ElevationMap{};
+    const auto current_layout = regions_.layoutSnapshot();
+    std::lock_guard lock(mutex_);
+    return published_layout_ == current_layout ? elevations_ : ElevationMap{};
 }
 
 ElevationRadar::Match ElevationRadar::matchMarkerInMask(const cv::Mat& mask) const {

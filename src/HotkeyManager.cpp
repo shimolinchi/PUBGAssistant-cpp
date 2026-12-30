@@ -36,6 +36,7 @@ void HotkeyManager::addHotkey(std::string name, HotkeyCombo combo, Callback cb, 
     // 鼠标键无法被键盘钩子拦截，强制不拦截。
     hk.intercept = intercept && !hk.mouse;
     std::lock_guard lock(mutex_);
+    if (hk.intercept) has_custom_intercept_ = true;
     hotkeys_.push_back(std::move(hk));
 }
 
@@ -148,6 +149,7 @@ void HotkeyManager::clear() {
     stop();
     std::lock_guard lock(mutex_);
     hotkeys_.clear();
+    has_custom_intercept_ = false;
 }
 
 bool HotkeyManager::isMouseKey(int vk) const {
@@ -334,7 +336,20 @@ bool HotkeyManager::onPhysicalEvent(int vk, bool down) {
     bool intercept = isFunctionKey(vk) && !foregroundMatches(true);
     {
         std::lock_guard lock(mutex_);
-        const bool press_edge = down && !keyboard_.down(vk);
+        if (keyboard_.down(vk) == down) {
+            // Fast-path OS auto-repeat WM_KEYDOWN events on already-held keys:
+            // physical bitmask and combo states are unchanged, so skip atomic RMWs and combo scans.
+            if (has_custom_intercept_ && !intercept) {
+                for (const auto& hk : hotkeys_) {
+                    if (hk.intercept && (hk.combo.key == vk || hk.combo.key == norm)) {
+                        intercept = true;
+                        break;
+                    }
+                }
+            }
+            return intercept;
+        }
+        const bool press_edge = down;
         keyboard_.update(vk, down);
         syncPhysicalBitLocked(vk);
         if (norm != vk) {

@@ -60,17 +60,15 @@ void MinimapRadar::setMarkerColors(std::vector<MarkerColor> colors) {
 }
 
 std::vector<TargetPoint> MinimapRadar::latestTargets() const {
-    std::shared_ptr<const RegionLayout> layout;
-    std::vector<TargetPoint> result;
-    { std::lock_guard lock(mutex_); layout = published_layout_; result = latest_; }
-    return layout == regions_.layoutSnapshot() ? result : std::vector<TargetPoint>{};
+    const auto current_layout = regions_.layoutSnapshot();
+    std::lock_guard lock(mutex_);
+    return published_layout_ == current_layout ? latest_ : std::vector<TargetPoint>{};
 }
 
 DistanceMap MinimapRadar::measuredDistance() const {
-    std::shared_ptr<const RegionLayout> layout;
-    DistanceMap result;
-    { std::lock_guard lock(mutex_); layout = published_layout_; result = distances_; }
-    return layout == regions_.layoutSnapshot() ? result : DistanceMap{};
+    const auto current_layout = regions_.layoutSnapshot();
+    std::lock_guard lock(mutex_);
+    return published_layout_ == current_layout ? distances_ : DistanceMap{};
 }
 
 std::vector<TargetPoint> MinimapRadar::matchColorCandidates(const cv::Mat& mask, const MarkerColor& color, double threshold) {
@@ -142,6 +140,7 @@ void MinimapRadar::run() {
 
         if (colors_revision != last_colors_revision) { stable_targets_.clear(); stable_seen_times_.clear(); last_colors_revision = colors_revision; }
         std::vector<TargetPoint> found;
+        found.reserve(colors.size());
         DistanceMap distances;
         const double now = nowSeconds();
         const std::uint64_t config_rev = config_.revision();
@@ -155,28 +154,19 @@ void MinimapRadar::run() {
         const double threshold = cached_threshold;
         for (const auto& c : colors) {
             cv::inRange(hsv, c.lower_hsv, c.upper_hsv, mask);
-            auto candidates = matchColorCandidates(mask, c, threshold);
-            std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
-                return a.confidence > b.confidence;
-            });
-            std::vector<TargetPoint> nms;
-            for (auto item : candidates) {
-                bool too_close = false;
-                for (const auto& existing : nms) {
-                    const double dx = item.x - existing.x;
-                    const double dy = item.y - existing.y;
-                    if (dx * dx + dy * dy < 64.0) {
-                        too_close = true;
-                        break;
-                    }
-                }
-                if (!too_close) {
-                    item.distance_m = minimapDistance(item.x, item.y, *rect);
-                    nms.push_back(item);
-                }
-            }
-            if (!nms.empty()) {
-                auto item = nms.front();
+            const auto matches = matcher_.match(mask, threshold, MarkerSearch::Minimap);
+            if (!matches.empty()) {
+                const auto best_it = std::max_element(matches.begin(), matches.end(), [](const auto& a, const auto& b) {
+                    return a.score < b.score;
+                });
+                TargetPoint item{
+                    c.name,
+                    c.hex,
+                    best_it->x(),
+                    best_it->y(),
+                    minimapDistance(best_it->x(), best_it->y(), *rect),
+                    best_it->score,
+                };
                 if (auto it = stable_targets_.find(c.name); it != stable_targets_.end()) {
                     item.x = it->second.x * 0.35 + item.x * 0.65;
                     item.y = it->second.y * 0.35 + item.y * 0.65;
@@ -186,7 +176,7 @@ void MinimapRadar::run() {
                 stable_targets_[c.name] = item;
                 stable_seen_times_[c.name] = now;
                 distances[c.name] = item.distance_m;
-                found.push_back(item);
+                found.push_back(std::move(item));
             } else if (auto seen = stable_seen_times_.find(c.name);
                        seen != stable_seen_times_.end() && now - seen->second <= 0.10 &&
                        stable_targets_.contains(c.name)) {

@@ -39,7 +39,7 @@ int main() {
         require(!pubg::validateLayout(saved, screen, error) && !error.empty(), "invalid proposal accepted");
         bool overflow_rejected = false;
         try {
-            pubg::regionCalibrationRectangle({std::numeric_limits<int>::min(), 0},
+            (void)pubg::regionCalibrationRectangle({std::numeric_limits<int>::min(), 0},
                 {std::numeric_limits<int>::max(), 0}, true, {{0, 0, 1920, 1080}, 1, 1});
         } catch (const std::invalid_argument&) { overflow_rejected = true; }
         require(overflow_rejected, "calibration drag overflow was not rejected");

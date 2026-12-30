@@ -119,11 +119,14 @@ EquipmentDetector::EquipmentDetector(const std::filesystem::path& templates_root
     stock_templates_ = TemplateMatcher::loadMaskedTemplates(root / "stocks");
     for (int i = 1; i <= 2; ++i) {
         const auto dir = root / "numbers" / std::to_string(i);
-        if (!std::filesystem::exists(dir)) {
+        std::error_code ec;
+        if (!std::filesystem::exists(dir, ec) || ec) {
             continue;
         }
-        for (const auto& file : std::filesystem::directory_iterator(dir)) {
-            if (!file.is_regular_file() || !hasExtensionIgnoreCase(file.path(), L".png")) {
+        for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto& file = *it;
+            std::error_code file_ec;
+            if (!file.is_regular_file(file_ec) || file_ec || !hasExtensionIgnoreCase(file.path(), L".png")) {
                 continue;
             }
             cv::Mat img = TemplateMatcher::imreadUnicode(file.path(), cv::IMREAD_GRAYSCALE);
@@ -143,7 +146,7 @@ EquipmentDetector::~EquipmentDetector() {
     setEnabled(false);
 }
 
-double EquipmentDetector::thresholdFor(const std::string& key) {
+double EquipmentDetector::thresholdFor(std::string_view key) {
     if (key == "names") return 0.55;
     if (key == "scopes") return 0.65;
     if (key == "grips") return 0.4;
@@ -209,7 +212,7 @@ std::map<int, WeaponSlotInfo> EquipmentDetector::currentWeapons() const {
     return current_;
 }
 
-std::pair<int, int> EquipmentDetector::nameTargetSize(const std::string& region_key, const RegionLayout& layout) const {
+std::pair<int, int> EquipmentDetector::nameTargetSize(std::string_view region_key, const RegionLayout& layout) const {
     RegionSize fallback{237, 36};
     if (!name_templates_.empty() && !name_templates_.begin()->second.empty()) {
         const auto& first = name_templates_.begin()->second.front();
@@ -220,7 +223,10 @@ std::pair<int, int> EquipmentDetector::nameTargetSize(const std::string& region_
 }
 
 bool EquipmentDetector::detectWeaponNumber(IFrameCapture& capture, int slot, const RegionLayout& layout) {
-    const auto rect = layout.region("weapon" + std::to_string(slot) + "_number_region");
+    const std::string dyn_key = (slot == 1 || slot == 2) ? std::string{} : ("weapon" + std::to_string(slot) + "_number_region");
+    const std::string_view region_key = slot == 1 ? std::string_view("weapon1_number_region")
+        : (slot == 2 ? std::string_view("weapon2_number_region") : std::string_view(dyn_key));
+    const auto rect = layout.region(region_key);
     if (!rect || number_templates_.empty()) {
         return false;
     }
@@ -252,13 +258,39 @@ bool EquipmentDetector::detectWeaponNumber(IFrameCapture& capture, int slot, con
 
 WeaponSlotInfo EquipmentDetector::detectWeapon(IFrameCapture& capture, int slot, const RegionLayout& layout) {
     WeaponSlotInfo info;
-    const std::string prefix = "weapon" + std::to_string(slot);
-    const std::string name_region = prefix + "_name_region";
-    if (const auto rect = layout.region(name_region)) {
+    struct SlotRegionKeys {
+        std::string_view name;
+        std::string_view scope;
+        std::string_view grip;
+        std::string_view muzzle;
+        std::string_view stock;
+    };
+    static constexpr SlotRegionKeys kSlot1{
+        "weapon1_name_region", "weapon1_scope_region", "weapon1_grip_region",
+        "weapon1_muzzle_region", "weapon1_stock_region"};
+    static constexpr SlotRegionKeys kSlot2{
+        "weapon2_name_region", "weapon2_scope_region", "weapon2_grip_region",
+        "weapon2_muzzle_region", "weapon2_stock_region"};
+    std::string dyn_name, dyn_scope, dyn_grip, dyn_muzzle, dyn_stock;
+    SlotRegionKeys keys{};
+    if (slot == 1) {
+        keys = kSlot1;
+    } else if (slot == 2) {
+        keys = kSlot2;
+    } else {
+        const std::string prefix = "weapon" + std::to_string(slot);
+        dyn_name = prefix + "_name_region";
+        dyn_scope = prefix + "_scope_region";
+        dyn_grip = prefix + "_grip_region";
+        dyn_muzzle = prefix + "_muzzle_region";
+        dyn_stock = prefix + "_stock_region";
+        keys = {dyn_name, dyn_scope, dyn_grip, dyn_muzzle, dyn_stock};
+    }
+    if (const auto rect = layout.region(keys.name)) {
         cv::Mat bgr = capture.grabBgr(*rect);
         if (bgr.empty()) throw std::runtime_error("Equipment name capture unavailable");
         {
-            auto [w, h] = nameTargetSize(name_region, layout);
+            auto [w, h] = nameTargetSize(keys.name, layout);
             if (w <= 0 || h <= 0) return info;
             thread_local cv::Mat resized, gray;
             cv::resize(bgr, resized, {w, h});
@@ -275,9 +307,9 @@ WeaponSlotInfo EquipmentDetector::detectWeapon(IFrameCapture& capture, int slot,
         return info;
     }
 
-    auto detectPart = [&](const std::string& key,
+    auto detectPart = [&](std::string_view region_key,
                           const std::unordered_map<std::string, std::vector<MaskedTemplate>>& templates) {
-        const auto rect = layout.region(prefix + "_" + key + "_region");
+        const auto rect = layout.region(region_key);
         if (!rect) {
             return std::pair<std::string, double>{"", 0.0};
         }
@@ -288,19 +320,19 @@ WeaponSlotInfo EquipmentDetector::detectWeapon(IFrameCapture& capture, int slot,
         return TemplateMatcher::matchMasked(part_resized, templates);
     };
 
-    auto [scope, scope_score] = detectPart("scope", scope_templates_);
+    auto [scope, scope_score] = detectPart(keys.scope, scope_templates_);
     if (scope_score >= thresholdFor("scopes")) info.scope = scope;
     info.scope_score = scope_score;
 
-    auto [grip, grip_score] = detectPart("grip", grip_templates_);
+    auto [grip, grip_score] = detectPart(keys.grip, grip_templates_);
     if (grip_score >= thresholdFor("grips")) info.grip = grip;
     info.grip_score = grip_score;
 
-    auto [muzzle, muzzle_score] = detectPart("muzzle", muzzle_templates_);
+    auto [muzzle, muzzle_score] = detectPart(keys.muzzle, muzzle_templates_);
     if (muzzle_score >= thresholdFor("muzzles")) info.muzzle = muzzle;
     info.muzzle_score = muzzle_score;
 
-    auto [stock, stock_score] = detectPart("stock", stock_templates_);
+    auto [stock, stock_score] = detectPart(keys.stock, stock_templates_);
     if (stock_score >= thresholdFor("stocks")) info.stock = stock;
     info.stock_score = stock_score;
 
