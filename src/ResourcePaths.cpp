@@ -1,5 +1,7 @@
 #include "ResourcePaths.hpp"
 
+#include <algorithm>
+
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -107,7 +109,11 @@ std::pair<int, int> ResourcePaths::normalizeRegionResolution(int width, int heig
 
 std::filesystem::path ResourcePaths::regionConfigFile(int width, int height) const {
     const auto [normalized_w, normalized_h] = normalizeRegionResolution(width, height);
-    return regionConfigDir() / (std::to_string(normalized_w) + "_" + std::to_string(normalized_h) + ".json");
+    return selectedRegionConfigFile(normalized_w, normalized_h);
+}
+
+std::filesystem::path ResourcePaths::selectedRegionConfigFile(int width, int height) const {
+    return regionConfigDir() / (std::to_string(width) + "_" + std::to_string(height) + ".json");
 }
 
 std::filesystem::path ResourcePaths::templatesDir() const {

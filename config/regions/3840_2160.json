@@ -1,0 +1,159 @@
+{
+    "real_regions": {
+        "compass_region": {
+            "height": 151,
+            "left": 1114,
+            "top": 0,
+            "width": 1613
+        },
+        "crosshair_region": {
+            "height": 1440,
+            "left": 1200,
+            "top": 360,
+            "width": 1440
+        },
+        "elevation_region": {
+            "height": 1690,
+            "left": 1865,
+            "top": 192,
+            "width": 113
+        },
+        "minimap_region": {
+            "height": 917,
+            "left": 2858,
+            "top": 1184,
+            "width": 917
+        },
+        "mortar_mount_region": {
+            "height": 55,
+            "left": 2588,
+            "top": 1617,
+            "width": 54
+        },
+        "scope_top_edge_4x_region": {
+            "height": 203,
+            "left": 1868,
+            "top": 386,
+            "width": 98
+        },
+        "scope_top_edge_6x_region": {
+            "height": 217,
+            "left": 1851,
+            "top": 315,
+            "width": 133
+        },
+        "scope_top_edge_8x_region": {
+            "height": 179,
+            "left": 1874,
+            "top": 143,
+            "width": 93
+        },
+        "stance_region": {
+            "height": 137,
+            "left": 1395,
+            "top": 1928,
+            "width": 109
+        },
+        "weapon1_grip_region": {
+            "height": 99,
+            "left": 2871,
+            "top": 473,
+            "width": 100
+        },
+        "weapon1_muzzle_region": {
+            "height": 98,
+            "left": 2667,
+            "top": 473,
+            "width": 98
+        },
+        "weapon1_name_region": {
+            "height": 74,
+            "left": 2738,
+            "top": 185,
+            "width": 353
+        },
+        "weapon1_number_region": {
+            "height": 62,
+            "left": 2666,
+            "top": 188,
+            "width": 62
+        },
+        "weapon1_scope_region": {
+            "height": 98,
+            "left": 3212,
+            "top": 228,
+            "width": 98
+        },
+        "weapon1_stock_region": {
+            "height": 98,
+            "left": 3516,
+            "top": 473,
+            "width": 98
+        },
+        "weapon2_grip_region": {
+            "height": 100,
+            "left": 2871,
+            "top": 924,
+            "width": 100
+        },
+        "weapon2_muzzle_region": {
+            "height": 100,
+            "left": 2667,
+            "top": 924,
+            "width": 100
+        },
+        "weapon2_name_region": {
+            "height": 73,
+            "left": 2735,
+            "top": 639,
+            "width": 338
+        },
+        "weapon2_number_region": {
+            "height": 64,
+            "left": 2666,
+            "top": 639,
+            "width": 63
+        },
+        "weapon2_scope_region": {
+            "height": 99,
+            "left": 3212,
+            "top": 680,
+            "width": 99
+        },
+        "weapon2_stock_region": {
+            "height": 100,
+            "left": 3515,
+            "top": 924,
+            "width": 99
+        },
+        "weapon_region": {
+            "height": 139,
+            "left": 1737,
+            "top": 1845,
+            "width": 362
+        }
+    },
+    "real_scales": {},
+    "region_scaling_settings": {
+        "stance_region": {
+            "height": 68,
+            "width": 53
+        },
+        "weapon1_name_region": {
+            "height": 37,
+            "width": 177
+        },
+        "weapon2_name_region": {
+            "height": 37,
+            "width": 171
+        },
+        "weapon_region": {
+            "height": 70,
+            "width": 182
+        }
+    },
+    "resolution": {
+        "height": 2160,
+        "width": 3840
+    }
+}

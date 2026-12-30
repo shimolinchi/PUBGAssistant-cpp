@@ -1,6 +1,7 @@
 #include "pubg_ai_aim/AimModule.hpp"
 
 #include "pubg_ai_aim/AimEngine.hpp"
+#include "FrameDeadline.hpp"
 #include "pubg_ai_aim/detail/RecognitionFrequency.hpp"
 
 #include <algorithm>
@@ -31,7 +32,8 @@ public:
         std::unique_ptr<IObjectDetector> detector,
         std::shared_ptr<IMotionSink> motion_sink,
         std::shared_ptr<ITriggerSink> trigger_sink)
-        : config_(std::move(config)),
+        : frame_deadline_(frame_source != nullptr),
+          config_(std::move(config)),
           frame_source_(std::move(frame_source)),
           detector_(std::move(detector)),
           motion_sink_(std::move(motion_sink)),
@@ -59,7 +61,7 @@ public:
         }
         if (worker_.joinable()) {
             worker_.request_stop();
-            queue_cv_.notify_all();
+            wakeWorker();
             worker_.join();
         }
         {
@@ -100,7 +102,7 @@ public:
                 snapshot_.detection_frame.reset();
                 recognition_frequency_.reset();
             }
-            queue_cv_.notify_all();
+            wakeWorker();
             return;
         }
 
@@ -120,7 +122,7 @@ public:
         }
         if (worker_.joinable()) {
             worker_.request_stop();
-            queue_cv_.notify_all();
+            wakeWorker();
             worker_.join();
         }
         {
@@ -146,7 +148,7 @@ public:
             }
         }
         waitForOutputQuiescence(output_lock);
-        queue_cv_.notify_all();
+        wakeWorker();
     }
 
     void updateConfig(AimConfig config) {
@@ -164,7 +166,7 @@ public:
             recognition_frequency_.reset();
         }
         waitForOutputQuiescence(output_lock);
-        queue_cv_.notify_all();
+        wakeWorker();
     }
 
     void updateCombatContext(CombatContext context) {
@@ -177,6 +179,7 @@ public:
             snapshot_.detection_frame.reset();
         }
         waitForOutputQuiescence(output_lock);
+        wakeWorker();
     }
 
     void updateActivation(ActivationState state) {
@@ -194,7 +197,7 @@ public:
             }
         }
         waitForOutputQuiescence(output_lock);
-        queue_cv_.notify_all();
+        wakeWorker();
     }
 
     bool submitDetections(DetectionFrame frame) {
@@ -213,12 +216,14 @@ public:
         }
         const Clock::time_point now = Clock::now();
         int max_frame_age_ms = 0;
+        std::uint64_t frame_epoch = 0;
         {
             std::scoped_lock state_lock(state_mutex_);
             if (!activationAllowsProcessing(activation_)) {
                 return false;
             }
             max_frame_age_ms = config_.tracking.max_frame_age_ms;
+            frame_epoch = safety_epoch_;
         }
         if (frame.timestamp > now ||
             frame.timestamp < now - std::chrono::milliseconds(max_frame_age_ms)) {
@@ -233,6 +238,7 @@ public:
         newest_submitted_sequence_ = frame.sequence;
         newest_submitted_timestamp_ = frame.timestamp;
         latest_frame_ = std::make_shared<const DetectionFrame>(std::move(frame));
+        latest_frame_epoch_ = frame_epoch;
         queue_cv_.notify_one();
         return true;
     }
@@ -249,7 +255,7 @@ public:
             recognition_frequency_.reset();
         }
         waitForOutputQuiescence(output_lock);
-        queue_cv_.notify_all();
+        wakeWorker();
     }
 
     AimSnapshot snapshot() const {
@@ -305,17 +311,20 @@ private:
         return copy;
     }
 
-    std::shared_ptr<const DetectionFrame> waitForExternalFrame(std::stop_token stop) {
+    std::shared_ptr<const DetectionFrame> waitForExternalFrame(std::stop_token stop, const StateCopy& expected) {
         std::unique_lock queue_lock(queue_mutex_);
         queue_cv_.wait(queue_lock, stop, [&] {
-            return latest_frame_ != nullptr || hasResetRequest();
+            return latest_frame_ != nullptr || hasResetRequest() ||
+                   !processingAllowed(expected.config_revision, expected.safety_epoch);
         });
-        if (stop.stop_requested()) {
+        // Keep a new-context frame queued when this wait began under the old
+        // context. Conversely, never process an old queued frame as new input.
+        if (stop.stop_requested() || !processingAllowed(expected.config_revision, expected.safety_epoch)) {
             return {};
         }
         auto frame = std::move(latest_frame_);
         latest_frame_.reset();
-        return frame;
+        return latest_frame_epoch_ == expected.safety_epoch ? frame : nullptr;
     }
 
     bool hasResetRequest() const {
@@ -369,6 +378,21 @@ private:
         }
     }
 
+    void wakeWorker() {
+        // Pair notification with the wait mutex: an activation/config change
+        // between the predicate check and sleeping must not be lost.
+        { std::scoped_lock queue_lock(queue_mutex_); queue_cv_.notify_all(); }
+        frame_deadline_.notify();
+    }
+    bool waitForFrameSlot(std::stop_token stop, Clock::time_point next, const StateCopy& state) {
+        while (!stop.stop_requested() && next > Clock::now()) {
+            const auto revision = frame_deadline_.revision();
+            if (!processingAllowed(state.config_revision, state.safety_epoch)) return false;
+            frame_deadline_.waitUntil(stop, next, revision);
+        }
+        return !stop.stop_requested() && processingAllowed(state.config_revision, state.safety_epoch);
+    }
+
     struct CaptureResult {
         CaptureStatus status = CaptureStatus::NoFrame;
         std::shared_ptr<const DetectionFrame> frame;
@@ -380,6 +404,7 @@ private:
         const StateCopy& expected_state,
         std::uint64_t last_sequence,
         Clock::time_point last_timestamp,
+        Clock::time_point& next_capture,
         double& capture_ms,
         double& inference_ms) {
         Frame frame;
@@ -393,6 +418,11 @@ private:
         if (status != CaptureStatus::FrameReady) {
             return {status, {}, {}};
         }
+        // Pace owned inference, including failing attempts. NoFrame polling and
+        // external producers retain their own delivery policy; never catch up
+        // missed slots after a slow capture or inference.
+        next_capture = capture_begin + std::chrono::ceil<Clock::duration>(
+            std::chrono::duration<double>(1.0 / expected_state.config.target_fps));
         if (frame.timestamp == Clock::time_point{}) {
             frame.timestamp = capture_end;
         }
@@ -517,6 +547,7 @@ private:
         std::uint64_t applied_config_revision = 0;
         std::uint64_t last_processed_sequence = 0;
         Clock::time_point last_processed_timestamp{};
+        Clock::time_point next_capture{};
         int failure_streak = 0;
 
         while (running_.load(std::memory_order_acquire) && !stop.stop_requested()) {
@@ -527,17 +558,20 @@ private:
                     waitWhileOutputBlocked(stop, before_capture.config_revision);
                     continue;
                 }
+                if (before_capture.config_revision != applied_config_revision) next_capture = {};
                 applyState(engine, before_capture, applied_config_revision);
 
                 double capture_ms = 0.0;
                 double inference_ms = 0.0;
                 std::shared_ptr<const DetectionFrame> frame;
                 if (frame_source_) {
+                    if (!waitForFrameSlot(stop, next_capture, before_capture)) continue;
                     CaptureResult captured = captureAndInfer(
                         stop,
                         before_capture,
                         last_processed_sequence,
                         last_processed_timestamp,
+                        next_capture,
                         capture_ms,
                         inference_ms);
                     if (captured.status == CaptureStatus::Stopped) {
@@ -561,7 +595,7 @@ private:
                     }
                     frame = std::move(captured.frame);
                 } else {
-                    frame = waitForExternalFrame(stop);
+                    frame = waitForExternalFrame(stop, before_capture);
                 }
 
                 StateCopy state = copyState();
@@ -686,6 +720,7 @@ private:
     mutable std::mutex output_gate_;
     std::condition_variable output_cv_;
     std::condition_variable_any queue_cv_;
+    detail::FrameDeadline frame_deadline_;
     std::jthread worker_;
     std::atomic<bool> running_{false};
 
@@ -707,6 +742,7 @@ private:
     std::shared_ptr<ITriggerSink> trigger_sink_;
 
     std::shared_ptr<const DetectionFrame> latest_frame_;
+    std::uint64_t latest_frame_epoch_ = 0;
     std::uint64_t newest_submitted_sequence_ = 0;
     Clock::time_point newest_submitted_timestamp_{};
 

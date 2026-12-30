@@ -4,6 +4,11 @@ out/
 build/
 .build/
 .tmp/
+/release/
+/assets/config/
+/*.zip
+/*.7z
+/*.rar
 .vcpkg-downloads/
 .vcpkg-binary-cache/
 .vcpkg-registries/
@@ -36,7 +41,15 @@ datasets/audio-candidates/**/*.zip.part
 
 # Locally generated audio datasets and derived render caches
 datasets/audio-synthetic-*/
-tools/audio/__pycache__/
+/datasets/weapon-icons/
+__pycache__/
+.pytest_cache/
+*.pyc
+
+# Local experimental vendor wheels, interpreter overrides, and personal screenshots
+/assets/icon_methods/vendor/
+/assets/icon_methods/python-path.txt
+/template_test/
 
 # Local listening previews and private conversation backups
 /outputs/

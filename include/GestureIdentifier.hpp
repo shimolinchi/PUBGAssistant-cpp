@@ -1,8 +1,9 @@
 #pragma once
 
-#include "RegionManager.hpp"
-#include "ScreenCapture.hpp"
+#include "RegionLayout.hpp"
+#include "FrameCapture.hpp"
 #include "TemplateMatcher.hpp"
+#include "RecognitionThread.hpp"
 
 namespace pubg {
 
@@ -13,21 +14,25 @@ public:
     // 回调参数：姿势名、匹配分数。姿势名为空表示未稳定识别。
     using Callback = std::function<void(const std::string&, double)>;
 
-    // config 提供姿势模板和缩放尺寸，regions 提供 stance_region。
-    GestureIdentifier(Config& config, RegionManager& regions, int fps = 30, double threshold = 0.65);
+    // 模板路径与区域快照独立注入；截图后端可替换。
+    GestureIdentifier(const std::filesystem::path& templates_root, IRegionLayoutSource& regions, int fps = 30, double threshold = 0.65,
+                      FrameCaptureFactory capture_factory = {});
 
     // 停止后台线程。
     ~GestureIdentifier();
 
     // 开关姿势识别线程。cb 非空时更新回调。
-    void setEnabled(bool enabled, Callback cb = {});
+    bool setEnabled(bool enabled, Callback cb = {});
+    [[nodiscard]] RecognitionHealth health() const { return worker_.health(); }
 
     // 返回最近一次稳定识别到的姿势名。
     [[nodiscard]] std::string currentGesture() const;
 
 private:
+    void loadTargetSize(const RegionLayout& layout);
+    bool resetObservation();
     // 截取 stance_region 并完成一次灰度模板匹配。
-    std::pair<std::string, double> identifyOnce(ScreenCapture& capture);
+    std::pair<std::string, double> identifyOnce(IFrameCapture& capture);
 
     // 后台识别循环，按 fps 更新姿势状态。
     void run();
@@ -35,8 +40,7 @@ private:
     // 线程安全地复制当前回调，避免后台线程和 UI 线程同时访问 std::function。
     Callback callbackCopy() const;
 
-    Config& config_;
-    RegionManager& regions_;
+    IRegionLayoutSource& regions_;
     int fps_ = 30;
     double threshold_ = 0.65;
     int target_w_ = 0;
@@ -44,9 +48,8 @@ private:
     std::unordered_map<std::string, std::vector<cv::Mat>> templates_;
 
     mutable std::mutex mutex_;
-    std::atomic_bool enabled_{false};
-    std::atomic_bool stop_{false};
-    std::thread worker_;
+    FrameCaptureFactory capture_factory_;
+    RecognitionThread worker_{"stance-recognition"};
     Callback callback_;
     std::string current_gesture_;
 };

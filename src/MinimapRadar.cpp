@@ -1,4 +1,6 @@
 #include "MinimapRadar.hpp"
+#include "MapGeometry.hpp"
+#include <stdexcept>
 
 namespace pubg {
 
@@ -14,18 +16,10 @@ double minimapTemplateScale(const RegionManager& regions) {
 }
 } // namespace
 
-MinimapRadar::MinimapRadar(Config& config, RegionManager& regions, int fps)
-    : config_(config), regions_(regions), fps_(fps), colors_(config.markerColors()) {
-    auto preferred = config_.paths().templatePath("pnt/minimap");
-    const double template_scale = minimapTemplateScale(regions_);
-    point_templates_ = TemplateMatcher::loadScaledAlphaBinaryTemplates(preferred, template_scale);
-    if (point_templates_.empty()) {
-        point_templates_ = TemplateMatcher::loadScaledAlphaBinaryTemplates(config_.paths().templatePath("pnt"), template_scale);
-    }
-    for (const auto& tpl : point_templates_) {
-        max_tpl_w_ = std::max(max_tpl_w_, tpl.cols);
-        max_tpl_h_ = std::max(max_tpl_h_, tpl.rows);
-    }
+MinimapRadar::MinimapRadar(Config& config, RegionManager& regions, int fps, FrameCaptureFactory capture_factory)
+    : config_(config), regions_(regions), fps_(fps), colors_(config.markerColors()), matcher_(loadMarkerMasks(config.paths().templatePath("pnt"), "minimap")) {
+    capture_factory_ = capture_factory ? std::move(capture_factory) : [] { return std::make_unique<ScreenCapture>(); };
+    matcher_.setScale(minimapTemplateScale(regions_));
     for (const auto& c : colors_) {
         distances_[c.name] = 0.0;
     }
@@ -36,19 +30,13 @@ MinimapRadar::~MinimapRadar() {
     setEnabled(false);
 }
 
+void MinimapRadar::clearObservation() {
+    { std::lock_guard lock(mutex_); latest_.clear(); distances_.clear(); published_layout_.reset(); }
+    stable_targets_.clear(); stable_seen_times_.clear();
+    overlay_.clear();
+}
 void MinimapRadar::setEnabled(bool enabled) {
-    if (enabled && !enabled_) {
-        stop_ = false;
-        enabled_ = true;
-        worker_ = std::thread(&MinimapRadar::run, this);
-    } else if (!enabled && enabled_) {
-        stop_ = true;
-        enabled_ = false;
-        if (worker_.joinable()) {
-            worker_.join();
-        }
-        overlay_.clear();
-    }
+    worker_.setEnabled(enabled, [this] { run(); }, [this] { clearObservation(); });
 }
 
 void MinimapRadar::setDisplay(bool display) {
@@ -59,72 +47,37 @@ void MinimapRadar::setDisplay(bool display) {
 void MinimapRadar::setMarkerColors(std::vector<MarkerColor> colors) {
     std::lock_guard lock(mutex_);
     colors_ = std::move(colors);
+    ++colors_revision_; latest_.clear(); distances_.clear(); published_layout_.reset();
     for (const auto& c : colors_) {
         distances_.try_emplace(c.name, 0.0);
     }
 }
 
 std::vector<TargetPoint> MinimapRadar::latestTargets() const {
-    std::lock_guard lock(mutex_);
-    return latest_;
+    std::shared_ptr<const RegionLayout> layout;
+    std::vector<TargetPoint> result;
+    { std::lock_guard lock(mutex_); layout = published_layout_; result = latest_; }
+    return layout == regions_.layoutSnapshot() ? result : std::vector<TargetPoint>{};
 }
 
 DistanceMap MinimapRadar::measuredDistance() const {
-    std::lock_guard lock(mutex_);
-    return distances_;
+    std::shared_ptr<const RegionLayout> layout;
+    DistanceMap result;
+    { std::lock_guard lock(mutex_); layout = published_layout_; result = distances_; }
+    return layout == regions_.layoutSnapshot() ? result : DistanceMap{};
 }
 
 std::vector<TargetPoint> MinimapRadar::matchColorCandidates(const cv::Mat& mask, const MarkerColor& color, double threshold) {
     std::vector<TargetPoint> out;
-    if (point_templates_.empty() || cv::countNonZero(mask) == 0) {
-        return out;
-    }
-    cv::Mat search;
-    cv::dilate(mask, search, kernel_, {-1, -1}, 1);
-    std::vector<std::vector<cv::Point>> contours;
-    cv::findContours(search, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-    const int max_candidate_w = std::max(48, max_tpl_w_ * 4);
-    const int max_candidate_h = std::max(56, max_tpl_h_ * 4);
-    const int max_candidate_area = max_candidate_w * max_candidate_h;
-
-    for (const auto& contour : contours) {
-        cv::Rect bound = cv::boundingRect(contour);
-        if (bound.area() < 4) {
-            continue;
-        }
-        if (bound.width > max_candidate_w || bound.height > max_candidate_h || bound.area() > max_candidate_area) {
-            continue;
-        }
-        const int x1 = std::max(0, bound.x - max_tpl_w_);
-        const int y1 = std::max(0, bound.y - max_tpl_h_);
-        const int x2 = std::min(mask.cols, bound.x + bound.width + max_tpl_w_);
-        const int y2 = std::min(mask.rows, bound.y + bound.height + max_tpl_h_);
-        cv::Mat roi = mask(cv::Rect(x1, y1, x2 - x1, y2 - y1));
-
-        for (const auto& tpl : point_templates_) {
-            if (roi.rows < tpl.rows || roi.cols < tpl.cols) {
-                continue;
-            }
-            cv::Mat res;
-            cv::matchTemplate(roi, tpl, res, cv::TM_CCOEFF_NORMED);
-            double max_val = 0.0;
-            cv::Point max_loc;
-            cv::minMaxLoc(res, nullptr, &max_val, nullptr, &max_loc);
-            if (std::isfinite(max_val) && max_val >= threshold) {
-                TargetPoint pt;
-                pt.color_name = color.name;
-                pt.hex = color.hex;
-                pt.x = x1 + max_loc.x + tpl.cols / 2.0;
-                pt.y = y1 + max_loc.y + tpl.rows;
-                pt.confidence = max_val;
-                out.push_back(pt);
-            }
-        }
-    }
+    for (const auto& match : matcher_.match(mask, threshold, MarkerSearch::Minimap))
+        out.push_back({color.name, color.hex, match.x(), match.y(), 0, match.score});
     return out;
 }
 
-void MinimapRadar::draw(const std::vector<TargetPoint>& points, const Rect& rect) {
+void MinimapRadar::draw(const std::vector<TargetPoint>& points, const Rect& physical_rect) {
+    Rect rect = physical_rect;
+    rect.left -= regions_.screenLeft();
+    rect.top -= regions_.screenTop();
     if (!display_) {
         return;
     }
@@ -147,29 +100,34 @@ void MinimapRadar::draw(const std::vector<TargetPoint>& points, const Rect& rect
 }
 
 void MinimapRadar::run() {
-    ScreenCapture capture;
-    while (!stop_) {
+    std::unique_ptr<IFrameCapture> capture;
+    std::shared_ptr<const RegionLayout> last_layout;
+    std::uint64_t last_colors_revision = 0;
+    while (!worker_.stopRequested()) {
         const double start = nowSeconds();
-        auto rect = regions_.getRealRegion("minimap_region");
-        if (!rect) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            continue;
+        worker_.guardedStep([&] {
+        const auto layout = regions_.layoutSnapshot();
+        const auto rect = layout->region("minimap_region");
+        if (!rect) { clearObservation(); return; }
+        if (layout != last_layout) {
+            clearObservation(); last_layout = layout;
+            matcher_.setScale(std::min(rect->width, rect->height) / kBaseMinimapSide);
         }
-        cv::Mat bgr = capture.grabBgr(*rect);
-        if (bgr.empty()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            continue;
-        }
+        if (!capture) capture = capture_factory_();
+        if (!capture) throw std::runtime_error("Map capture factory returned null");
+        cv::Mat bgr = capture->grabBgr(*rect);
+        if (bgr.empty()) throw std::runtime_error("Minimap capture unavailable");
         cv::Mat hsv;
         cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
-        const double center = rect->width / 2.0;
 
         std::vector<MarkerColor> colors;
+        std::uint64_t colors_revision;
         {
             std::lock_guard lock(mutex_);
-            colors = colors_;
+            colors = colors_; colors_revision = colors_revision_;
         }
 
+        if (colors_revision != last_colors_revision) { stable_targets_.clear(); stable_seen_times_.clear(); last_colors_revision = colors_revision; }
         std::vector<TargetPoint> found;
         DistanceMap distances;
         const double now = nowSeconds();
@@ -193,8 +151,7 @@ void MinimapRadar::run() {
                     }
                 }
                 if (!too_close) {
-                    const double px = std::hypot(item.x - center, item.y - center);
-                    item.distance_m = (px / std::max(1, rect->width)) * 700.0;
+                    item.distance_m = minimapDistance(item.x, item.y, *rect);
                     nms.push_back(item);
                 }
             }
@@ -224,11 +181,14 @@ void MinimapRadar::run() {
         }
         {
             std::lock_guard lock(mutex_);
+            if (colors_revision != colors_revision_ || layout != regions_.layoutSnapshot()) return;
+            published_layout_ = layout;
             latest_ = found;
             distances_ = distances;
         }
         draw(found, *rect);
         overlay_.pumpMessages();
+        }, [&] { capture.reset(); clearObservation(); });
         std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)));
     }
 }

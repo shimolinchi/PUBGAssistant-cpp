@@ -1,43 +1,45 @@
 #include "GestureIdentifier.hpp"
+#include "FrameTiming.hpp"
+#include "ScreenCapture.hpp"
+#include <opencv2/imgproc.hpp>
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
 
 namespace pubg {
 
-GestureIdentifier::GestureIdentifier(Config& config, RegionManager& regions, int fps, double threshold)
-    : config_(config), regions_(regions), fps_(fps), threshold_(threshold) {
-    templates_ = TemplateMatcher::loadGrayTemplates(config_.paths().templatesDir() / "gestures");
-    const auto scaling = config_.read([](const Json& data) {
-        return data.value("region_scaling_settings", Json::object())
-            .value("stance_region", Json::object());
-    });
-    target_w_ = scaling.value("width", 0);
-    target_h_ = scaling.value("height", 0);
-    if ((target_w_ <= 0 || target_h_ <= 0) && !templates_.empty()) {
+GestureIdentifier::GestureIdentifier(const std::filesystem::path& templates_root, IRegionLayoutSource& regions, int fps, double threshold, FrameCaptureFactory capture_factory)
+    : regions_(regions), fps_(fps), threshold_(threshold),
+      capture_factory_(capture_factory ? std::move(capture_factory) : [] { return std::make_unique<ScreenCapture>(); }) {
+    templates_ = TemplateMatcher::loadGrayTemplates(templates_root / "gestures");
+    loadTargetSize(*regions_.layoutSnapshot());
+}
+
+void GestureIdentifier::loadTargetSize(const RegionLayout& layout) {
+    RegionSize fallback;
+    if (!templates_.empty()) {
         const auto& first = templates_.begin()->second.front();
-        target_w_ = first.cols;
-        target_h_ = first.rows;
+        fallback = {first.cols, first.rows};
     }
+    const auto size = layout.targetSize("stance_region", fallback);
+    target_w_ = size.width;
+    target_h_ = size.height;
 }
 
 GestureIdentifier::~GestureIdentifier() {
     setEnabled(false);
 }
 
-void GestureIdentifier::setEnabled(bool enabled, Callback cb) {
-    if (cb) {
-        std::lock_guard lock(mutex_);
-        callback_ = std::move(cb);
-    }
-    if (enabled && !enabled_) {
-        stop_ = false;
-        enabled_ = true;
-        worker_ = std::thread(&GestureIdentifier::run, this);
-    } else if (!enabled && enabled_) {
-        stop_ = true;
-        enabled_ = false;
-        if (worker_.joinable()) {
-            worker_.join();
-        }
-    }
+bool GestureIdentifier::resetObservation() {
+    std::lock_guard lock(mutex_);
+    const bool had_value = !current_gesture_.empty();
+    current_gesture_.clear();
+    return had_value;
+}
+
+bool GestureIdentifier::setEnabled(bool enabled, Callback cb) {
+    if (cb) { std::lock_guard lock(mutex_); callback_ = std::move(cb); }
+    return worker_.setEnabled(enabled, [this] { run(); }, [this] { (void)resetObservation(); });
 }
 
 std::string GestureIdentifier::currentGesture() const {
@@ -50,52 +52,60 @@ GestureIdentifier::Callback GestureIdentifier::callbackCopy() const {
     return callback_;
 }
 
-std::pair<std::string, double> GestureIdentifier::identifyOnce(ScreenCapture& capture) {
-    const auto rect = regions_.getRealRegion("stance_region");
+std::pair<std::string, double> GestureIdentifier::identifyOnce(IFrameCapture& capture) {
+    const auto layout = regions_.layoutSnapshot();
+    loadTargetSize(*layout);
+    const auto rect = layout->region("stance_region");
     if (!rect || templates_.empty() || target_w_ <= 0 || target_h_ <= 0) {
         return {"", 0.0};
     }
     cv::Mat bgr = capture.grabBgr(*rect);
-    if (bgr.empty()) {
-        return {"", 0.0};
-    }
+    if (bgr.empty()) throw std::runtime_error("GestureIdentifier capture unavailable");
     if (bgr.cols != target_w_ || bgr.rows != target_h_) {
         cv::resize(bgr, bgr, {target_w_, target_h_});
     }
     cv::Mat gray;
     cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-    return TemplateMatcher::matchGray(gray, templates_);
+    const auto result = TemplateMatcher::matchGray(gray, templates_);
+    return layout == regions_.layoutSnapshot() ? result : std::pair<std::string, double>{"", 0.0};
 }
 
 void GestureIdentifier::run() {
-    ScreenCapture capture;
-    while (!stop_) {
+    std::unique_ptr<IFrameCapture> capture;
+    while (!worker_.stopRequested()) {
         const double start = nowSeconds();
-        auto [gesture, score] = identifyOnce(capture);
-        std::string notify_gesture;
-        double notify_score = 0.0;
-        bool notify = false;
-        {
-            std::lock_guard lock(mutex_);
-            if (score >= threshold_) {
-                if (gesture != current_gesture_) {
-                    current_gesture_ = gesture;
-                    notify_gesture = current_gesture_;
-                    notify_score = score;
+        worker_.guardedStep([&] {
+            if (!capture) capture = capture_factory_();
+            if (!capture) throw std::runtime_error("Capture factory returned null");
+            auto [gesture, score] = identifyOnce(*capture);
+            std::string notify_gesture;
+            double notify_score = 0.0;
+            bool notify = false;
+            {
+                std::lock_guard lock(mutex_);
+                if (score >= threshold_) {
+                    if (gesture != current_gesture_) {
+                        current_gesture_ = gesture;
+                        notify_gesture = current_gesture_;
+                        notify_score = score;
+                        notify = true;
+                    }
+                } else if (!current_gesture_.empty()) {
+                    current_gesture_.clear();
+                    notify_gesture.clear();
+                    notify_score = 0.0;
                     notify = true;
                 }
-            } else if (!current_gesture_.empty()) {
-                current_gesture_.clear();
-                notify_gesture.clear();
-                notify_score = 0.0;
-                notify = true;
             }
-        }
-        if (notify) {
-            if (auto cb = callbackCopy()) {
-                cb(notify_gesture, notify_score);
+            if (notify) {
+                if (auto cb = callbackCopy()) {
+                    cb(notify_gesture, notify_score);
+                }
             }
-        }
+        }, [&] {
+            capture.reset();
+            if (resetObservation()) if (auto cb = callbackCopy()) cb("", 0.0);
+        });
         std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)));
     }
 }

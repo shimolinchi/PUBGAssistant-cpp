@@ -32,44 +32,42 @@ C:\Projects\PUBGAssistant-cpp
 2. 选择 `File > Open > Folder...`。
 3. 打开 `C:\Projects\PUBGAssistant-cpp`。
 4. 在顶部选择 CMake preset。
-5. Debug 使用 `windows-x64-debug`。
-6. Release 使用 `windows-x64-release`。
+5. 使用 `windows-x64-release`，应用统一构建 Release 版本。
 
 不要把 `.slnx` 或 `.vcxproj` 当作主要入口打开。这个项目以 `CMakePresets.json` 为准，Visual Studio 打开文件夹后会自动识别 CMake preset、恢复 vcpkg 依赖、生成 Qt moc 文件，并在编译后复制 `assets/`、`config/`、`icon.ico`、可选的 `README.pdf`。
 
-命令行 Debug 构建示例：
+命令行 Release 构建示例：
 
 ```bat
-cmd.exe /d /c "call ""C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"" && ""C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"" --build --preset windows-x64-debug"
+cmd.exe /d /c "call ""C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"" && ""C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"" --build --preset windows-x64-release"
 ```
 
-普通 Debug/Release preset 默认不生成测试程序。需要运行不依赖模型的快速测试时，
+普通应用 preset 默认不生成测试程序。需要运行不依赖模型的快速测试时，
 请在 Visual Studio x64 开发者命令行中使用独立测试 preset：
 
 ```bat
-cmake --preset windows-x64-debug-tests
-cmake --build --preset windows-x64-debug-tests
-ctest --preset windows-x64-debug-tests
+cmake --preset windows-x64-release-tests
+cmake --build --preset windows-x64-release-tests
+ctest --preset windows-x64-release-tests
 ```
 
-Release 测试使用同名的 `windows-x64-release-tests` preset。测试目录位于
-`.build/tests/`，会复用对应 Debug/Release 构建已经恢复的 vcpkg 依赖，但不会把测试目标
+测试目录位于 `.build/tests/`，会复用已经恢复的 vcpkg 依赖，但不会把测试目标
 加入普通应用构建。需要模型和 ONNX Runtime 的 smoke test 使用模块自己的独立开关，
 不属于上述快速测试。
-
-Debug 输出：
-
-```text
-C:\Projects\PUBGAssistant-cpp\.build\debug\PUBGAssistant-cpp.exe
-```
 
 Release 打包输出：
 
 ```text
-C:\Projects\PUBGAssistant-cpp\.build\package\release
+C:\Projects\PUBGAssistant-cpp\release
 ```
 
-发布给其他电脑时，应使用 `.build/package/release` 中的文件，不要直接复制 `.build/release`。`.build/release` 是构建工作目录，可能包含不适合分发的中间文件或调试依赖。Debug 版本可能依赖 `VCRUNTIME140D.dll`、`ucrtbased.dll` 等调试运行库，不适合给普通电脑使用。
+日常启动入口是 `release/PUBGAssistant-cpp.exe`。同一程序按显示器状态处理 HDR 与 SDR 武器图标。分发时复制完整的 `release` 文件夹。
+
+构建前从 `release/config` 同步已保存的设置和标定到 `assets/config`。打包前退出正在运行的发布版。配置快照和恢复文件保存在 `temp/refactor/release-backups`。
+
+神经网络训练的入口见 [train](train/README.md)。武器图标采集默认写入 `datasets/weapon-icons/raw/<枪名>/<采集批次>`。用安装了 OpenCV 和 NumPy 的 Python 运行 `train/weapon_icons/augment_mobile_icons.py`，即可从该目录读取原图，每张生成十份增强，结果和划分清单写入 `datasets/weapon-icons/generated` 下独立的时间戳目录。原图和增强数据仅保存在本地。
+
+默认将 `raw` 中的原图及其增强全部用于训练，按预定轮数导出最后一轮。采集独立地图测试数据时，在采集器中把保存目录选为 `datasets/weapon-icons/ood/<地图名>`，以地图、枪名和采集批次保留原图，供后续分布外（OOD）测试。
 
 ## 首次使用流程
 
@@ -260,15 +258,14 @@ config/regions/2560_1600.json
 
 程序内“查看完整使用说明文档”会读取 exe 同目录下的 `README.pdf`，不会自动生成 PDF。
 
-- Debug 运行时，可将 `README.pdf` 放到 `.build/debug/README.pdf`。
-- Release 打包时，如项目根目录存在 `README.pdf`，构建会自动复制到 `.build/package/release/README.pdf`。
+- 打包时如项目根目录存在 `README.pdf`，构建会自动复制到 `release/README.pdf`。
 - 如果 exe 同目录没有 `README.pdf`，程序会提示文件缺失。
 
 ## 常见问题
 
 ### 点击运行后没有重新编译
 
-Visual Studio 顶部的绿色运行按钮有时只是运行已生成的 exe。建议使用 CMake 目标的生成按钮，或通过 `生成 > 全部生成`，并确认当前 preset 是 `windows-x64-debug` 或 `windows-x64-release`。
+用 `windows-x64-release` 预设生成发布包，再从 `release/PUBGAssistant-cpp.exe` 启动。
 
 ### Build Insights 报错
 
@@ -276,7 +273,7 @@ Visual Studio 顶部的绿色运行按钮有时只是运行已生成的 exe。�
 
 ### 换电脑后缺少 VCRUNTIME140D.dll 或 ucrtbased.dll
 
-这是 Debug 版本依赖调试运行库导致的。请编译 Release，并分发 `.build/package/release` 中的文件。
+这是 Debug 版本依赖调试运行库导致的。请编译 Release，并分发根目录 `release` 中的文件。
 
 ### 显示层影响识别或截图
 

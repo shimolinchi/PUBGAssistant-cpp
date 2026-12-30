@@ -7,61 +7,18 @@
   },
   "configurePresets": [
     {
-      "name": "windows-x64-debug",
-      "displayName": "Windows x64 Debug",
-      "description": "MSVC x64 Debug build using Visual Studio's bundled vcpkg.",
-      "generator": "Ninja",
-      "architecture": {
-        "value": "x64",
-        "strategy": "external"
-      },
-      "binaryDir": "C:/Projects/PUBGAssistant-cpp/.build/debug",
-      "installDir": "C:/Projects/PUBGAssistant-cpp/.build/install/debug",
-      "environment": {
-        "PATH": "C:/Program Files/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin;C:/Program Files/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja;$penv{PATH}",
-        "TEMP": "C:/Projects/PUBGAssistant-cpp/.tmp",
-        "TMP": "C:/Projects/PUBGAssistant-cpp/.tmp",
-        "VCPKG_DOWNLOADS": "C:/Projects/PUBGAssistant-cpp/.vcpkg-downloads",
-        "VCPKG_BINARY_SOURCES": "clear;files,C:/Projects/PUBGAssistant-cpp/.vcpkg-binary-cache,readwrite",
-        "VCPKG_REGISTRIES_CACHE": "C:/Projects/PUBGAssistant-cpp/.vcpkg-registries",
-        "X_VCPKG_REGISTRIES_CACHE": "C:/Projects/PUBGAssistant-cpp/.vcpkg-registries",
-        "HTTP_PROXY": "http://127.0.0.1:7890",
-        "HTTPS_PROXY": "http://127.0.0.1:7890"
-      },
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "CMAKE_MAKE_PROGRAM": "C:/Program Files/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe",
-        "CMAKE_TOOLCHAIN_FILE": "C:/Program Files/Microsoft Visual Studio/18/Community/VC/vcpkg/scripts/buildsystems/vcpkg.cmake",
-        "VCPKG_TARGET_TRIPLET": "x64-windows",
-        "BUILD_TESTING": "OFF",
-        "PUBG_AI_AIM_BUILD_TESTS": "OFF",
-        "PUBG_AI_AIM_BUILD_ORT_SMOKE_TEST": "OFF",
-        "PUBG_AI_AIM_BUILD_EXAMPLES": "OFF"
-      }
-    },
-    {
       "name": "windows-x64-release",
       "displayName": "Windows x64 Release",
-      "description": "MSVC x64 Release build using Visual Studio's bundled vcpkg.",
-      "inherits": "windows-x64-debug",
+      "description": "Windows x64 Release build; the only supported application build.",
       "binaryDir": "C:/Projects/PUBGAssistant-cpp/.build/release",
       "installDir": "C:/Projects/PUBGAssistant-cpp/.build/install/release",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
-      }
-    },
-    {
-      "name": "windows-x64-debug-tests",
-      "displayName": "Windows x64 Debug Tests",
-      "description": "Explicit Debug test build without the model/runtime smoke test.",
-      "inherits": "windows-x64-debug",
-      "binaryDir": "C:/Projects/PUBGAssistant-cpp/.build/tests/debug",
-      "cacheVariables": {
-        "BUILD_TESTING": "ON",
-        "PUBG_AI_AIM_BUILD_TESTS": "ON",
-        "PUBG_AI_AIM_ENABLE_WINDOWS_BACKENDS": "OFF",
-        "VCPKG_INSTALLED_DIR": "C:/Projects/PUBGAssistant-cpp/.build/debug/vcpkg_installed"
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_DISABLE_FIND_PACKAGE_PkgConfig": "ON",
+        "VCPKG_MANIFEST_MODE": "OFF",
+        "VCPKG_INSTALLED_DIR": "C:/Projects/PUBGAssistant-cpp/.build/debug/vcpkg_installed",
+        "CMAKE_TOOLCHAIN_FILE": "C:/Program Files/Microsoft Visual Studio/18/Community/VC/vcpkg/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-windows"
       }
     },
     {
@@ -74,49 +31,17 @@
         "BUILD_TESTING": "ON",
         "PUBG_AI_AIM_BUILD_TESTS": "ON",
         "PUBG_AI_AIM_ENABLE_WINDOWS_BACKENDS": "OFF",
-        "VCPKG_INSTALLED_DIR": "C:/Projects/PUBGAssistant-cpp/.build/release/vcpkg_installed"
+        "VCPKG_INSTALLED_DIR": "C:/Projects/PUBGAssistant-cpp/.build/debug/vcpkg_installed"
       }
     }
   ],
   "buildPresets": [
     {
-      "name": "windows-x64-debug",
-      "displayName": "Build Windows x64 Debug",
-      "configurePreset": "windows-x64-debug",
-      "configuration": "Debug"
-    },
-    {
       "name": "windows-x64-release",
       "displayName": "Build Windows x64 Release",
       "configurePreset": "windows-x64-release",
-      "configuration": "Release"
-    },
-    {
-      "name": "windows-x64-debug-tests",
-      "displayName": "Build Windows x64 Debug Tests",
-      "configurePreset": "windows-x64-debug-tests",
-      "configuration": "Debug",
-      "targets": [
-        "overlay_window_message_tests",
-        "equipment_selection_tests",
-        "primary_hotkeys_tests",
-        "ai_aim_hud_indicator_tests",
-        "ai_aim_settings_window_tests",
-        "display_settings_window_tests",
-        "status_hud_layout_tests",
-        "shutdown_sequence_tests",
-        "scope_exit_tests",
-        "game_menu_state_tracker_tests",
-        "latest_render_publication_tests",
-        "ai_aim_runtime_error_tracker_tests",
-        "ai_aim_host_context_tests",
-        "ai_aim_runtime_preflight_tests",
-        "ai_aim_config_persistence_tests",
-        "ai_aim_settings_tests",
-        "mouse_motion_dispatcher_tests",
-        "ai_aim_coordinator_tests",
-        "pubg_ai_aim_core_tests"
-      ]
+      "configuration": "Release",
+      "targets": ["package_release_runtime"]
     },
     {
       "name": "windows-x64-release-tests",
@@ -124,6 +49,35 @@
       "configurePreset": "windows-x64-release-tests",
       "configuration": "Release",
       "targets": [
+        "recoil_resolution_tests",
+        "recoil_model_tests",
+        "ballistics_tests",
+        "marker_matcher_tests",
+        "mortar_control_tests",
+        "throwable_control_tests",
+        "c4_timer_tests",
+        "rocket_ruler_tests",
+        "vss_ruler_tests",
+        "crossbow_ruler_tests",
+        "map_pipeline_tests",
+        "sniper_breath_tests",
+        "input_sequence_tests",
+        "weapon_capabilities_tests",
+        "recognition_thread_tests",
+        "frame_deadline_tests",
+        "weapon_icon_model_tests",
+        "recognition_pipeline_tests",
+        "hotkey_manager_tests",
+        "input_controller_tests",
+        "config_persistence_tests",
+        "resolution_selection_tests",
+        "screen_capture_tests",
+        "icon_screen_capture_tests",
+        "region_layout_tests",
+        "automatic_region_layout_tests",
+        "region_manager_tests",
+        "scale_calibration_tests",
+        "region_calibration_ui_tests",
         "overlay_window_message_tests",
         "equipment_selection_tests",
         "primary_hotkeys_tests",
@@ -131,7 +85,13 @@
         "ai_aim_settings_window_tests",
         "display_settings_window_tests",
         "status_hud_layout_tests",
+        "status_hud_tests",
         "shutdown_sequence_tests",
+        "assistant_routing_tests",
+        "app_integration_tests",
+        "automatic_region_preview_tests",
+        "passive_input_tests",
+        "stop_wait_tests",
         "scope_exit_tests",
         "game_menu_state_tracker_tests",
         "latest_render_publication_tests",
@@ -147,17 +107,6 @@
     }
   ],
   "testPresets": [
-    {
-      "name": "windows-x64-debug-tests",
-      "displayName": "Run Windows x64 Debug Tests",
-      "configurePreset": "windows-x64-debug-tests",
-      "output": {
-        "outputOnFailure": true
-      },
-      "execution": {
-        "noTestsAction": "error"
-      }
-    },
     {
       "name": "windows-x64-release-tests",
       "displayName": "Run Windows x64 Release Tests",

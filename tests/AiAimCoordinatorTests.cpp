@@ -748,6 +748,38 @@ void testCurrentFactoryFailurePublishesErrorAndDisables() {
     coordinator.shutdown();
 }
 
+void testUnknownAndNullFactoryFailuresRecoverWithoutAuthorizingFailedSink() {
+    for (const bool unknown : {false, true}) {
+        auto backend = std::make_shared<RecordingBackend>();
+        auto dispatcher = pubg::makeMouseMotionDispatcher(backend);
+        std::shared_ptr<aim::IMotionSink> failed_sink;
+        pubg::AiAimCoordinator coordinator(dispatcher,
+            [&](std::shared_ptr<aim::IMotionSink> sink, std::stop_token) -> pubg::AiAimCoordinator::ModuleBuild {
+                failed_sink = std::move(sink);
+                if (unknown) throw 42;
+                return {};
+            });
+        coordinator.updateCombatContext(combatWithWeapon());
+        coordinator.updateActivation(allowedActivation());
+        coordinator.setEnabled(true);
+        require(waitUntil([&] { return coordinator.status().state == pubg::AiAimRuntimeState::Error; }),
+                "unknown/null factory failure did not publish Error");
+        require(coordinator.status().detail == (unknown ? "unknown AI initialization error" : "AI module factory returned null") &&
+                !coordinator.desiredEnabled(), "initialization failure cleanup/detail changed");
+        require(coordinator.updateConfiguration(
+            [](std::shared_ptr<aim::IMotionSink> sink, std::stop_token) { return makeExternalModuleBuild(std::move(sink)); },
+            externalModuleConfig(), 5s), "replacement configuration after failure rejected");
+        coordinator.setEnabled(true);
+        coordinator.updateActivation(allowedActivation());
+        require(waitUntil([&] { return coordinator.status().state == pubg::AiAimRuntimeState::Ready; }),
+                "factory failure prevented retry");
+        const auto submitted = dispatcher->snapshot().submitted;
+        failed_sink->submitAimMotion({1, 1, 1, aim::Clock::now()});
+        require(dispatcher->snapshot().submitted == submitted, "failed factory sink acquired a newer generation's authority");
+        coordinator.shutdown();
+    }
+}
+
 void testFactoryWarningUsesExistingRuntimeStatusChannel() {
     auto backend = std::make_shared<RecordingBackend>();
     auto dispatcher = pubg::makeMouseMotionDispatcher(backend);
@@ -967,14 +999,22 @@ void testExternalDetectionTraversesCoordinatorMotionGate() {
             "external detection frame was rejected");
     require(backend->waitForCalls(1),
             "external detection did not reach the shared mouse dispatcher");
+    require(coordinator.snapshot().detection_frame != nullptr, "safe external frame missing from host snapshot");
+    auto changed = combatWithWeapon();
+    changed.weapon = "M762";
+    coordinator.updateCombatContext(changed);
+    require(!coordinator.snapshot().detection_frame && coordinator.desiredEnabled(),
+            "supported weapon change retained old boxes or disabled AI");
+    require(module.load()->submitDetections(detectionFrame(2)) && backend->waitForCalls(2),
+            "supported weapon change did not accept fresh detections");
 
     auto paused = allowedActivation();
     paused.paused = true;
     coordinator.updateActivation(paused);
-    require(!module.load()->submitDetections(detectionFrame(2)),
+    require(!module.load()->submitDetections(detectionFrame(3)),
             "paused coordinator accepted an external detection frame");
     std::this_thread::sleep_for(50ms);
-    require(backend->callCount() == 1,
+    require(backend->callCount() == 2,
             "paused external detection produced mouse motion");
     coordinator.shutdown();
 }
@@ -1203,6 +1243,7 @@ int main() {
         testMainThreadStatusCallbackCanRequestShutdown();
         testOffCallbackReenableRestoresReadyStatus();
         testCurrentFactoryFailurePublishesErrorAndDisables();
+        testUnknownAndNullFactoryFailuresRecoverWithoutAuthorizingFailedSink();
         testFactoryWarningUsesExistingRuntimeStatusChannel();
         testLifecycleSwitchDoesNotWaitForBlockedStatusObserver();
         testRuntimeStatusCarriesLifecycleGenerationAndRevision();

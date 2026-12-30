@@ -1,4 +1,7 @@
 #include "OverlayWindow.hpp"
+#include "TextEncoding.hpp"
+#include "ScopeExit.hpp"
+#include <algorithm>
 
 #ifdef _WIN32
 #include <objidl.h>
@@ -25,11 +28,9 @@ void ensureGdiplus() {
 }
 
 Gdiplus::Color gdipColor(const cv::Scalar& bgr, int alpha) {
-    return Gdiplus::Color(
-        std::clamp(alpha, 0, 255),
-        std::clamp(static_cast<int>(std::round(bgr[2])), 0, 255),
-        std::clamp(static_cast<int>(std::round(bgr[1])), 0, 255),
-        std::clamp(static_cast<int>(std::round(bgr[0])), 0, 255));
+    return Gdiplus::Color(std::clamp(alpha, 0, 255), static_cast<int>(std::round(std::clamp(bgr[2], 0.0, 255.0))),
+                          static_cast<int>(std::round(std::clamp(bgr[1], 0.0, 255.0))),
+                          static_cast<int>(std::round(std::clamp(bgr[0], 0.0, 255.0))));
 }
 
 void addRoundedRectPath(Gdiplus::GraphicsPath& path, float x1, float y1, float x2, float y2, float radius) {
@@ -48,6 +49,62 @@ void addRoundedRectPath(Gdiplus::GraphicsPath& path, float x1, float y1, float x
 const wchar_t* fontFamilyName() {
     return L"Microsoft YaHei";
 }
+} // namespace
+#endif
+
+#ifdef _WIN32
+namespace {
+struct OverlaySurface {
+    HDC dc = nullptr;
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ previous = nullptr;
+    int width = 0, height = 0;
+    ~OverlaySurface() {
+        reset();
+    }
+    void reset() noexcept {
+        if (dc && previous)
+            SelectObject(dc, previous);
+        if (bitmap)
+            DeleteObject(bitmap);
+        if (dc)
+            DeleteDC(dc);
+        dc = nullptr;
+        bitmap = nullptr;
+        previous = nullptr;
+        width = height = 0;
+    }
+    bool prepare(HDC screen, int w, int h) {
+        if (dc && width == w && height == h)
+            return true;
+        reset();
+        dc = CreateCompatibleDC(screen);
+        if (!dc)
+            return false;
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        bitmap = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bitmap || !bits) {
+            reset();
+            return false;
+        }
+        previous = SelectObject(dc, bitmap);
+        if (!previous || previous == HGDI_ERROR) {
+            previous = nullptr;
+            reset();
+            return false;
+        }
+        width = w;
+        height = h;
+        return true;
+    }
+};
 } // namespace
 #endif
 
@@ -86,11 +143,14 @@ bool OverlayWindow::create(const std::wstring& title, int width, int height, boo
     return createAt(title, 0, 0, width, height, click_through, exclude_from_capture);
 }
 
-bool OverlayWindow::createAt(const std::wstring& title, int left, int top, int width, int height,
-                             bool click_through, bool exclude_from_capture) {
+bool OverlayWindow::createAt(const std::wstring& title, int left, int top, int width, int height, bool click_through,
+                             bool exclude_from_capture) {
     close();
+    if (width <= 0 || height <= 0)
+        return false;
 #ifdef _WIN32
     destroying_.store(false);
+    render_pending_.store(false);
 #endif
     left_ = left;
     top_ = top;
@@ -99,23 +159,21 @@ bool OverlayWindow::createAt(const std::wstring& title, int left, int top, int w
 #ifdef _WIN32
     ensureGdiplus();
     const wchar_t* cls = L"PUBGAssistant-cppOverlay";
-    static bool registered = false;
-    if (!registered) {
+    static std::once_flag register_once;
+    std::call_once(register_once, [cls] {
         WNDCLASSW wc{};
         wc.lpfnWndProc = OverlayWindow::wndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.lpszClassName = cls;
         wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
         RegisterClassW(&wc);
-        registered = true;
-    }
+    });
     DWORD ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
     if (click_through) {
         ex |= WS_EX_TRANSPARENT;
     }
-    hwnd_ = CreateWindowExW(
-        ex, cls, title.c_str(), WS_POPUP,
-        left, top, width, height, nullptr, nullptr, GetModuleHandleW(nullptr), this);
+    hwnd_ = CreateWindowExW(ex, cls, title.c_str(), WS_POPUP, left, top, width, height, nullptr, nullptr,
+                            GetModuleHandleW(nullptr), this);
     if (!hwnd_) {
         return false;
     }
@@ -159,8 +217,13 @@ void OverlayWindow::setCommands(std::vector<OverlayCommand> commands) {
         return;
     }
 #endif
+    std::erase_if(commands, [](const auto& c) { return !validOverlayCommand(c); });
     {
         std::lock_guard lock(mutex_);
+#ifdef _WIN32
+        if (destroying_.load())
+            return;
+#endif
         commands_ = std::move(commands);
     }
 #ifdef _WIN32
@@ -209,8 +272,9 @@ void OverlayWindow::requestRender() {
     }
     if (isOwnerThread()) {
         renderLayered();
-    } else {
-        PostMessageW(hwnd_, kOverlayRenderMessage, 0, 0);
+    } else if (!render_pending_.exchange(true)) {
+        if (!PostMessageW(hwnd_, kOverlayRenderMessage, 0, 0))
+            render_pending_.store(false);
     }
 }
 
@@ -231,35 +295,13 @@ void OverlayWindow::renderLayered() {
     if (!screen_dc) {
         return;
     }
-    HDC mem_dc = CreateCompatibleDC(screen_dc);
-    if (!mem_dc) {
-        ReleaseDC(nullptr, screen_dc);
+    const ScopeExit release_screen([&]() noexcept { ReleaseDC(nullptr, screen_dc); });
+    // Rendering is serialized above. Share one scratch DIB across all windows
+    // so each full-screen overlay does not retain an extra 32 MiB at 4K.
+    static OverlaySurface surface;
+    if (!surface.prepare(screen_dc, width_, height_))
         return;
-    }
-    BITMAPINFO bi{};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = width_;
-    bi.bmiHeader.biHeight = -height_;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP dib = CreateDIBSection(screen_dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!dib || !bits) {
-        if (dib) {
-            DeleteObject(dib);
-        }
-        DeleteDC(mem_dc);
-        ReleaseDC(nullptr, screen_dc);
-        return;
-    }
-    HGDIOBJ old_bitmap = SelectObject(mem_dc, dib);
-    if (!old_bitmap) {
-        DeleteObject(dib);
-        DeleteDC(mem_dc);
-        ReleaseDC(nullptr, screen_dc);
-        return;
-    }
+    const HDC mem_dc = surface.dc;
 
     {
         Gdiplus::Graphics graphics(mem_dc);
@@ -276,19 +318,18 @@ void OverlayWindow::renderLayered() {
             Gdiplus::SolidBrush brush(color);
             switch (cmd.type) {
             case OverlayCommand::Type::Line:
-                graphics.DrawLine(&pen,
-                                  static_cast<Gdiplus::REAL>(cmd.x1), static_cast<Gdiplus::REAL>(cmd.y1),
+                graphics.DrawLine(&pen, static_cast<Gdiplus::REAL>(cmd.x1), static_cast<Gdiplus::REAL>(cmd.y1),
                                   static_cast<Gdiplus::REAL>(cmd.x2), static_cast<Gdiplus::REAL>(cmd.y2));
                 break;
             case OverlayCommand::Type::Rect:
                 if (cmd.width > 0) {
-                    graphics.DrawRectangle(&pen,
-                                           static_cast<Gdiplus::REAL>(cmd.x1), static_cast<Gdiplus::REAL>(cmd.y1),
-                                           static_cast<Gdiplus::REAL>(cmd.x2 - cmd.x1), static_cast<Gdiplus::REAL>(cmd.y2 - cmd.y1));
+                    graphics.DrawRectangle(&pen, static_cast<Gdiplus::REAL>(cmd.x1), static_cast<Gdiplus::REAL>(cmd.y1),
+                                           static_cast<Gdiplus::REAL>(cmd.x2 - cmd.x1),
+                                           static_cast<Gdiplus::REAL>(cmd.y2 - cmd.y1));
                 } else {
-                    graphics.FillRectangle(&brush,
-                                           static_cast<Gdiplus::REAL>(cmd.x1), static_cast<Gdiplus::REAL>(cmd.y1),
-                                           static_cast<Gdiplus::REAL>(cmd.x2 - cmd.x1), static_cast<Gdiplus::REAL>(cmd.y2 - cmd.y1));
+                    graphics.FillRectangle(
+                        &brush, static_cast<Gdiplus::REAL>(cmd.x1), static_cast<Gdiplus::REAL>(cmd.y1),
+                        static_cast<Gdiplus::REAL>(cmd.x2 - cmd.x1), static_cast<Gdiplus::REAL>(cmd.y2 - cmd.y1));
                 }
                 break;
             case OverlayCommand::Type::RoundedRect: {
@@ -305,14 +346,12 @@ void OverlayWindow::renderLayered() {
             }
             case OverlayCommand::Type::Circle:
                 if (cmd.width > 0) {
-                    graphics.DrawEllipse(&pen,
-                                         static_cast<Gdiplus::REAL>(cmd.x1 - cmd.radius),
+                    graphics.DrawEllipse(&pen, static_cast<Gdiplus::REAL>(cmd.x1 - cmd.radius),
                                          static_cast<Gdiplus::REAL>(cmd.y1 - cmd.radius),
                                          static_cast<Gdiplus::REAL>(cmd.radius * 2.0),
                                          static_cast<Gdiplus::REAL>(cmd.radius * 2.0));
                 } else {
-                    graphics.FillEllipse(&brush,
-                                         static_cast<Gdiplus::REAL>(cmd.x1 - cmd.radius),
+                    graphics.FillEllipse(&brush, static_cast<Gdiplus::REAL>(cmd.x1 - cmd.radius),
                                          static_cast<Gdiplus::REAL>(cmd.y1 - cmd.radius),
                                          static_cast<Gdiplus::REAL>(cmd.radius * 2.0),
                                          static_cast<Gdiplus::REAL>(cmd.radius * 2.0));
@@ -322,10 +361,10 @@ void OverlayWindow::renderLayered() {
             case OverlayCommand::Type::TextCenter: {
                 const auto wide = widen(cmd.text);
                 Gdiplus::FontFamily family(fontFamilyName());
-                const Gdiplus::FontFamily* font_family = family.IsAvailable()
-                    ? &family
-                    : Gdiplus::FontFamily::GenericSansSerif();
-                Gdiplus::Font font(font_family, static_cast<Gdiplus::REAL>(cmd.font_size), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+                const Gdiplus::FontFamily* font_family =
+                    family.IsAvailable() ? &family : Gdiplus::FontFamily::GenericSansSerif();
+                Gdiplus::Font font(font_family, static_cast<Gdiplus::REAL>(cmd.font_size), Gdiplus::FontStyleBold,
+                                   Gdiplus::UnitPixel);
                 if (font.GetLastStatus() != Gdiplus::Ok) {
                     break;
                 }
@@ -334,7 +373,8 @@ void OverlayWindow::renderLayered() {
                     format.SetAlignment(Gdiplus::StringAlignmentCenter);
                     format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
                     Gdiplus::RectF rect(static_cast<Gdiplus::REAL>(cmd.x1), static_cast<Gdiplus::REAL>(cmd.y1),
-                                        static_cast<Gdiplus::REAL>(cmd.x2 - cmd.x1), static_cast<Gdiplus::REAL>(cmd.y2 - cmd.y1));
+                                        static_cast<Gdiplus::REAL>(cmd.x2 - cmd.x1),
+                                        static_cast<Gdiplus::REAL>(cmd.y2 - cmd.y1));
                     graphics.DrawString(wide.c_str(), static_cast<INT>(wide.size()), &font, rect, &format, &brush);
                 } else {
                     Gdiplus::PointF point(static_cast<Gdiplus::REAL>(cmd.x1), static_cast<Gdiplus::REAL>(cmd.y1));
@@ -354,11 +394,6 @@ void OverlayWindow::renderLayered() {
     SIZE size{width_, height_};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     UpdateLayeredWindow(hwnd_, screen_dc, &dst, &size, mem_dc, &src, 0, &blend, ULW_ALPHA);
-
-    SelectObject(mem_dc, old_bitmap);
-    DeleteObject(dib);
-    DeleteDC(mem_dc);
-    ReleaseDC(nullptr, screen_dc);
 }
 
 LRESULT CALLBACK OverlayWindow::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -376,6 +411,8 @@ LRESULT CALLBACK OverlayWindow::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         }
         break;
     case kOverlayRenderMessage:
+        if (self)
+            self->render_pending_.store(false);
         if (self && !self->destroying_.load()) {
             self->renderLayered();
             return 0;
@@ -409,97 +446,12 @@ LRESULT CALLBACK OverlayWindow::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 }
 
 void OverlayWindow::paint() {
-    PAINTSTRUCT ps;
-    HDC hdc = BeginPaint(hwnd_, &ps);
-    HDC mem_dc = CreateCompatibleDC(hdc);
-    HBITMAP mem_bitmap = CreateCompatibleBitmap(hdc, width_, height_);
-    HGDIOBJ old_bitmap = SelectObject(mem_dc, mem_bitmap);
-
-    RECT rc{0, 0, width_, height_};
-    HBRUSH black = CreateSolidBrush(RGB(0, 0, 0));
-    FillRect(mem_dc, &rc, black);
-    DeleteObject(black);
-
-    std::vector<OverlayCommand> commands;
-    {
-        std::lock_guard lock(mutex_);
-        commands = commands_;
-    }
-
-    SetBkMode(mem_dc, TRANSPARENT);
-    for (const auto& cmd : commands) {
-        COLORREF color = RGB(static_cast<int>(cmd.bgr[2]), static_cast<int>(cmd.bgr[1]), static_cast<int>(cmd.bgr[0]));
-        HPEN pen = CreatePen(PS_SOLID, cmd.width, color);
-        HGDIOBJ old_pen = SelectObject(mem_dc, pen);
-        HBRUSH brush = CreateSolidBrush(color);
-        HGDIOBJ old_brush = SelectObject(mem_dc, brush);
-
-        switch (cmd.type) {
-        case OverlayCommand::Type::Line:
-            MoveToEx(mem_dc, static_cast<int>(cmd.x1), static_cast<int>(cmd.y1), nullptr);
-            LineTo(mem_dc, static_cast<int>(cmd.x2), static_cast<int>(cmd.y2));
-            break;
-        case OverlayCommand::Type::Rect:
-            SelectObject(mem_dc, GetStockObject(NULL_BRUSH));
-            Rectangle(mem_dc, static_cast<int>(cmd.x1), static_cast<int>(cmd.y1), static_cast<int>(cmd.x2), static_cast<int>(cmd.y2));
-            break;
-        case OverlayCommand::Type::RoundedRect:
-            if (cmd.width <= 0) {
-                SelectObject(mem_dc, GetStockObject(NULL_PEN));
-            }
-            RoundRect(mem_dc,
-                      static_cast<int>(cmd.x1), static_cast<int>(cmd.y1),
-                      static_cast<int>(cmd.x2), static_cast<int>(cmd.y2),
-                      static_cast<int>(cmd.radius * 2), static_cast<int>(cmd.radius * 2));
-            break;
-        case OverlayCommand::Type::Circle:
-            Ellipse(mem_dc,
-                    static_cast<int>(cmd.x1 - cmd.radius), static_cast<int>(cmd.y1 - cmd.radius),
-                    static_cast<int>(cmd.x1 + cmd.radius), static_cast<int>(cmd.y1 + cmd.radius));
-            break;
-        case OverlayCommand::Type::Text: {
-            HFONT font = CreateFontW(-static_cast<int>(std::lround(cmd.font_size)), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                     DEFAULT_PITCH, L"Microsoft YaHei");
-            HGDIOBJ old_font = SelectObject(mem_dc, font);
-            SetTextColor(mem_dc, color);
-            auto text = widen(cmd.text);
-            TextOutW(mem_dc, static_cast<int>(cmd.x1), static_cast<int>(cmd.y1), text.c_str(), static_cast<int>(text.size()));
-            SelectObject(mem_dc, old_font);
-            DeleteObject(font);
-            break;
-        }
-        case OverlayCommand::Type::TextCenter: {
-            HFONT font = CreateFontW(-static_cast<int>(std::lround(cmd.font_size)), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                     DEFAULT_PITCH, L"Microsoft YaHei");
-            HGDIOBJ old_font = SelectObject(mem_dc, font);
-            SetTextColor(mem_dc, color);
-            auto text = widen(cmd.text);
-            RECT text_rect{static_cast<LONG>(cmd.x1), static_cast<LONG>(cmd.y1),
-                           static_cast<LONG>(cmd.x2), static_cast<LONG>(cmd.y2)};
-            DrawTextW(mem_dc, text.c_str(), static_cast<int>(text.size()), &text_rect,
-                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(mem_dc, old_font);
-            DeleteObject(font);
-            break;
-        }
-        case OverlayCommand::Type::Clear:
-            break;
-        }
-
-        SelectObject(mem_dc, old_pen);
-        SelectObject(mem_dc, old_brush);
-        DeleteObject(pen);
-        DeleteObject(brush);
-    }
-
-    BitBlt(hdc, 0, 0, width_, height_, mem_dc, 0, 0, SRCCOPY);
-    SelectObject(mem_dc, old_bitmap);
-    DeleteObject(mem_bitmap);
-    DeleteDC(mem_dc);
+    PAINTSTRUCT ps{};
+    BeginPaint(hwnd_, &ps);
     EndPaint(hwnd_, &ps);
+    renderLayered();
 }
+
 #endif
 
 } // namespace pubg

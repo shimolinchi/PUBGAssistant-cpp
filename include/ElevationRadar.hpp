@@ -1,6 +1,10 @@
 #pragma once
 
-#include "MinimapRadar.hpp"
+#include "Config.hpp"
+#include "RegionManager.hpp"
+#include "ScreenCapture.hpp"
+#include "MarkerMatcher.hpp"
+#include "RecognitionThread.hpp"
 
 namespace pubg {
 
@@ -9,7 +13,7 @@ namespace pubg {
 class ElevationRadar {
 public:
     // config 提供颜色阈值和模板路径，regions 提供 elevation_region。
-    ElevationRadar(Config& config, RegionManager& regions, int fps = 30);
+    ElevationRadar(Config& config, RegionManager& regions, int fps = 30, FrameCaptureFactory capture_factory = {});
 
     // 停止后台线程。
     ~ElevationRadar();
@@ -40,6 +44,11 @@ private:
 
     // 后台循环：截图、HSV 阈值、轮廓定位、计算 y/height 比例。
     void run();
+    void clearObservation();
+    FrameCaptureFactory capture_factory_;
+    std::shared_ptr<const RegionLayout> published_layout_;
+    std::uint64_t colors_revision_ = 0;
+    RecognitionThread worker_{"ElevationRadar"};
 
     // 外部依赖：配置提供颜色阈值和模板路径，RegionManager 提供 elevation_region。
     Config& config_;
@@ -48,17 +57,11 @@ private:
     // 检测节奏、颜色阈值和标点模板缓存。
     int fps_ = 30;
     std::vector<MarkerColor> colors_;
-    std::vector<cv::Mat> point_templates_;
-    int max_tpl_w_ = 1;
-    int max_tpl_h_ = 1;
-    cv::Mat kernel_ = cv::Mat::ones(3, 3, CV_8U);
+    MarkerMatcher matcher_;
 
     // 后台线程和显示开关。
     mutable std::mutex mutex_;
-    std::atomic_bool enabled_{false};
     std::atomic_bool display_{true};
-    std::atomic_bool stop_{false};
-    std::thread worker_;
 
     // 最近一次各颜色标点的高度比例，供迫击炮距离修正使用。
     ElevationMap elevations_;

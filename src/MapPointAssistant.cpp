@@ -1,4 +1,5 @@
 #include "MapPointAssistant.hpp"
+#include "MapGeometry.hpp"
 
 namespace pubg {
 
@@ -69,6 +70,8 @@ std::vector<std::string> MapPointAssistant::categoryKeysForGroup(const std::stri
 }
 
 void MapPointAssistant::render() {
+    const auto ticket = render_publication_.issue();
+    auto clear = [&] { render_publication_.publishIfLatest(ticket, [this] { overlay_.clear(); }); };
     bool enabled = false;
     std::string current_map;
     std::string marker_size;
@@ -81,11 +84,13 @@ void MapPointAssistant::render() {
         groups = groups_;
     }
     if (!enabled) {
-        overlay_.clear();
+        clear();
         return;
     }
-    auto rect = regions_.getRealRegion("largemap_region");
+    const auto layout = regions_.layoutSnapshot();
+    const auto rect = layout->region("largemap_region");
     if (!rect) {
+        clear();
         return;
     }
 
@@ -105,9 +110,13 @@ void MapPointAssistant::render() {
         return maps.contains(normalized) ? maps[normalized] : Json();
     });
     if (!data.is_object()) {
+        clear();
         return;
     }
 
+    Rect local_rect = *rect;
+    local_rect.left -= regions_.screenLeft();
+    local_rect.top -= regions_.screenTop();
     const int radius = marker_size == "small" ? 2 : (marker_size == "large" ? 4 : 3);
     const int line_width = marker_size == "large" ? 3 : 1;
     std::vector<OverlayCommand> cmds;
@@ -126,13 +135,14 @@ void MapPointAssistant::render() {
             const auto style = styleForCategory(key);
             bool has_any = false;
             for (const auto& pt : data[key]) {
-                if (!pt.is_array() || pt.size() < 2) {
+                if (!pt.is_array() || pt.size() < 2 || !pt[0].is_number() || !pt[1].is_number()) {
                     continue;
                 }
                 const double nx = pt[0].get<double>();
                 const double ny = pt[1].get<double>();
-                const double x = rect->left + rect->width * (0.5 + nx / 2.0);
-                const double y = rect->top + rect->height * (0.5 - ny / 2.0);
+                const auto point = mapNormalizedPoint(nx, ny, local_rect);
+                if (!point) continue;
+                const auto [x, y] = *point;
                 cmds.push_back({OverlayCommand::Type::Circle, x, y, 0, 0, static_cast<double>(radius), "", style.color, line_width});
                 has_any = true;
             }
@@ -148,7 +158,8 @@ void MapPointAssistant::render() {
         cmds.push_back({OverlayCommand::Type::Text, 53.0, legend_y - 8.0, 0, 0, 0, name, color, 1, 13});
         legend_y += 22.0;
     }
-    overlay_.setCommands(std::move(cmds));
+    if (layout != regions_.layoutSnapshot()) { clear(); return; }
+    render_publication_.publishIfLatest(ticket, [&] { overlay_.setCommands(std::move(cmds)); });
     overlay_.pumpMessages();
 }
 

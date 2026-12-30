@@ -4,9 +4,11 @@
 #include "OverlayWindow.hpp"
 #include "RegionManager.hpp"
 #include "ScreenCapture.hpp"
-#include "TemplateMatcher.hpp"
+#include "MarkerMatcher.hpp"
+#include "RecognitionThread.hpp"
 
 #include <condition_variable>
+#include "LatestRenderPublication.hpp"
 
 namespace pubg {
 
@@ -14,7 +16,7 @@ namespace pubg {
 // 大地图测距热键（默认 F5）触发后进入等待点击/计算模式，截取 largemap_region，识别大地图标点并把结果显示在小地图上方。
 class LargeMapRadar {
 public:
-    LargeMapRadar(Config& config, RegionManager& regions);
+    LargeMapRadar(Config& config, RegionManager& regions, FrameCaptureFactory capture_factory = {});
     ~LargeMapRadar();
 
     // 开关结果 HUD 显示。通常跟 F2 瞄准辅助同步。
@@ -43,18 +45,15 @@ private:
     void workerLoop();
 
     // 截取大地图并匹配各颜色标点。
-    void processSingleFrame(int player_x, int player_y);
+    void processSingleFrame(int player_x, int player_y, std::uint64_t epoch);
 
     // 在 HUD 上显示等待点击、计算中或结果卡片。
-    void renderHud(const std::string& prompt = {});
+    void renderHud(const std::string& prompt = {}, std::uint64_t expected_epoch = 0);
 
     Config& config_;
     RegionManager& regions_;
     std::vector<MarkerColor> colors_;
-    std::vector<cv::Mat> point_templates_;
-    int max_tpl_w_ = 1;
-    int max_tpl_h_ = 1;
-    cv::Mat kernel_ = cv::Mat::ones(3, 3, CV_8U);
+    MarkerMatcher matcher_;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::atomic_bool display_{false};
@@ -68,7 +67,11 @@ private:
     int manual_x2_ = 0;
     int manual_y2_ = 0;
     double manual_distance_m_ = 0.0;
-    std::atomic_bool cancel_requested_{false};
+    std::atomic_uint64_t epoch_{1};
+    std::uint64_t job_epoch_ = 0;
+    std::shared_ptr<const RegionLayout> manual_layout_;
+    FrameCaptureFactory capture_factory_;
+    LatestRenderPublication render_publication_;
     // 待处理的一次性测距任务：点击在钩子线程写入，工作线程取出执行。
     bool job_pending_ = false;
     int job_x_ = 0;

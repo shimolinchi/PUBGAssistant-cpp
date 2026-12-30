@@ -11,6 +11,16 @@ void require(bool condition, const char* message) {
 int main() {
     try {
         const auto original = pubg::statusHudLayout(13.0, 25.0);
+        const auto origin = pubg::statusHudPosition(1920, 1080, 0, 0, original);
+        require(origin.x == 35 && origin.y == 780, "default HUD origin changed");
+        const auto moved = pubg::statusHudPosition(3840, 2160, 10, -20, original);
+        require(moved.x == 419 && moved.y == 1428, "4K relative positioning failed");
+        const auto edge = pubg::statusHudPosition(1920, 1080, 100, 100, original);
+        require(edge.x <= 1320 && edge.y + original.weapons_y + 2 * original.line_gap + 26 <= 1080,
+                "HUD position escaped screen bounds");
+        const auto invalid_position = pubg::statusHudPosition(1920, 1080,
+            std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(), original);
+        require(invalid_position.x == origin.x && invalid_position.y == origin.y, "invalid position did not fall back");
         require(original.switch_stride == 35.0 && original.switches_y == 33.0 &&
                 original.weapons_y == 58.0 && original.line_gap == 25.0,
                 "legacy layout changed at the default font size");

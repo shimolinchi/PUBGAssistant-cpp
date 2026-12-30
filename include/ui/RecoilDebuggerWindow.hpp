@@ -7,6 +7,7 @@
 #include <QWidget>
 
 #include "RecoilControl.hpp"
+#include "Config.hpp"
 #include "ui/CurveEditor.hpp"
 
 namespace pubg::ui {

@@ -326,7 +326,7 @@ void testSaveFlushesLatestValueBeforeWriting() {
             "save outcome was not reported");
 }
 
-void testCloseHideAndDestructionFlushWithoutDiskWrites() {
+void testCloseHideAndDestructionSave() {
     Fixture fixture;
     const auto original_file = readText(fixture.mainPath());
     {
@@ -354,7 +354,36 @@ void testCloseHideAndDestructionFlushWithoutDiskWrites() {
     }
     require(nearlyEqual(fixture.value("status_font_size"), 17.5), "direct auxiliary destruction dropped the final value");
     require(destructor_redraws == 0, "destruction called back into the closing owner");
-    require(readText(fixture.mainPath()) == original_file, "closing an unsaved display window wrote to disk");
+    require(nearlyEqual(Json::parse(readText(fixture.mainPath()))["ui_state"]["display"]["status_font_size"].get<double>(), 17.5),
+            "shutdown did not save the final preview");
+}
+
+void testPositionPreviewAndExitPersistence() {
+    Fixture fixture;
+    const auto original_file = readText(fixture.mainPath());
+    {
+        DisplaySettingsWindow window(fixture.config);
+        int redraws = 0;
+        QObject::connect(&window, &DisplaySettingsWindow::hudChanged, [&] { ++redraws; });
+        slider(window, "status_offset_x")->setValue(125);
+        slider(window, "status_offset_y")->setValue(-230);
+        processPreviewFrame();
+        require(redraws == 1 && nearlyEqual(fixture.value("status_offset_x"), 12.5), "position preview failed");
+        require(readText(fixture.mainPath()) == original_file, "position preview wrote prematurely");
+        QHideEvent hide;
+        QApplication::sendEvent(&window, &hide);
+    }
+    require(fixture.config.load(), "cannot reload saved position");
+    require(nearlyEqual(fixture.value("status_offset_y"), -23), "hide did not persist vertical position");
+    {
+        DisplaySettingsWindow reopened(fixture.config);
+        require(slider(reopened, "status_offset_x")->value() == 125, "saved position did not restore");
+        control<QPushButton>(reopened, "statusPositionReset")->click();
+        QCloseEvent close;
+        QApplication::sendEvent(&reopened, &close);
+    }
+    require(fixture.config.load() && nearlyEqual(fixture.value("status_offset_x"), 0) &&
+            nearlyEqual(fixture.value("status_offset_y"), 0), "reset position did not persist on close");
 }
 
 void testOpacityPreviewDoesNotRebuildThemeOrLoseSliderState() {
@@ -433,7 +462,8 @@ int main(int argc, char** argv) {
         testRapidChangesCoalesceButContinueAcrossFrames();
         testSliderReleaseImmediatelyFlushesLatestValue();
         testSaveFlushesLatestValueBeforeWriting();
-        testCloseHideAndDestructionFlushWithoutDiskWrites();
+        testCloseHideAndDestructionSave();
+        testPositionPreviewAndExitPersistence();
         testOpacityPreviewDoesNotRebuildThemeOrLoseSliderState();
         testThemeButtonsStillPreviewAndSave();
         saveOptionalPreview();

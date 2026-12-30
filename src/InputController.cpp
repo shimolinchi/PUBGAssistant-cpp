@@ -1,4 +1,9 @@
 #include "InputController.hpp"
+#include "BuildConfig.hpp"
+#include <algorithm>
+#include <cctype>
+#include <limits>
+#include <string_view>
 
 namespace pubg {
 
@@ -7,6 +12,11 @@ void InputController::moveMouseRelative(int dx, int dy) {
 }
 
 bool InputController::tryMoveMouseRelative(int dx, int dy, unsigned long* error_code) noexcept {
+#if !PUBG_ENABLE_INPUT_CONTROL
+    (void)dx; (void)dy;
+    if (error_code) *error_code = 5; // ERROR_ACCESS_DENIED
+    return false;
+#else
 #ifdef _WIN32
     if (error_code) {
         *error_code = ERROR_SUCCESS;
@@ -36,99 +46,96 @@ bool InputController::tryMoveMouseRelative(int dx, int dy, unsigned long* error_
     }
     return true;
 #endif
-}
-
-void InputController::keyDown(int vk) {
-#ifdef _WIN32
-    INPUT input{};
-    input.type = INPUT_KEYBOARD;
-    input.ki.wVk = static_cast<WORD>(vk);
-    SendInput(1, &input, sizeof(INPUT));
-#else
-    (void)vk;
 #endif
 }
 
-void InputController::keyUp(int vk) {
-#ifdef _WIN32
-    INPUT input{};
-    input.type = INPUT_KEYBOARD;
-    input.ki.wVk = static_cast<WORD>(vk);
-    input.ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(1, &input, sizeof(INPUT));
-#else
-    (void)vk;
-#endif
-}
-
-void InputController::mouseLeftDown() {
-#ifdef _WIN32
-    INPUT input{};
-    input.type = INPUT_MOUSE;
-    input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-    SendInput(1, &input, sizeof(INPUT));
-#endif
-}
-
-void InputController::mouseLeftUp() {
-#ifdef _WIN32
-    INPUT input{};
-    input.type = INPUT_MOUSE;
-    input.mi.dwFlags = MOUSEEVENTF_LEFTUP;
-    SendInput(1, &input, sizeof(INPUT));
-#endif
-}
-
-void InputController::mouseRightDown() {
-#ifdef _WIN32
-    INPUT input{};
-    input.type = INPUT_MOUSE;
-    input.mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
-    SendInput(1, &input, sizeof(INPUT));
-#endif
-}
-
-void InputController::mouseRightUp() {
-#ifdef _WIN32
-    INPUT input{};
-    input.type = INPUT_MOUSE;
-    input.mi.dwFlags = MOUSEEVENTF_RIGHTUP;
-    SendInput(1, &input, sizeof(INPUT));
-#endif
-}
-
-void InputController::pressVirtualKey(int vk) {
-    if (vk == VK_LBUTTON) {
-        mouseLeftDown();
-    } else if (vk == VK_RBUTTON) {
-        mouseRightDown();
-    } else {
-        keyDown(vk);
+bool InputController::trySetVirtualKey(int vk, bool down, unsigned long* error_code) noexcept {
+    if (error_code) *error_code = 0;
+    if (vk <= 0 || vk > 255) {
+        if (error_code) *error_code = 87; // ERROR_INVALID_PARAMETER
+        return false;
     }
+#if !PUBG_ENABLE_INPUT_CONTROL
+    (void)down;
+    if (error_code) *error_code = 5;
+    return false;
+#else
+#ifdef _WIN32
+    INPUT input{};
+    switch (vk) {
+    case VK_LBUTTON: input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; break;
+    case VK_RBUTTON: input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP; break;
+    case VK_MBUTTON: input.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP; break;
+    case VK_XBUTTON1: case VK_XBUTTON2:
+        input.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+        input.mi.mouseData = vk == VK_XBUTTON1 ? XBUTTON1 : XBUTTON2;
+        break;
+    default:
+        input.type = INPUT_KEYBOARD;
+        input.ki.wVk = static_cast<WORD>(vk);
+        input.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+        switch (vk) {
+        case VK_RCONTROL: case VK_RMENU: case VK_INSERT: case VK_DELETE:
+        case VK_HOME: case VK_END: case VK_PRIOR: case VK_NEXT:
+        case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
+        case VK_DIVIDE: case VK_NUMLOCK:
+            input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+        }
+    }
+    // INPUT_MOUSE is zero, so the zero-initialized mouse events need no type change.
+    SetLastError(ERROR_SUCCESS);
+    if (SendInput(1, &input, sizeof(input)) == 1) return true;
+    if (error_code) {
+        *error_code = GetLastError();
+        if (*error_code == ERROR_SUCCESS) *error_code = ERROR_GEN_FAILURE;
+    }
+    return false;
+#else
+    (void)down;
+    return true;
+#endif
+#endif
 }
 
-void InputController::releaseVirtualKey(int vk) {
-    if (vk == VK_LBUTTON) {
-        mouseLeftUp();
-    } else if (vk == VK_RBUTTON) {
-        mouseRightUp();
-    } else {
-        keyUp(vk);
-    }
-}
+void InputController::keyDown(int vk) { (void)trySetVirtualKey(vk, true); }
+void InputController::keyUp(int vk) { (void)trySetVirtualKey(vk, false); }
+void InputController::mouseLeftDown() { keyDown(VK_LBUTTON); }
+void InputController::mouseLeftUp() { keyUp(VK_LBUTTON); }
+void InputController::mouseRightDown() { keyDown(VK_RBUTTON); }
+void InputController::mouseRightUp() { keyUp(VK_RBUTTON); }
+void InputController::pressVirtualKey(int vk) { keyDown(vk); }
+void InputController::releaseVirtualKey(int vk) { keyUp(vk); }
 
 void InputController::mouseWheel(int notches) {
+    (void)tryMouseWheel(notches);
+}
+bool InputController::tryMouseWheel(int notches, unsigned long* error_code) noexcept {
+    if (error_code) *error_code = 0;
+#if !PUBG_ENABLE_INPUT_CONTROL
+    (void)notches;
+    if (error_code) *error_code = 5;
+    return false;
+#else
 #ifdef _WIN32
     if (notches == 0) {
-        return;
+        return true;
     }
     INPUT input{};
     input.type = INPUT_MOUSE;
-    input.mi.mouseData = static_cast<DWORD>(static_cast<LONG>(notches * WHEEL_DELTA));
+    input.mi.mouseData = static_cast<DWORD>(static_cast<LONG>(std::clamp<long long>(static_cast<long long>(notches) * WHEEL_DELTA,
+        std::numeric_limits<LONG>::min(), std::numeric_limits<LONG>::max())));
     input.mi.dwFlags = MOUSEEVENTF_WHEEL;
-    SendInput(1, &input, sizeof(INPUT));
+    SetLastError(ERROR_SUCCESS);
+    if (SendInput(1, &input, sizeof(INPUT)) == 1) return true;
+    if (error_code) {
+        *error_code = GetLastError();
+        if (*error_code == ERROR_SUCCESS) *error_code = ERROR_GEN_FAILURE;
+    }
+    return false;
 #else
     (void)notches;
+    return true;
+#endif
 #endif
 }
 
@@ -175,10 +182,17 @@ std::optional<bool> InputController::cursorVisibility() noexcept {
 int InputController::parseVirtualKey(const std::string& key) {
     std::string k;
     for (char c : key) {
-        if (c != '<' && c != '>') {
+        if (c != '<' && c != '>' && !std::isspace(static_cast<unsigned char>(c))) {
             k.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
         }
     }
+    if (k == "esc" || k == "escape") return 0x1B;
+    if (k == "backspace") return 0x08;
+    if (k == "insert" || k == "ins") return 0x2D;
+    if (k == "pageup" || k == "pgup") return 0x21;
+    if (k == "pagedown" || k == "pgdn") return 0x22;
+    if (k == "mouse_x1" || k == "xbutton1") return 0x05;
+    if (k == "mouse_x2" || k == "xbutton2") return 0x06;
     if (k == "end") return VK_END;
     if (k == "delete" || k == "del") return VK_DELETE;
     if (k == "home") return VK_HOME;

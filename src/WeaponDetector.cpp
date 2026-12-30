@@ -1,49 +1,50 @@
 #include "WeaponDetector.hpp"
+#include "FrameTiming.hpp"
+#include "IconTrialWorker.hpp"
+#include "IconScreenCapture.hpp"
+#include <opencv2/imgproc.hpp>
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include "WeaponCapabilities.hpp"
 
 #include <iostream>
 
 namespace pubg {
 
-WeaponDetector::WeaponDetector(Config& config, RegionManager& regions, int fps, double threshold)
-    : config_(config), regions_(regions), fps_(fps), threshold_(threshold) {
-    templates_ = TemplateMatcher::loadWeaponTemplates(config_.paths().templatesDir() / "weapons");
-    loadTargetSize();
+WeaponDetector::WeaponDetector(const std::filesystem::path& templates_root, IRegionLayoutSource& regions, int fps, double threshold, FrameCaptureFactory capture_factory, std::function<bool()> hip_aim_active)
+    : regions_(regions), fps_(fps), threshold_(threshold),
+      capture_factory_(capture_factory ? std::move(capture_factory) : makeIconScreenCapture),
+      hip_aim_active_(std::move(hip_aim_active)) {
+    trial_dir_ = templates_root.parent_path() / "icon_methods";
+    templates_ = TemplateMatcher::loadWeaponTemplates(templates_root / "weapons");
+    icon_model_ = WeaponIconModel::load(templates_root.parent_path() / "models" / "weapon_icons.xml.gz");
+    loadTargetSize(*regions_.layoutSnapshot());
 }
 
 WeaponDetector::~WeaponDetector() {
     setEnabled(false);
 }
 
-void WeaponDetector::loadTargetSize() {
-    const auto scaling = config_.read([](const Json& data) {
-        return data.value("region_scaling_settings", Json::object())
-            .value("weapon_region", Json::object());
-    });
-    if (!scaling.empty()) {
-        target_w_ = scaling.value("width", target_w_);
-        target_h_ = scaling.value("height", target_h_);
-    } else if (!templates_.empty()) {
-        target_w_ = templates_.front().edges.cols;
-        target_h_ = templates_.front().edges.rows;
-    }
+void WeaponDetector::loadTargetSize(const RegionLayout& layout) {
+    const auto size = layout.targetSize("weapon_region", {
+        templates_.empty() ? 160 : templates_.front().edges.cols,
+        templates_.empty() ? 50 : templates_.front().edges.rows});
+    target_w_ = size.width;
+    target_h_ = size.height;
 }
 
-void WeaponDetector::setEnabled(bool enabled, Callback cb) {
-    if (cb) {
-        std::lock_guard lock(mutex_);
-        callback_ = std::move(cb);
-    }
-    if (enabled && !enabled_) {
-        stop_ = false;
-        enabled_ = true;
-        worker_ = std::thread(&WeaponDetector::run, this);
-    } else if (!enabled && enabled_) {
-        stop_ = true;
-        enabled_ = false;
-        if (worker_.joinable()) {
-            worker_.join();
-        }
-    }
+bool WeaponDetector::resetObservation() {
+    std::lock_guard lock(mutex_);
+    const bool had_value = !current_weapon_.empty();
+    current_weapon_.clear(); current_score_ = 0.0;
+    pending_weapon_.clear(); pending_counter_ = 0;
+    return had_value;
+}
+
+bool WeaponDetector::setEnabled(bool enabled, Callback cb) {
+    if (cb) { std::lock_guard lock(mutex_); callback_ = std::move(cb); }
+    return worker_.setEnabled(enabled, [this] { run(); }, [this] { (void)resetObservation(); });
 }
 
 void WeaponDetector::updatePrimaryWeapons(std::optional<std::string> weapon1, std::optional<std::string> weapon2) {
@@ -62,38 +63,51 @@ WeaponDetector::Callback WeaponDetector::callbackCopy() const {
     return callback_;
 }
 
-std::pair<std::string, double> WeaponDetector::identifyOnce(ScreenCapture& capture) {
-    const auto rect = regions_.getRealRegion("weapon_region");
-    if (!rect || templates_.empty()) {
+bool WeaponDetector::available(IconMethod method) const {
+    if (method == IconMethod::Template) return true;
+    if (method == IconMethod::LocalCnn) return hasIconModel();
+    return iconTrialAvailable(trial_dir_, method);
+}
+
+WeaponDetector::Match WeaponDetector::identifyOnce(IFrameCapture& capture, IconMethod method, IconTrialWorker& trial) {
+    // Calibration is saved while this detector is alive. Read it on the
+    // capture thread so the next frame uses the committed dimensions.
+    const auto layout = regions_.layoutSnapshot();
+    loadTargetSize(*layout);
+    const auto rect = layout->region("weapon_region");
+    if (!rect || (method == IconMethod::Template && templates_.empty()) || target_w_ <= 0 || target_h_ <= 0) {
         return {"", 0.0};
     }
+    if (method == IconMethod::Hosted && !IconTrialWorker::gameForeground()) return {};
     cv::Mat bgr = capture.grabBgr(*rect);
-    if (bgr.empty()) {
-        return {"", 0.0};
+    if (bgr.empty()) throw std::runtime_error("WeaponDetector capture unavailable");
+    std::array<std::optional<std::string>, 2> primary_weapons;
+    {
+        std::lock_guard lock(mutex_);
+        primary_weapons = primary_weapons_;
+    }
+    auto allowed = [&](const std::string& name) {
+        return isSpecialWeaponIcon(name) || std::find(primary_weapons.begin(), primary_weapons.end(), name) != primary_weapons.end();
+    };
+    if (method != IconMethod::Template) {
+        auto [name, score] = method == IconMethod::LocalCnn ? icon_model_->classify(bgr) :
+            trial.classify(trial_dir_, method, bgr, [&] { return worker_.stopRequested() || method != model_requested_.load(); });
+        if (layout != regions_.layoutSnapshot()) return {};
+        return {allowed(name) ? name : std::string{}, score, true};
     }
     if (bgr.cols != target_w_ || bgr.rows != target_h_) {
         cv::resize(bgr, bgr, {target_w_, target_h_});
     }
     cv::Mat current = TemplateMatcher::preprocessWeapon(bgr);
     if (cv::countNonZero(current) < 5) {
-        return {"", 0.0};
+        return {"", 0.0, layout == regions_.layoutSnapshot()};
     }
 
-    std::vector<std::string> candidates;
-    {
-        std::lock_guard lock(mutex_);
-        for (const auto& w : primary_weapons_) {
-            if (w) {
-                candidates.push_back(*w);
-            }
-        }
-    }
-    candidates.insert(candidates.end(), special_weapons_.begin(), special_weapons_.end());
 
     std::string best;
     double best_score = 0.0;
     for (const auto& tpl : templates_) {
-        if (std::find(candidates.begin(), candidates.end(), tpl.name) == candidates.end()) {
+        if (!allowed(tpl.name)) {
             continue;
         }
         if (tpl.edges.rows > current.rows || tpl.edges.cols > current.cols) {
@@ -108,56 +122,111 @@ std::pair<std::string, double> WeaponDetector::identifyOnce(ScreenCapture& captu
             best = tpl.name;
         }
     }
+    if (layout != regions_.layoutSnapshot()) return {"", 0.0};
     const double th = best == "Grenade" ? 0.70 : threshold_;
     if (!best.empty() && best_score >= th) {
-        return {best, best_score};
+        return {best, best_score, true};
     }
-    return {"", best_score};
+    return {"", best_score, true};
+}
+
+double WeaponDetector::recognitionHz() const noexcept {
+    return nowSeconds() - last_rate_time_.load() < 2.5 ? measured_hz_.load() : 0.0;
 }
 
 void WeaponDetector::run() {
-    ScreenCapture capture;
-    while (!stop_) {
+    double first_completion = 0;
+    unsigned intervals = 0;
+    auto reset_rate = [&] {
+        first_completion = 0;
+        intervals = 0;
+        measured_hz_.store(0);
+    };
+    reset_rate();
+    std::unique_ptr<IFrameCapture> capture;
+    IconTrialWorker trial;
+    auto model_mode = model_requested_.load();
+    while (!worker_.stopRequested()) {
         const double start = nowSeconds();
-        auto [weapon, score] = identifyOnce(capture);
-        std::string notify_weapon;
-        double notify_score = 0.0;
-        bool should_notify = false;
-
-        {
-            std::lock_guard lock(mutex_);
-            if (!weapon.empty()) {
-                if (pending_weapon_ == weapon) {
-                    pending_counter_++;
-                    if (pending_counter_ >= 2 && current_weapon_ != weapon) {
-                        current_weapon_ = weapon;
-                        current_score_ = score;
-                        notify_weapon = weapon;
-                        notify_score = score;
-                        should_notify = true;
-                    }
+        worker_.guardedStep([&] {
+            const auto requested = model_requested_.load();
+            if (requested != model_mode) {
+                trial.close();
+                model_mode = requested;
+                reset_rate();
+                if (resetObservation()) if (auto cb = callbackCopy()) cb("", 0.0);
+            }
+            if (!capture) capture = capture_factory_();
+            if (!capture) throw std::runtime_error("Capture factory returned null");
+            const auto [weapon, score, valid_region] = identifyOnce(*capture, model_mode, trial);
+            if (model_mode != model_requested_.load()) return;
+            if (valid_region) {
+                const double now = nowSeconds();
+                if (first_completion == 0) {
+                    first_completion = now;
                 } else {
-                    pending_weapon_ = weapon;
-                    pending_counter_ = 1;
+                    ++intervals;
+                }
+                if (now - first_completion >= 1.0) {
+                    measured_hz_.store(intervals / (now - first_completion));
+                    last_rate_time_.store(now);
+                    intervals = 0;
+                    first_completion = now;
                 }
             } else {
-                pending_weapon_.clear();
-                pending_counter_ = 0;
-                if (!current_weapon_.empty()) {
-                    current_weapon_.clear();
-                    current_score_ = 0.0;
-                    should_notify = true;
+                reset_rate();
+            }
+            const bool aiming_through_miss = valid_region && weapon.empty() && hip_aim_active_ && hip_aim_active_();
+            std::string notify_weapon;
+            double notify_score = 0.0;
+            bool should_notify = false;
+
+            {
+                std::lock_guard lock(mutex_);
+                if (!weapon.empty()) {
+                    if (pending_weapon_ == weapon) {
+                        pending_counter_ = std::min(pending_counter_ + 1, 2);
+                        if (pending_counter_ >= 2 && current_weapon_ != weapon) {
+                            current_weapon_ = weapon;
+                            current_score_ = score;
+                            notify_weapon = weapon;
+                            notify_score = score;
+                            should_notify = true;
+                        }
+                    } else {
+                        pending_weapon_ = weapon;
+                        pending_counter_ = 1;
+                    }
+                } else {
+                    pending_weapon_.clear();
+                    pending_counter_ = 0;
+                    // The handheld icon can disappear during shoulder aim. Retain only a
+                    // previously confirmed primary still present in the loadout. Check
+                    // again every frame so release, a new match or invalid ROI ends this.
+                    if (aiming_through_miss && !current_weapon_.empty() && !isSpecialWeaponIcon(current_weapon_) &&
+                        std::find(primary_weapons_.begin(), primary_weapons_.end(), current_weapon_) != primary_weapons_.end()) return;
+                    if (!current_weapon_.empty()) {
+                        current_weapon_.clear();
+                        current_score_ = 0.0;
+                        should_notify = true;
+                    }
                 }
             }
-        }
 
-        if (should_notify) {
-            if (auto cb = callbackCopy()) {
-                cb(notify_weapon, notify_score);
+            if (should_notify) {
+                if (auto cb = callbackCopy()) {
+                    cb(notify_weapon, notify_score);
+                }
             }
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)));
+        }, [&] {
+            trial.close();
+            capture.reset();
+            reset_rate();
+            if (resetObservation()) if (auto cb = callbackCopy()) cb("", 0.0);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(model_mode == IconMethod::Hosted ? 1 : model_mode != IconMethod::Template ? std::min(10, fps_) : fps_, nowSeconds() - start)));
     }
+    reset_rate();
 }
 
 } // namespace pubg

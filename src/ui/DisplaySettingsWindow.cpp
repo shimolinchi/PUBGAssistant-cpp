@@ -9,6 +9,7 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QScrollArea>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -68,14 +69,23 @@ DisplaySettingsWindow::~DisplaySettingsWindow() {
     // MainWindow also destroys auxiliary widgets directly during shutdown.
     // Preserve the last in-memory preview without calling back into its owner.
     flushPreview(false);
+    if (dirty_) config_.save();
 }
 
 void DisplaySettingsWindow::buildUi() {
     setWindowTitle(QStringLiteral("自定义显示界面"));
     resize(520, 700);
-    setMinimumSize(480, 640);
-    auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(24, 40, 24, 22);
+    setMinimumSize(480, 560);
+    auto* outer = new QVBoxLayout(this);
+    outer->setContentsMargins(24, 40, 24, 22);
+    auto* scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto* content = new QWidget(scroll);
+    scroll->setWidget(content);
+    outer->addWidget(scroll, 1);
+    auto* root = new QVBoxLayout(content);
+    root->setContentsMargins(0, 0, 8, 0);
     root->setSpacing(10);
 
     auto addSlider = [&](const QString& title, const char* key, int minimum, int maximum,
@@ -113,6 +123,19 @@ void DisplaySettingsWindow::buildUi() {
     addSlider(QStringLiteral("左下角状态栏文字大小"), "status_font_size", 100, 220, 10, 13, 1, QStringLiteral(" px"));
     addSlider(QStringLiteral("左下角状态栏上下行间距"), "status_line_gap", 18, 40, 1, 25, 0, QStringLiteral(" px"));
     addSlider(QStringLiteral("左下角状态栏文字透明度"), "status_text_alpha", 40, 100, 100, 1, 0, QStringLiteral("%"));
+    addSlider(QStringLiteral("状态栏水平偏移（负数向左，正数向右）"), "status_offset_x", -1000, 1000, 10, 0, 1, QStringLiteral(" %"));
+    addSlider(QStringLiteral("状态栏垂直偏移（负数向上，正数向下）"), "status_offset_y", -1000, 1000, 10, 0, 1, QStringLiteral(" %"));
+    auto* reset_position = new QPushButton(QStringLiteral("恢复状态栏默认位置"), this);
+    reset_position->setObjectName(QStringLiteral("statusPositionReset"));
+    root->addWidget(reset_position);
+    connect(reset_position, &QPushButton::clicked, this, [this] {
+        for (const auto& binding : sliders_) {
+            if (QString::fromUtf8(binding.key).startsWith(QStringLiteral("status_offset_"))) {
+                binding.slider->setValue(0);
+            }
+        }
+        flushPreview();
+    });
     addSlider(QStringLiteral("所有窗口透明度"), "window_opacity", 30, 100, 100, 0.60, 0, QStringLiteral("%"));
     addSlider(QStringLiteral("右侧圆角矩形整体大小"), "distance_panel_scale", 80, 140, 100, 1, 0, QStringLiteral("%"));
     addSlider(QStringLiteral("测距显示层文字大小"), "assist_text_size", 12, 28, 1, 16, 0, QStringLiteral(" px"));
@@ -145,14 +168,14 @@ void DisplaySettingsWindow::buildUi() {
         });
     }
     root->addWidget(theme_row);
-    message_ = new QLabel(QStringLiteral("拖动实时预览，点击保存后写入配置。"), this);
+    message_ = new QLabel(QStringLiteral("拖动实时预览；偏移按游戏屏幕宽高的百分比计算。关闭此窗口自动保存，也可点击保存设置。"), this);
     message_->setObjectName(QStringLiteral("displaySettingsMessage"));
     message_->setWordWrap(true);
-    root->addWidget(message_);
+    outer->addWidget(message_);
     auto* save = new QPushButton(QStringLiteral("保存设置"), this);
     save->setObjectName(QStringLiteral("displaySettingsSave"));
     save->setMinimumHeight(34);
-    root->addWidget(save);
+    outer->addWidget(save);
     root->addStretch();
 
     connect(save, &QPushButton::clicked, this, &DisplaySettingsWindow::saveAll);
@@ -196,6 +219,7 @@ void DisplaySettingsWindow::applyTheme() {
 
 void DisplaySettingsWindow::previewDisplayValue(const char* key, double value) {
     if (loading_) return;
+    dirty_ = true;
     pending_display_[key] = value;
     message_->setText(QStringLiteral("正在预览，尚未保存。"));
     // Start only once per frame: restarting on every move would postpone all
@@ -230,20 +254,24 @@ void DisplaySettingsWindow::flushPreview(bool notify) {
         }
     }
     if (pending.contains("status_font_size") || pending.contains("status_line_gap") ||
-        pending.contains("status_text_alpha")) {
+        pending.contains("status_text_alpha") || pending.contains("status_offset_x") ||
+        pending.contains("status_offset_y")) {
         emit hudChanged();
     }
 }
 
 void DisplaySettingsWindow::saveAll() {
     flushPreview();
-    message_->setText(config_.save()
+    const bool saved = config_.save();
+    if (saved) dirty_ = false;
+    message_->setText(saved
         ? QStringLiteral("显示设置已保存。")
         : QStringLiteral("保存失败，请检查配置文件是否可写；当前预览仍保留。"));
 }
 
 void DisplaySettingsWindow::previewTheme(const QString& key) {
     if (loading_) return;
+    dirty_ = true;
     flushPreview();
     config_.write([&](Json& document) {
         document["ui_state"]["theme"]["name"] = key.toStdString();
@@ -255,12 +283,23 @@ void DisplaySettingsWindow::previewTheme(const QString& key) {
 
 void DisplaySettingsWindow::closeEvent(QCloseEvent* event) {
     flushPreview();
+    if (dirty_) saveAll();
+    if (dirty_) {
+        event->ignore();
+        return;
+    }
     QWidget::closeEvent(event);
 }
 
 void DisplaySettingsWindow::hideEvent(QHideEvent* event) {
     // The shared popup titlebar's close button hides its window.
     flushPreview();
+    if (dirty_) saveAll();
+    if (dirty_) {
+        // The custom titlebar calls hide(), which cannot reject its event.
+        // Reopen on failure so the save error remains visible and retryable.
+        QTimer::singleShot(0, this, [this] { show(); raise(); });
+    }
     QWidget::hideEvent(event);
 }
 

@@ -1,7 +1,7 @@
 <Solution>
   <Configurations>
     <Platform Name="x64" />
-    <Platform Name="x86" />
+    <BuildType Name="Release" />
   </Configurations>
   <Project Path="PUBGAssistant-cpp.vcxproj" Id="db1bede9-c53c-4903-b436-9095d018ae6e" />
 </Solution>

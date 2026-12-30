@@ -1,26 +1,43 @@
 #include "App.hpp"
+#include "AutomaticRegionProfile.hpp"
 
 #include "AiAimCoordinatorProduction.hpp"
 #include "BuildConfig.hpp"
 #include "EquipmentSelection.hpp"
+#include "AssistantRouting.hpp"
+#include "WeaponCapabilities.hpp"
 #include "PrimaryHotkeys.hpp"
 #include "ShutdownSequence.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <iostream>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 #include <QApplication>
-#include <QDialog>
-#include <QGuiApplication>
-#include <QLabel>
 #include <QMetaObject>
-#include <QPushButton>
-#include <QScreen>
-#include <QVBoxLayout>
 
-#include "ui/Theme.hpp"
+#include "GameDisplay.hpp"
+#include "ScopeExit.hpp"
+#include "StopWait.hpp"
+#include "AiAimHostContext.hpp"
+#include "AiAimRuntimeErrorTracker.hpp"
+#include "EquipmentDetector.hpp"
+#include "ElevationRadar.hpp"
+#include "GestureIdentifier.hpp"
+#include "C4Assistant.hpp"
+#include "LargeMapRadar.hpp"
+#include "MapPointAssistant.hpp"
+#include "MinimapRadar.hpp"
+#include "MortarAutoAim.hpp"
+#include "MortarMountDetector.hpp"
+#include "RecoilControl.hpp"
+#include "SpecialAssistants.hpp"
+#include "StatusHud.hpp"
+#include "ThrowablesAssistant.hpp"
+#include "WeaponDetector.hpp"
+#include "ui/MainWindow.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -54,161 +71,45 @@ void heapProbe(const char* where) {
 
 namespace pubg {
 
-namespace {
-
-Json screenSnapshot() {
-    Json screens = Json::array();
-    for (QScreen* screen : QGuiApplication::screens()) {
-        const QRect g = screen->geometry();
-        const double dpr = screen->devicePixelRatio();
-        screens.push_back(Json{
-            {"name", screen->name().toStdString()},
-            {"left", static_cast<int>(std::lround(g.left() * dpr))},
-            {"top", static_cast<int>(std::lround(g.top() * dpr))},
-            {"width", std::max(1, static_cast<int>(std::lround(g.width() * dpr)))},
-            {"height", std::max(1, static_cast<int>(std::lround(g.height() * dpr)))},
-        });
-    }
-    return screens;
-}
-
-bool sameScreenSnapshot(const Json& a, const Json& b) {
-    return a.dump() == b.dump();
-}
-
-std::vector<std::pair<int, int>> existingRegionProfiles(const ResourcePaths& paths) {
-    std::vector<std::pair<int, int>> profiles;
-    std::error_code ec;
-    const auto dir = paths.regionConfigDir();
-    if (!std::filesystem::exists(dir, ec)) {
-        return profiles;
-    }
-
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        if (ec || !entry.is_regular_file()) {
-            continue;
-        }
-        const std::string filename = entry.path().filename().string();
-        const auto underscore = filename.find('_');
-        const auto dot = filename.rfind(".json");
-        if (underscore == std::string::npos || dot == std::string::npos || underscore >= dot) {
-            continue;
-        }
-        try {
-            const int profile_w = std::stoi(filename.substr(0, underscore));
-            const int profile_h = std::stoi(filename.substr(underscore + 1, dot - underscore - 1));
-            if (profile_w > 0 && profile_h > 0) {
-                profiles.emplace_back(profile_w, profile_h);
-            }
-        } catch (...) {
-        }
-    }
-    return profiles;
-}
-
-std::pair<int, int> snapToExistingRegionProfile(int width, int height, const ResourcePaths& paths) {
-    const auto profiles = existingRegionProfiles(paths);
-    if (profiles.empty()) {
-        return {width, height};
-    }
-
-    auto hasProfile = [&](int w, int h) {
-        return std::find(profiles.begin(), profiles.end(), std::make_pair(w, h)) != profiles.end();
-    };
-
-    // Qt/DPI occasionally reports 1921x1080 for a physical 1920x1080 monitor.
-    // Prefer the adjacent even profile so a stale 1921_1080.json cannot hijack loading.
-    if ((width % 2) != 0 && hasProfile(width - 1, height)) {
-        return {width - 1, height};
-    }
-    if ((height % 2) != 0 && hasProfile(width, height - 1)) {
-        return {width, height - 1};
-    }
-    if (hasProfile(width, height)) {
-        return {width, height};
-    }
-
-    std::pair<int, int> best{width, height};
-    int best_distance = 3;
-    for (const auto& profile : profiles) {
-        const int distance = std::abs(profile.first - width) + std::abs(profile.second - height);
-        if (std::abs(profile.first - width) <= 1 && std::abs(profile.second - height) <= 1 &&
-            distance < best_distance) {
-            best = profile;
-            best_distance = distance;
-        }
-    }
-    if (best_distance <= 2) {
-        return best;
-    }
-    return {width, height};
-}
-
-RegionManager::DisplayInfo displayInfoFromScreen(QScreen* screen) {
-    if (!screen) {
-        return {};
-    }
-    const QRect g = screen->geometry();
-    const double dpr = screen->devicePixelRatio();
-    RegionManager::DisplayInfo display{
-        static_cast<int>(std::lround(g.left() * dpr)),
-        static_cast<int>(std::lround(g.top() * dpr)),
-        std::max(1, static_cast<int>(std::lround(g.width() * dpr))),
-        std::max(1, static_cast<int>(std::lround(g.height() * dpr))),
-        g.left(),
-        g.top(),
-        g.width(),
-        g.height(),
-        dpr,
-        screen->name().toStdString(),
-    };
-
-#ifdef _WIN32
-    const std::wstring device_name = screen->name().toStdWString();
-    DEVMODEW mode{};
-    mode.dmSize = sizeof(mode);
-    if (!device_name.empty() && EnumDisplaySettingsW(device_name.c_str(), ENUM_CURRENT_SETTINGS, &mode)) {
-        display.left = mode.dmPosition.x;
-        display.top = mode.dmPosition.y;
-        display.width = std::max(1, static_cast<int>(mode.dmPelsWidth));
-        display.height = std::max(1, static_cast<int>(mode.dmPelsHeight));
-        if (g.width() > 0) {
-            display.device_pixel_ratio = static_cast<double>(display.width) / static_cast<double>(g.width());
-        }
-    }
-#endif
-
-    return display;
-}
-
-} // namespace
-
-App::App()
-    : paths_(),
+App::App(ResourcePaths paths)
+    : paths_(std::move(paths)),
       config_(paths_) {
+    // A throwing constructor does not call ~App(). Quiesce services while
+    // state/mutex members still exist, before member unwinding begins.
+    auto startup_cleanup = ScopeExit([this]() noexcept { shutdown(); });
     PUBG_HEAP_PROBE("ctor.start");
-    config_.load();
+    if (!config_.load()) {
+        throw std::runtime_error("Cannot load configuration; existing settings have been preserved");
+    }
     PUBG_HEAP_PROBE("ctor.afterConfigLoad");
-    const auto display = resolveGameDisplay();
-    config_.loadRegionProfile(display.width, display.height);
+    const auto display = resolveGameDisplay(config_, paths_);
+    const bool profile_exists = std::filesystem::exists(paths_.selectedRegionConfigFile(display.width, display.height));
+    if (!config_.loadSelectedRegionProfile(display.width, display.height) && profile_exists) {
+        throw std::runtime_error("Cannot load calibration profile; existing calibration has been preserved");
+    }
     migrateLegacyDefaultHotkeys();
     PUBG_HEAP_PROBE("ctor.afterHotkeyMigrate");
     config_.save();
     ai_aim_settings_ = config_.aiAimSettings();
     regions_ = std::make_unique<RegionManager>(config_, display);
+    std::string automatic_layout_error;
+    if (!installAutomaticRegionProfile(*regions_, paths_.configDir() / "automatic_region_layout.json", automatic_layout_error))
+        throw std::runtime_error("Cannot initialize automatic region layout: " + automatic_layout_error);
     PUBG_HEAP_PROBE("ctor.afterRegions");
     minimap_ = std::make_unique<MinimapRadar>(config_, *regions_, 60);
     PUBG_HEAP_PROBE("ctor.afterMinimap");
     elevation_ = std::make_unique<ElevationRadar>(config_, *regions_, 30);
     PUBG_HEAP_PROBE("ctor.afterElevation");
-    weapon_detector_ = std::make_unique<WeaponDetector>(config_, *regions_, 30, 0.65);
+    weapon_detector_ = std::make_unique<WeaponDetector>(paths_.templatesDir(), *regions_, 30, 0.55,
+        FrameCaptureFactory{}, [this] { return input_.physical.physicalKeyDown(hip_aim_key_) && gameInputAllowed(); });
     PUBG_HEAP_PROBE("ctor.afterWeaponDetector");
-    equipment_detector_ = std::make_unique<EquipmentDetector>(config_, *regions_, 60, 10.0);
+    equipment_detector_ = std::make_unique<EquipmentDetector>(paths_.templatesDir(), *regions_, 60);
     PUBG_HEAP_PROBE("ctor.afterEquipmentDetector");
-    gesture_identifier_ = std::make_unique<GestureIdentifier>(config_, *regions_, 30, 0.65);
+    gesture_identifier_ = std::make_unique<GestureIdentifier>(paths_.templatesDir(), *regions_, 30, 0.65);
     PUBG_HEAP_PROBE("ctor.afterGestureIdentifier");
-    mouse_motion_dispatcher_ = makeMouseMotionDispatcher();
-    recoil_ = std::make_unique<RecoilControl>(config_, regions_.get(), mouse_motion_dispatcher_);
+    input_.motion = makeMouseMotionDispatcher();
+    recoil_ = std::make_unique<RecoilControl>(config_, regions_.get(), input_.motion, [this] { return gameInputAllowed(); }, input_.keys);
+    recoil_->setPhysicalKeyQuery([this](int key) { return input_.physical.physicalKeyDown(key); });
     PUBG_HEAP_PROBE("ctor.afterRecoil");
     large_map_ = std::make_unique<LargeMapRadar>(config_, *regions_);
     PUBG_HEAP_PROBE("ctor.afterLargeMap");
@@ -217,28 +118,48 @@ App::App()
     map_points_ = std::make_unique<MapPointAssistant>(config_, *regions_);
     PUBG_HEAP_PROBE("ctor.afterMapPoints");
     mortar_auto_aim_ = std::make_unique<MortarAutoAim>(config_, *regions_, *minimap_, *large_map_, *elevation_,
-        mouse_motion_dispatcher_,
+        input_.motion,
         [this](const std::string& message, const std::string& marker_color) {
         if (status_hud_) {
             const auto hex = config_.markerHex();
             const auto it = hex.find(marker_color);
             status_hud_->showTemporaryMessage(message, 1500, it != hex.end() ? it->second : "#FFFFFF");
         }
-    });
+    }, [this] {
+        if (shutting_down_.load(std::memory_order_acquire)) return false;
+        {
+            std::lock_guard lock(state_mutex_);
+            if (!display_enabled_ || !mortar_mounted_) return false;
+        }
+        return gameInputAllowed() && mortar_mount_detector_ && mortar_mount_detector_->recentlyMounted();
+    }, KeyOutput::actions(input_.keys, KeySource::Mortar), [this](int ticks) { return input_.scroll(ticks); });
     PUBG_HEAP_PROBE("ctor.afterMortarAutoAim");
     mortar_mount_detector_ = std::make_unique<MortarMountDetector>(config_, *regions_);
     PUBG_HEAP_PROBE("ctor.afterMortarMountDetector");
-    throwables_ = std::make_unique<ThrowablesAssistant>(config_, *regions_, *minimap_);
-    throwables_->setPhysicalKeyQuery([this](int vk) {
-        return hotkeys_.physicalKeyDown(vk);
-    });
+    throwables_ = std::make_unique<ThrowablesAssistant>(config_, *regions_, ThrowableServices{
+        [this] { return minimap_->measuredDistance(); },
+        KeyOutput::actions(input_.keys, KeySource::Throwable),
+        [this] {
+            {
+                std::lock_guard lock(state_mutex_);
+                if (!display_enabled_ || current_weapon_ != "Grenade") return false;
+            }
+            return gameInputAllowed();
+        }});
     PUBG_HEAP_PROBE("ctor.afterThrowables");
-    c4_ = std::make_unique<C4Assistant>(config_, *regions_, *minimap_);
+    c4_ = std::make_unique<C4Assistant>(config_, *regions_, *minimap_, [this] {
+        if (shutting_down_.load(std::memory_order_acquire)) return false;
+        {
+            std::lock_guard lock(state_mutex_);
+            if (!display_enabled_) return false;
+        }
+        return gameInputAllowed();
+    });
     PUBG_HEAP_PROBE("ctor.afterC4");
     status_hud_ = std::make_unique<StatusHud>(config_, *regions_);
     PUBG_HEAP_PROBE("ctor.afterStatusHud");
     ai_aim_ = makeProductionAiAimCoordinator(
-        paths_, ai_aim_settings_, *regions_, mouse_motion_dispatcher_);
+        paths_, ai_aim_settings_, *regions_, input_.motion);
     ai_aim_->setStatusCallback([this](const AiAimRuntimeStatus& status) {
         handleAiAimStatus(status);
     });
@@ -252,6 +173,7 @@ App::App()
     loadUiState();
     wireCallbacks();
     PUBG_HEAP_PROBE("ctor.afterWireCallbacks");
+    startup_cleanup.dismiss();
 }
 
 App::~App() noexcept {
@@ -277,7 +199,7 @@ void App::wireCallbacks() {
         if (status_hud_) {
             status_hud_->setEquipmentStatus(status);
         }
-        publishAiActivation(hotkeys_.isGameForeground());
+        publishAiActivation(input_.physical.isGameForeground());
     });
     gesture_identifier_->setEnabled(false, [this](const std::string& stance, double) {
         if (shutting_down_.load(std::memory_order_acquire)) return;
@@ -285,10 +207,8 @@ void App::wireCallbacks() {
             std::lock_guard lock(state_mutex_);
             current_stance_ = stance;
         }
-        recoil_->updateStance(stance);
-        if (status_hud_) {
-            status_hud_->setStance(stance);
-        }
+        publishRecoilObservation();
+        updateStatusHud();
         publishAiCombatContext();
     });
 
@@ -301,13 +221,14 @@ std::string App::currentMarkerColor() const {
 }
 
 void App::registerHotkeys() {
-    hotkeys_.setPassthroughProcess(config_.read([](const Json& data) {
+    hip_aim_key_ = hotkeyVk("hip_aim_key", "mouse_right");
+    input_.physical.setPassthroughProcess(config_.read([](const Json& data) {
         return data.value("game_process", std::string("TslGame.exe"));
     }));
     const auto configured_hotkeys = config_.hotkeys();
     auto addPrimaryHotkey = [&](const char* action, auto callback) {
         if (configured_hotkeys.contains(action)) {
-            hotkeys_.addHotkey(action, hotkeyCombo(action, ""), std::move(callback));
+            input_.physical.addHotkey(action, hotkeyCombo(action, ""), std::move(callback));
         }
     };
     addPrimaryHotkey("toggle_weapon_detection", [this] { toggleWeaponDetection(); });
@@ -319,9 +240,10 @@ void App::registerHotkeys() {
     addPrimaryHotkey("measure_map", [this] {
         handleMeasureMapHotkey();
     });
-    hotkeys_.addStateWatcher("mortar_auto_aim", hotkeyVk("mortar_auto_aim", "mouse_right"), [this](bool pressed) {
+    input_.physical.addStateWatcher("mortar_auto_aim", hotkeyVk("mortar_auto_aim", "mouse_right"), [this](bool pressed) {
         if (!pressed) {
             ++mortar_auto_aim_hold_session_;
+            joinMortarAutoAimHoldWorker();
             return;
         }
         const auto session = ++mortar_auto_aim_hold_session_;
@@ -331,8 +253,8 @@ void App::registerHotkeys() {
         });
         {
             std::lock_guard worker_lock(mortar_auto_aim_hold_mutex_);
-            mortar_auto_aim_hold_worker_ = std::thread([this, session, hold_ms] {
-                std::this_thread::sleep_for(std::chrono::milliseconds(std::max(0, hold_ms)));
+            mortar_auto_aim_hold_worker_ = std::jthread([this, session, hold_ms](std::stop_token stop) {
+                if (!stopWait(stop, std::chrono::milliseconds(std::max(0, hold_ms)))) return;
                 if (session != mortar_auto_aim_hold_session_.load()) {
                     return;
                 }
@@ -348,7 +270,7 @@ void App::registerHotkeys() {
             });
         }
     });
-    hotkeys_.addHotkey("toggle_window", hotkeyCombo("toggle_window", "<home>"), [this] {
+    input_.physical.addHotkey("toggle_window", hotkeyCombo("toggle_window", "<home>"), [this] {
         if (auto* window = main_window_.load(std::memory_order_acquire)) {
             QMetaObject::invokeMethod(window, [this] {
                 if (auto* current = main_window_.load(std::memory_order_acquire)) {
@@ -357,7 +279,7 @@ void App::registerHotkeys() {
             }, Qt::QueuedConnection);
         }
     });
-    hotkeys_.addHotkey("toggle_equipment", hotkeyCombo("toggle_equipment", ""), [this] {
+    input_.physical.addHotkey("toggle_equipment", hotkeyCombo("toggle_equipment", ""), [this] {
         const bool enabled = [this] {
             std::lock_guard lock(state_mutex_);
             return weapon_detection_enabled_;
@@ -367,9 +289,13 @@ void App::registerHotkeys() {
             equipment_detector_->requestEquipmentConfirmation();
         }
     });
-    hotkeys_.addHotkey("marker_prev", hotkeyCombo("marker_prev", "<up>"), [this] { cycleMarkerColor(-1); });
-    hotkeys_.addHotkey("marker_next", hotkeyCombo("marker_next", "<down>"), [this] { cycleMarkerColor(1); });
-    hotkeys_.addStateWatcher("sg_peek_left", InputController::parseVirtualKey("q"), [this](bool pressed) {
+    input_.physical.addHotkey("toggle_icon_collection", HotkeyManager::HotkeyCombo{{VK_CONTROL, VK_MENU}, 'G'}, [this] {
+        if (auto* window = main_window_.load(std::memory_order_acquire))
+            QMetaObject::invokeMethod(window, &ui::MainWindow::toggleIconCollection, Qt::QueuedConnection);
+    });
+    input_.physical.addHotkey("marker_prev", hotkeyCombo("marker_prev", "<up>"), [this] { cycleMarkerColor(-1); });
+    input_.physical.addHotkey("marker_next", hotkeyCombo("marker_next", "<down>"), [this] { cycleMarkerColor(1); });
+    input_.physical.addStateWatcher("sg_peek_left", InputController::parseVirtualKey("q"), [this](bool pressed) {
         {
             std::lock_guard lock(state_mutex_);
             lean_left_pressed_ = pressed;
@@ -380,7 +306,7 @@ void App::registerHotkeys() {
         }
         publishAiCombatContext();
     });
-    hotkeys_.addStateWatcher("sg_peek_right", InputController::parseVirtualKey("e"), [this](bool pressed) {
+    input_.physical.addStateWatcher("sg_peek_right", InputController::parseVirtualKey("e"), [this](bool pressed) {
         {
             std::lock_guard lock(state_mutex_);
             lean_right_pressed_ = pressed;
@@ -391,7 +317,7 @@ void App::registerHotkeys() {
         }
         publishAiCombatContext();
     });
-    hotkeys_.addStateWatcher("throw", hotkeyVk("throw", "b"), [this](bool pressed) {
+    input_.physical.addStateWatcher("throw", hotkeyVk("throw", "b"), [this](bool pressed) {
         const bool should_throw = [this] {
             std::lock_guard lock(state_mutex_);
             return display_enabled_ && current_weapon_ == "Grenade";
@@ -400,18 +326,17 @@ void App::registerHotkeys() {
             throwables_->onThrowKey(pressed);
         }
     });
-    hotkeys_.addStateWatcher("left_mouse", VK_LBUTTON, [this](bool pressed) {
+    input_.physical.addStateWatcher("left_mouse", VK_LBUTTON, [this](bool pressed) {
         bool show_map_points = false;
         bool weapon_detection = false;
-        std::optional<std::pair<std::string, double>> pending_weapon;
+        std::optional<WeaponReading> pending_weapon;
         {
             std::lock_guard lock(state_mutex_);
             left_pressed_ = pressed;
             show_map_points = left_pressed_ && middle_pressed_;
             weapon_detection = weapon_detection_enabled_;
             if (!pressed) {
-                pending_weapon = pending_weapon_update_;
-                pending_weapon_update_.reset();
+                pending_weapon = weapon_handoff_.pending();
             }
         }
         if (show_map_points) {
@@ -423,7 +348,7 @@ void App::registerHotkeys() {
             c4_->onMouseLeftPress();
         } else if (weapon_detection) {
             if (pending_weapon) {
-                applyWeaponUpdate(pending_weapon->first, pending_weapon->second);
+                applyWeaponUpdate(*pending_weapon);
             }
             equipment_detector_->requestScan();
         }
@@ -432,7 +357,7 @@ void App::registerHotkeys() {
         }
         publishAiCombatContext();
     });
-    hotkeys_.addStateWatcher("middle_mouse", VK_MBUTTON, [this](bool pressed) {
+    input_.physical.addStateWatcher("middle_mouse", VK_MBUTTON, [this](bool pressed) {
         bool show_map_points = false;
         {
             std::lock_guard lock(state_mutex_);
@@ -446,7 +371,7 @@ void App::registerHotkeys() {
             map_points_->setEnabled(true);
         }
     });
-    hotkeys_.addStateWatcher("right_mouse", VK_RBUTTON, [this](bool pressed) {
+    input_.physical.addStateWatcher("right_mouse", VK_RBUTTON, [this](bool pressed) {
         bool hide_map_points = false;
         bool weapon_detection = false;
         {
@@ -466,16 +391,16 @@ void App::registerHotkeys() {
             map_points_->setEnabled(false);
         }
         publishAiCombatContext();
-        publishAiActivation(hotkeys_.isGameForeground());
+        publishAiActivation(input_.physical.isGameForeground());
     });
-    hotkeys_.addStateWatcher("ai_aim_hold", hotkeyVk("ai_aim_hold", "mouse_right"), [this](bool pressed) {
+    input_.physical.addStateWatcher("ai_aim_hold", hotkeyVk("ai_aim_hold", "mouse_right"), [this](bool pressed) {
         {
             std::lock_guard lock(state_mutex_);
             ai_aim_hold_pressed_ = pressed;
         }
-        publishAiActivation(hotkeys_.isGameForeground());
+        publishAiActivation(input_.physical.isGameForeground());
     });
-    hotkeys_.addStateWatcher("cancel_map_helpers", hotkeyVk("open_large_map", "m"), [this](bool pressed) {
+    input_.physical.addStateWatcher("cancel_map_helpers", hotkeyVk("open_large_map", "m"), [this](bool pressed) {
         if (!pressed) {
             return;
         }
@@ -490,31 +415,31 @@ void App::registerHotkeys() {
             std::lock_guard lock(state_mutex_);
             large_map_open_ = !large_map_open_;
         }
-        publishAiActivation(hotkeys_.isGameForeground());
+        publishAiActivation(input_.physical.isGameForeground());
     });
-    hotkeys_.addStateWatcher("mortar_interact", InputController::parseVirtualKey("f"), [this](bool pressed) {
+    input_.physical.addStateWatcher("mortar_interact", InputController::parseVirtualKey("f"), [this](bool pressed) {
         handleMortarInteractKey(pressed);
     });
-    hotkeys_.addStateWatcher("manual_game_minimap", hotkeyVk("game_minimap", "n"), [this](bool pressed) {
+    input_.physical.addStateWatcher("manual_game_minimap", hotkeyVk("game_minimap", "n"), [this](bool pressed) {
         handleManualGameMinimapToggle(pressed);
     });
-    hotkeys_.addStateWatcher("game_menu_escape", VK_ESCAPE, [this](bool pressed) {
+    input_.physical.addStateWatcher("game_menu_escape", VK_ESCAPE, [this](bool pressed) {
         handleEscapeKey(pressed);
     });
-    hotkeys_.addStateWatcher("alt", VK_MENU, [this](bool pressed) {
+    input_.physical.addStateWatcher("alt", VK_MENU, [this](bool pressed) {
         std::lock_guard lock(state_mutex_);
         alt_pressed_ = pressed;
     });
 }
 
 void App::reloadHotkeys() {
-    const bool was_running = hotkeys_.isRunning();
-    hotkeys_.clear();
+    const bool was_running = input_.physical.isRunning();
+    input_.physical.clear();
     std::lock_guard control_lock(control_mutex_);
     registerHotkeys();
     recoil_->reloadConfig();
     if (was_running) {
-        hotkeys_.start();
+        input_.physical.start();
     }
 }
 
@@ -537,7 +462,7 @@ void App::stopRuntimeForShutdown() noexcept {
     }
     PUBG_HEAP_PROBE("shutdown.enter");
     ShutdownSequence shutdown;
-    shutdown.runMandatory([this] { hotkeys_.stop(); });
+    shutdown.runMandatory([this] { input_.physical.stop(); });
     shutdown.runMandatory([this] { stopAiStateMonitor(); });
     if (ai_aim_) {
         shutdown.runMandatory([this] { ai_aim_->setEnabled(false); });
@@ -601,9 +526,10 @@ void App::stopRuntimeForShutdown() noexcept {
         std::lock_guard control_lock(control_mutex_);
         if (c4_) c4_->shutdown();
     });
-    if (mouse_motion_dispatcher_) {
-        shutdown.runMandatory([this] { mouse_motion_dispatcher_->shutdown(); });
+    if (input_.motion) {
+        shutdown.runMandatory([this] { input_.motion->shutdown(); });
     }
+    input_.keys->retryReleases();
     if (!shutdown.succeeded()) {
         // Releasing App state after an unproven join would permit callbacks to
         // touch destroyed dependencies. This invariant failure is not safely
@@ -647,7 +573,7 @@ void App::shutdown() noexcept {
     large_map_.reset();
     map_points_.reset();
     recoil_.reset();
-    mouse_motion_dispatcher_.reset();
+    input_.motion.reset();
     gesture_identifier_.reset();
     equipment_detector_.reset();
     weapon_detector_.reset();
@@ -847,6 +773,18 @@ void App::setWeaponDetectionEnabled(bool enabled) {
         std::lock_guard lock(state_mutex_);
         weapon_detection_enabled_ = enabled;
     }
+    const bool weapon_started = weapon_detector_->setEnabled(enabled);
+    const bool equipment_started = equipment_detector_->setEnabled(enabled);
+    const bool stance_started = gesture_identifier_->setEnabled(enabled);
+    if (enabled && (!weapon_started || !equipment_started || !stance_started)) {
+        weapon_detector_->setEnabled(false);
+        equipment_detector_->setEnabled(false);
+        gesture_identifier_->setEnabled(false);
+        enabled = false;
+        std::lock_guard lock(state_mutex_);
+        weapon_detection_enabled_ = false;
+        std::cerr << "[recognition] Could not start all workers; recognition remains disabled\n";
+    }
     if (auto* window = main_window_.load(std::memory_order_acquire)) {
         QMetaObject::invokeMethod(window, [this, enabled] {
             if (auto* current = main_window_.load(std::memory_order_acquire)) {
@@ -855,11 +793,8 @@ void App::setWeaponDetectionEnabled(bool enabled) {
         }, Qt::QueuedConnection);
     }
     saveSwitchState("weapon_detection", enabled);
-    weapon_detector_->setEnabled(enabled);
-    equipment_detector_->setEnabled(enabled);
-    gesture_identifier_->setEnabled(enabled);
     if (!enabled) {
-        applyWeaponUpdate("", 0.0);
+        applyWeaponUpdate({"", 0.0, 0});
     }
     updateStatusHud();
     printStatus();
@@ -885,7 +820,7 @@ void App::setDisplayEnabled(bool enabled) {
     }
     saveSwitchState("display", enabled);
     if (!enabled) {
-        closeGameMinimapForAssist();
+        setGameMinimapOpen(false);
         setSpecialDisplayActive(false);
         map_points_->setEnabled(false);
         throwables_->setEnabled(false);
@@ -901,11 +836,9 @@ void App::setDisplayEnabled(bool enabled) {
 
 void App::setRecoilEnabled(bool enabled) {
     std::lock_guard control_lock(control_mutex_);
-    std::string current_weapon;
     {
         std::lock_guard lock(state_mutex_);
         recoil_enabled_ = enabled;
-        current_weapon = current_weapon_;
     }
     if (auto* window = main_window_.load(std::memory_order_acquire)) {
         QMetaObject::invokeMethod(window, [this, enabled] {
@@ -916,12 +849,7 @@ void App::setRecoilEnabled(bool enabled) {
     }
     saveSwitchState("recoil", enabled);
     recoil_->setEnabled(enabled);
-    if (!enabled) {
-        recoil_->updateCurrentWeapon("");
-    } else if (isRecoilWeapon(current_weapon)) {
-        recoil_->updateCurrentWeapon(current_weapon);
-        syncRecoilAttachmentsForCurrentWeapon();
-    }
+    publishRecoilObservation();
     updateStatusHud();
     printStatus();
 }
@@ -982,7 +910,7 @@ void App::setAiAimEnabled(bool enabled) {
         ai_aim_->setEnabled(enabled);
     }
     publishAiCombatContext();
-    publishAiActivation(hotkeys_.isGameForeground());
+    publishAiActivation(input_.physical.isGameForeground());
     updateStatusHud();
     printStatus();
 }
@@ -1038,69 +966,56 @@ void App::cycleMarkerColor(int direction) {
         data["ui_state"]["current_marker_color"] = color;
     });
     config_.save();
-    if (status_hud_) {
-        status_hud_->setMarkerColor(color);
-    }
+    updateStatusHud();
 }
 
 void App::updateWeaponFromDetectors(const std::string& weapon, double score) {
-    if (InputController::isLeftMouseDown()) {
+    WeaponReading reading;
+    {
         std::lock_guard lock(state_mutex_);
-        current_weapon_icon_visible_ = !weapon.empty();
-        pending_weapon_update_ = std::make_pair(weapon, score);
-        return;
+        if (!weapon_detection_enabled_ || shutting_down_) return;
+        reading = weapon_handoff_.observe(weapon, score);
     }
-    applyWeaponUpdate(weapon, score);
+    applyWeaponUpdate(reading);
 }
 
-void App::applyWeaponUpdate(const std::string& weapon, double score) {
-    bool recoil_enabled = false;
+void App::applyWeaponUpdate(const WeaponReading& reading) {
+    const auto& [weapon, score, revision] = reading;
     std::string previous_weapon;
     bool ignore_empty_special_jitter = false;
     {
         std::lock_guard lock(state_mutex_);
+        if (revision) {
+            if (!weapon_detection_enabled_ || !weapon_handoff_.consume(
+                    revision, input_.physical.physicalKeyDown(VK_LBUTTON), current_weapon_.empty())) return;
+        } else {
+            weapon_handoff_.reset();
+        }
         previous_weapon = current_weapon_;
-        current_weapon_icon_visible_ = !weapon.empty();
         ignore_empty_special_jitter = weapon.empty() && special_display_active_ &&
-                                      shouldAutoUseMinimapForWeapon(previous_weapon);
+                                      hasMinimapAssistance(previous_weapon);
         if (!ignore_empty_special_jitter) {
             if (hold_mortar_until_reacquired_ && mortar_mounted_ && weapon != "Mortar") {
-                pending_weapon_update_.reset();
                 return;
             }
             current_weapon_ = weapon;
-            recoil_enabled = recoil_enabled_;
         }
-        pending_weapon_update_.reset();
     }
     if (ignore_empty_special_jitter) {
         std::cout << "[weapon] ignore empty special jitter after " << previous_weapon
                   << " score=" << score << "\n";
         return;
     }
-    if (isRecoilWeapon(weapon)) {
-        recoil_->updateCurrentWeapon(weapon);
-        if (recoil_enabled) {
-            syncRecoilAttachmentsForCurrentWeapon();
-        }
-    } else if (weapon.empty()) {
-        recoil_->updateCurrentWeapon("");
-    } else {
-        recoil_->updateCurrentWeapon("");
-        recoil_->hideSgPeekDirection();
-    }
-    special_->setCurrentWeapon(weapon);
+    publishRecoilObservation();
+    if (!weapon.empty() && !isRecoilWeapon(weapon)) recoil_->hideSgPeekDirection();
     if (!weapon.empty()) {
         map_points_->setEnabled(false);
     }
     updateSpecialWeaponMinimapState(previous_weapon, weapon);
     updateAssistantRouting();
-    if (status_hud_) {
-        status_hud_->setCurrentWeapon(weapon);
-        status_hud_->setPeekDirection(recoil_->sgPeekDirection(), recoil_->shouldShowSgPeekDirection());
-    }
+    updateStatusHud();
     publishAiCombatContext();
-    publishAiActivation(hotkeys_.isGameForeground());
+    publishAiActivation(input_.physical.isGameForeground());
     std::cout << "[weapon] " << (weapon.empty() ? "(none)" : weapon) << " score=" << score << "\n";
 }
 
@@ -1126,35 +1041,24 @@ void App::updateEquipment(const std::map<int, WeaponSlotInfo>& equipment_slots) 
                   << " scope=" << info.scope << " grip=" << info.grip
                   << " muzzle=" << info.muzzle << " stock=" << info.stock << "\n";
     }
-    const bool has_current_weapon = [this] {
-        std::lock_guard lock(state_mutex_);
-        return !current_weapon_.empty();
-    }();
-    if (has_current_weapon) {
-        syncRecoilAttachmentsForCurrentWeapon();
-    }
+    publishRecoilObservation();
     publishAiCombatContext();
 }
 
 bool App::isRecoilWeapon(const std::string& weapon) const {
-    return !weapon.empty() && !shouldAutoUseMinimapForWeapon(weapon);
+    return !weapon.empty() && !hasMinimapAssistance(weapon);
 }
 
-void App::syncRecoilAttachmentsForCurrentWeapon() {
-    std::string current_weapon;
-    std::map<int, WeaponSlotInfo> equipment;
+void App::publishRecoilObservation() {
+    RecoilObservation observation;
     {
         std::lock_guard lock(state_mutex_);
-        current_weapon = current_weapon_;
-        equipment = equipment_;
+        if (isRecoilWeapon(current_weapon_)) observation.weapon = current_weapon_;
+        observation.stance = current_stance_;
+        observation.attachments = recognizedEquipmentForWeapon(equipment_, observation.weapon);
+        observation.revision = ++recoil_observation_revision_;
     }
-    if (!isRecoilWeapon(current_weapon)) {
-        return;
-    }
-    if (const auto matched = recognizedEquipmentForWeapon(
-            equipment, current_weapon)) {
-        recoil_->updateAttachments(*matched);
-    }
+    recoil_->updateObservation(observation);
 }
 
 void App::setAssistantEnabled(const std::string& key, bool enabled) {
@@ -1181,8 +1085,8 @@ void App::setAssistantEnabled(const std::string& key, bool enabled) {
         recoil_->setFeatureEnabled(key, enabled);
     }
     if (disabling_mortar) {
-        closeGameMinimapForAssist();
-        if (!shouldAutoUseMinimapForWeapon(current_weapon)) {
+        setGameMinimapOpen(false);
+        if (!hasMinimapAssistance(current_weapon)) {
             setSpecialDisplayActive(false);
         }
     }
@@ -1195,29 +1099,17 @@ void App::setAssistantEnabled(const std::string& key, bool enabled) {
     updateAssistantRouting();
 }
 
-bool App::shouldAutoUseMinimapForWeapon(const std::string& weapon) const {
-    return weapon == "Rocket" || weapon == "Grenade" || weapon == "VSS" ||
-           weapon == "Crossbow" || weapon == "C4" || weapon == "Mortar";
-}
-
-bool App::shouldRunSpecialAssistantsForWeapon(const std::string& weapon) const {
-    return shouldAutoUseMinimapForWeapon(weapon);
-}
-
-void App::toggleGameMinimap() {
-    const int vk = hotkeyVk("game_minimap", "n");
-    if (!vk) {
-        return;
+bool App::gameInputAllowed() {
+    if (!input_.physical.physicalTrackingReady()) return false;
+    {
+        std::lock_guard lock(state_mutex_);
+        if (shutting_down_.load(std::memory_order_acquire) || equipment_ui_open_ || large_map_open_ ||
+            game_menu_state_.active() || nowSeconds() < game_menu_input_suppress_until_) return false;
     }
-    InputController::keyDown(vk);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    InputController::keyUp(vk);
+    const auto cursor = InputController::cursorVisibility();
+    return cursor && !*cursor && input_.physical.isGameForeground();
 }
 
-bool App::gameMenuInputSuppressed() const {
-    std::lock_guard lock(state_mutex_);
-    return game_menu_state_.active() || nowSeconds() < game_menu_input_suppress_until_;
-}
 
 GameMenuStateTracker::KnownUiState App::knownGameUiStateLocked() const noexcept {
     return {
@@ -1233,31 +1125,19 @@ bool App::shouldHoldMortarStateAfterEsc() const {
     return hold_mortar_until_reacquired_;
 }
 
-void App::openGameMinimapForAssist() {
-    bool should_toggle = false;
+void App::setGameMinimapOpen(bool open) {
+    std::lock_guard command(minimap_command_mutex_);
+    const int key = hotkeyVk("game_minimap", "n");
+    if (!key || !input_.physical.physicalTrackingReady() || !input_.physical.isGameForeground()) return;
     {
         std::lock_guard lock(state_mutex_);
-        should_toggle = !game_minimap_opened_by_app_;
-        game_minimap_opened_by_app_ = true;
+        if (shutting_down_ || game_minimap_opened_by_app_ == open || game_menu_state_.active() ||
+            nowSeconds() < game_menu_input_suppress_until_) return;
+        if (input_.keys->hold(KeySource::Map, key, true) != KeyResult::Ok) return;
+        game_minimap_opened_by_app_ = open;
     }
-    if (should_toggle) {
-        toggleGameMinimap();
-    }
-}
-
-void App::closeGameMinimapForAssist() {
-    bool should_toggle = false;
-    {
-        std::lock_guard lock(state_mutex_);
-        if (game_menu_state_.active() || nowSeconds() < game_menu_input_suppress_until_) {
-            return;
-        }
-        should_toggle = game_minimap_opened_by_app_;
-        game_minimap_opened_by_app_ = false;
-    }
-    if (should_toggle) {
-        toggleGameMinimap();
-    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    (void)input_.keys->release(KeySource::Map, key);
 }
 
 void App::handleManualGameMinimapToggle(bool pressed) {
@@ -1287,18 +1167,8 @@ void App::handleManualGameMinimapToggle(bool pressed) {
             manual_special_display_suppressed_ = true;
             manual_minimap_toggle_ignore_until_ = now + 0.32;
         } else {
-            auto enabledFor = [&](const std::string& key) {
-                auto it = assistant_enabled_.find(key);
-                return it != assistant_enabled_.end() && it->second;
-            };
-            bool current_allowed = false;
-            if (current_weapon_ == "Rocket") current_allowed = enabledFor("rocket");
-            else if (current_weapon_ == "Grenade") current_allowed = enabledFor("throwables");
-            else if (current_weapon_ == "VSS") current_allowed = enabledFor("vss");
-            else if (current_weapon_ == "Crossbow") current_allowed = enabledFor("crossbow");
-            else if (current_weapon_ == "C4") current_allowed = enabledFor("c4");
-            else if (current_weapon_ == "Mortar") current_allowed = enabledFor("mortar") && mortar_mounted_;
-            should_open_assist_display = shouldAutoUseMinimapForWeapon(current_weapon_) && current_allowed;
+            const bool current_allowed = assistantAllowsWeapon(assistant_enabled_, current_weapon_, mortar_mounted_);
+            should_open_assist_display = hasMinimapAssistance(current_weapon_) && current_allowed;
             if (should_open_assist_display) {
                 game_minimap_opened_by_app_ = true;
                 manual_special_display_suppressed_ = false;
@@ -1317,12 +1187,11 @@ void App::handleManualGameMinimapToggle(bool pressed) {
         updateAssistantRouting();
         updateStatusHud();
     } else if (should_open_assist_display) {
-        special_->setCurrentWeapon(current_weapon);
         setSpecialDisplayActive(true);
         updateAssistantRouting();
         updateStatusHud();
     }
-    publishAiActivation(hotkeys_.isGameForeground());
+    publishAiActivation(input_.physical.isGameForeground());
 }
 
 void App::handleEscapeKey(bool pressed) {
@@ -1356,7 +1225,7 @@ void App::handleEscapeKey(bool pressed) {
         std::lock_guard lock(state_mutex_);
         game_menu_input_suppress_until_ = nowSeconds() + 0.45;
     }
-    publishAiActivation(hotkeys_.isGameForeground());
+    publishAiActivation(input_.physical.isGameForeground());
 }
 
 void App::holdMortarStateForBlockingUi() {
@@ -1366,7 +1235,6 @@ void App::holdMortarStateForBlockingUi() {
     }
     mortar_mounted_ = true;
     current_weapon_ = "Mortar";
-    current_weapon_icon_visible_ = true;
     hold_mortar_until_reacquired_ = true;
     game_menu_input_suppress_until_ = std::max(game_menu_input_suppress_until_, nowSeconds() + 2.0);
 }
@@ -1417,7 +1285,6 @@ void App::setSpecialDisplayActive(bool active) {
     special_->setDisplayEnabled(active);
     if (!active) {
         throwables_->setEnabled(false);
-        c4_->setEnabled(false);
     }
     if (changed) {
         updateAssistantRouting();
@@ -1427,8 +1294,8 @@ void App::setSpecialDisplayActive(bool active) {
 void App::updateSpecialWeaponMinimapState(const std::string& previous_weapon, const std::string& current_weapon) {
     bool display_enabled = false;
     bool current_allowed = false;
-    bool previous_special = shouldAutoUseMinimapForWeapon(previous_weapon);
-    bool current_special = shouldAutoUseMinimapForWeapon(current_weapon);
+    bool previous_special = hasMinimapAssistance(previous_weapon);
+    bool current_special = hasMinimapAssistance(current_weapon);
     bool current_unknown = current_weapon.empty();
     bool mortar_mounted = false;
     bool special_display_active = false;
@@ -1444,20 +1311,11 @@ void App::updateSpecialWeaponMinimapState(const std::string& previous_weapon, co
             manual_minimap_toggle_ignore_until_ = 0.0;
             manual_suppressed = false;
         }
-        auto enabledFor = [&](const std::string& key) {
-            auto it = assistant_enabled_.find(key);
-            return it != assistant_enabled_.end() && it->second;
-        };
-        if (current_weapon == "Rocket") current_allowed = enabledFor("rocket");
-        else if (current_weapon == "Grenade") current_allowed = enabledFor("throwables");
-        else if (current_weapon == "VSS") current_allowed = enabledFor("vss");
-        else if (current_weapon == "Crossbow") current_allowed = enabledFor("crossbow");
-        else if (current_weapon == "C4") current_allowed = enabledFor("c4");
-        else if (current_weapon == "Mortar") current_allowed = enabledFor("mortar") && mortar_mounted_;
+        current_allowed = assistantAllowsWeapon(assistant_enabled_, current_weapon, mortar_mounted_);
     }
 
     if (!display_enabled) {
-        closeGameMinimapForAssist();
+        setGameMinimapOpen(false);
         setSpecialDisplayActive(false);
         return;
     }
@@ -1467,7 +1325,7 @@ void App::updateSpecialWeaponMinimapState(const std::string& previous_weapon, co
             return;
         }
         if (!special_display_active) {
-            openGameMinimapForAssist();
+            setGameMinimapOpen(true);
         }
         setSpecialDisplayActive(true);
         return;
@@ -1478,7 +1336,7 @@ void App::updateSpecialWeaponMinimapState(const std::string& previous_weapon, co
     }
 
     if (((previous_special && !current_special) || (current_special && !current_allowed)) && !mortar_mounted) {
-        closeGameMinimapForAssist();
+        setGameMinimapOpen(false);
     }
     if (!mortar_mounted) {
         setSpecialDisplayActive(false);
@@ -1492,7 +1350,6 @@ void App::handleMortarInteractKey(bool pressed) {
     bool display_enabled = false;
     bool mortar_allowed = false;
     bool mounted = false;
-    bool special_display_active = false;
     {
         std::lock_guard lock(state_mutex_);
         if (shutting_down_.load(std::memory_order_acquire)) {
@@ -1501,7 +1358,6 @@ void App::handleMortarInteractKey(bool pressed) {
         display_enabled = display_enabled_;
         mortar_allowed = assistant_enabled_["mortar"];
         mounted = mortar_mounted_;
-        special_display_active = special_display_active_;
     }
     if (!display_enabled || !mortar_allowed) {
         return;
@@ -1521,7 +1377,7 @@ void App::handleMortarInteractKey(bool pressed) {
 }
 
 void App::joinMortarAutoAimHoldWorker() {
-    std::thread worker;
+    std::jthread worker;
     {
         std::lock_guard worker_lock(mortar_auto_aim_hold_mutex_);
         if (!mortar_auto_aim_hold_worker_.joinable()) {
@@ -1530,6 +1386,7 @@ void App::joinMortarAutoAimHoldWorker() {
         if (mortar_auto_aim_hold_worker_.get_id() == std::this_thread::get_id()) {
             return;
         }
+        mortar_auto_aim_hold_worker_.request_stop();
         worker = std::move(mortar_auto_aim_hold_worker_);
     }
     worker.join();
@@ -1540,10 +1397,10 @@ void App::startMortarMountConfirmation() {
     joinMortarMountWorker();
     {
         std::lock_guard worker_lock(mortar_mount_mutex_);
-        mortar_mount_worker_ = std::thread([this, session] {
+        mortar_mount_worker_ = std::jthread([this, session](std::stop_token stop) {
             const double deadline = nowSeconds() + 0.8;
             bool mounted = false;
-            while (nowSeconds() <= deadline && session == mortar_mount_session_.load()) {
+            while (!stop.stop_requested() && nowSeconds() <= deadline && session == mortar_mount_session_.load()) {
                 bool display_enabled = false;
                 bool mortar_allowed = false;
                 {
@@ -1558,9 +1415,9 @@ void App::startMortarMountConfirmation() {
                     mounted = true;
                     break;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                if (!stopWait(stop, std::chrono::milliseconds(40))) break;
             }
-            if (session != mortar_mount_session_.load()) {
+            if (stop.stop_requested() || session != mortar_mount_session_.load()) {
                 return;
             }
             applyMortarMounted(mounted);
@@ -1569,7 +1426,7 @@ void App::startMortarMountConfirmation() {
             }
 
             int missed_frames = 0;
-            while (session == mortar_mount_session_.load()) {
+            while (!stop.stop_requested() && session == mortar_mount_session_.load()) {
                 bool display_enabled = false;
                 bool mortar_allowed = false;
                 bool menu_suppressed = false;
@@ -1587,7 +1444,7 @@ void App::startMortarMountConfirmation() {
                 }
                 if (menu_suppressed) {
                     missed_frames = 0;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                    if (!stopWait(stop, std::chrono::milliseconds(120))) break;
                     continue;
                 }
                 if (mortar_mount_detector_->detectMounted()) {
@@ -1597,7 +1454,7 @@ void App::startMortarMountConfirmation() {
                 } else {
                     if (hold_after_esc) {
                         missed_frames = 0;
-                        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                        if (!stopWait(stop, std::chrono::milliseconds(120))) break;
                         continue;
                     }
                     ++missed_frames;
@@ -1605,9 +1462,9 @@ void App::startMortarMountConfirmation() {
                         break;
                     }
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                if (!stopWait(stop, std::chrono::milliseconds(80))) break;
             }
-            if (session == mortar_mount_session_.load()) {
+            if (!stop.stop_requested() && session == mortar_mount_session_.load()) {
                 if (shouldHoldMortarStateAfterEsc()) {
                     return;
                 }
@@ -1640,46 +1497,38 @@ void App::applyMortarMounted(bool mounted) {
         mortar_allowed = it != assistant_enabled_.end() && it->second;
         if (mounted) {
             current_weapon_ = "Mortar";
-            current_weapon_icon_visible_ = true;
             hold_mortar_until_reacquired_ = false;
             manual_special_display_suppressed_ = false;
             manual_minimap_toggle_ignore_until_ = 0.0;
-            pending_weapon_update_.reset();
+            weapon_handoff_.reset();
         }
     }
     if (mounted && display_enabled && mortar_allowed) {
         weapon_detector_->setEnabled(false);
         c4_->onWeaponDetected("", 0.0);
-        recoil_->updateCurrentWeapon("");
-        special_->setCurrentWeapon("Mortar");
-        if (status_hud_) {
-            status_hud_->setCurrentWeapon("Mortar");
-        }
-        openGameMinimapForAssist();
+        publishRecoilObservation();
+        updateStatusHud();
+        setGameMinimapOpen(true);
         setSpecialDisplayActive(true);
     } else if (!mounted && was_mortar_weapon) {
         {
             std::lock_guard lock(state_mutex_);
             current_weapon_.clear();
-            current_weapon_icon_visible_ = false;
-            pending_weapon_update_.reset();
+            weapon_handoff_.reset();
             hold_mortar_until_reacquired_ = false;
             manual_special_display_suppressed_ = false;
             manual_minimap_toggle_ignore_until_ = 0.0;
         }
         c4_->onWeaponDetected("", 0.0);
-        recoil_->updateCurrentWeapon("");
-        special_->setCurrentWeapon("");
-        if (status_hud_) {
-            status_hud_->setCurrentWeapon("");
-        }
-        closeGameMinimapForAssist();
+        publishRecoilObservation();
+        updateStatusHud();
+        setGameMinimapOpen(false);
         setSpecialDisplayActive(false);
         if (weapon_detection_enabled) {
             weapon_detector_->setEnabled(true);
         }
-    } else if (!mounted && !shouldAutoUseMinimapForWeapon(current_weapon)) {
-        closeGameMinimapForAssist();
+    } else if (!mounted && !hasMinimapAssistance(current_weapon)) {
+        setGameMinimapOpen(false);
         setSpecialDisplayActive(false);
         if (weapon_detection_enabled) {
             weapon_detector_->setEnabled(true);
@@ -1687,11 +1536,11 @@ void App::applyMortarMounted(bool mounted) {
     }
     updateAssistantRouting();
     publishAiCombatContext();
-    publishAiActivation(hotkeys_.isGameForeground());
+    publishAiActivation(input_.physical.isGameForeground());
 }
 
 void App::joinMortarMountWorker() {
-    std::thread worker;
+    std::jthread worker;
     {
         std::lock_guard worker_lock(mortar_mount_mutex_);
         if (!mortar_mount_worker_.joinable()) {
@@ -1700,6 +1549,7 @@ void App::joinMortarMountWorker() {
         if (mortar_mount_worker_.get_id() == std::this_thread::get_id()) {
             return;
         }
+        mortar_mount_worker_.request_stop();
         worker = std::move(mortar_mount_worker_);
     }
     worker.join();
@@ -1725,6 +1575,7 @@ bool App::canShowMapPointsNow() const {
 }
 
 void App::updateAssistantRouting() {
+    const auto revision = routing_publication_.issue();
     bool display_enabled = false;
     std::string current_weapon;
     std::unordered_map<std::string, bool> assistant_enabled;
@@ -1739,29 +1590,15 @@ void App::updateAssistantRouting() {
         special_display_active = special_display_active_;
     }
 
-    if (!display_enabled || !special_display_active) {
-        special_->setManualEnabled("mortar", false);
-        special_->setManualEnabled("rocket", false);
-        special_->setManualEnabled("vss", false);
-        special_->setManualEnabled("crossbow", false);
-        throwables_->setEnabled(false);
-        c4_->setEnabled(false);
-        if (status_hud_) status_hud_->setMarkerIndicatorVisible(false);
-        return;
-    }
-
-    special_->setManualEnabled("mortar", assistant_enabled["mortar"] && mortar_mounted);
-    special_->setManualEnabled("rocket", assistant_enabled["rocket"] && current_weapon == "Rocket");
-    special_->setManualEnabled("vss", assistant_enabled["vss"] && current_weapon == "VSS");
-    special_->setManualEnabled("crossbow", assistant_enabled["crossbow"] && current_weapon == "Crossbow");
-
-    const bool throwables_on = assistant_enabled["throwables"] && current_weapon == "Grenade";
-    const bool c4_on = assistant_enabled["c4"] && current_weapon == "C4";
-    throwables_->setEnabled(throwables_on);
-    c4_->setEnabled(c4_on);
-    if (status_hud_) {
-        status_hud_->setMarkerIndicatorVisible(display_enabled && special_display_active);
-    }
+    const auto route = routeAssistants(display_enabled, special_display_active, current_weapon,
+                                       assistant_enabled, mortar_mounted, c4_->active());
+    routing_publication_.publishIfLatest(revision, [&] {
+        c4_->setEnabled(route.c4);
+        for (std::size_t i = 0; i < kScopedAssistants.size(); ++i)
+            special_->setManualEnabled(kScopedAssistants[i], route.scoped[i]);
+        throwables_->setEnabled(route.throwables);
+    });
+    updateStatusHud();
 }
 
 bool App::isAiAimWeapon(const std::string& weapon) const {
@@ -1801,7 +1638,7 @@ bool App::applyAiAimSettings(const AiAimSettings& settings, std::string& error) 
             }
         }
         publishAiCombatContext();
-        publishAiActivation(hotkeys_.isGameForeground());
+        publishAiActivation(input_.physical.isGameForeground());
     } catch (const std::exception& exception) {
         error = exception.what();
         return false; // Output remains fail-closed until the host refreshes state.
@@ -1886,7 +1723,7 @@ void App::startAiStateMonitor() {
     ai_state_worker_ = std::jthread([this](std::stop_token stop) {
         AiAimRuntimeErrorTracker error_tracker;
         while (!stop.stop_requested()) {
-            const bool game_foreground = hotkeys_.isGameForeground();
+            const bool game_foreground = input_.physical.isGameForeground();
             const auto cursor_visibility = InputController::cursorVisibility();
             {
                 std::lock_guard lock(state_mutex_);
@@ -1965,7 +1802,7 @@ void App::startAiStateMonitor() {
                     updateStatusHud();
                 }
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (!stopWait(stop, std::chrono::milliseconds(50))) break;
         }
     });
 }
@@ -2057,114 +1894,32 @@ void App::handleAiAimStatus(const AiAimRuntimeStatus& status) {
 }
 
 void App::updateStatusHud() {
-    if (!status_hud_) {
-        return;
-    }
-    bool weapon_detection = false;
-    bool display = false;
-    bool recoil = false;
-    bool ai_aim = false;
-    std::string current_weapon;
-    std::string current_stance;
+    if (!status_hud_) return;
+    const auto revision = hud_publication_.issue();
+    bool weapon_detection, display, recoil, ai_aim, marker;
+    std::string weapon, stance, color;
     {
         std::lock_guard lock(state_mutex_);
         weapon_detection = weapon_detection_enabled_;
         display = display_enabled_;
         recoil = recoil_enabled_;
         ai_aim = ai_aim_enabled_;
-        current_weapon = current_weapon_;
-        current_stance = current_stance_;
+        weapon = current_weapon_;
+        stance = current_stance_;
+        color = current_marker_color_;
+        marker = display && special_display_active_;
     }
-    status_hud_->setSwitches(weapon_detection, display, recoil, ai_aim);
-    status_hud_->setCurrentWeapon(current_weapon);
-    status_hud_->setStance(current_stance);
-    status_hud_->setPeekDirection(recoil_ ? recoil_->sgPeekDirection() : 0,
-                                  recoil_ && recoil_->shouldShowSgPeekDirection());
-    status_hud_->setMarkerIndicatorVisible(display);
+    hud_publication_.publishIfLatest(revision, [&] {
+        status_hud_->setSwitches(weapon_detection, display, recoil, ai_aim);
+        status_hud_->setCurrentWeapon(weapon);
+        status_hud_->setStance(stance);
+        status_hud_->setMarkerColor(color);
+        status_hud_->setPeekDirection(recoil_ ? recoil_->sgPeekDirection() : 0,
+                                      recoil_ && recoil_->shouldShowSgPeekDirection());
+        status_hud_->setMarkerIndicatorVisible(marker);
+    });
 }
 
-RegionManager::DisplayInfo App::resolveGameDisplay() {
-    const QList<QScreen*> screens = QGuiApplication::screens();
-    const Json current_snapshot = screenSnapshot();
-    const Json saved = config_.read([](const Json& data) {
-        return data.value("display_config", Json::object());
-    });
-    const bool has_saved = saved.is_object() && saved.contains("selected_screen");
-    const bool changed = has_saved && !sameScreenSnapshot(saved.value("screens", Json::array()), current_snapshot);
-
-    int selected_index = saved.value("selected_screen", Json::object()).value("index", 0);
-    const bool need_choose = screens.size() > 1 && (!has_saved || changed);
-
-    if (need_choose) {
-        QDialog dialog;
-        dialog.setWindowTitle(QStringLiteral("选择游戏显示器"));
-        ui::applyThemedPopupWindow(&dialog, config_);
-        dialog.setModal(true);
-        dialog.setFixedSize(320, 72 + screens.size() * 42);
-
-        auto* layout = new QVBoxLayout(&dialog);
-        layout->setContentsMargins(18, 42, 18, 16);
-        layout->setSpacing(8);
-        auto* label = new QLabel(changed
-            ? QStringLiteral("检测到显示器配置变动，请选择你游戏使用的显示器")
-            : QStringLiteral("请选择你游戏使用的显示器"), &dialog);
-        label->setWordWrap(true);
-        label->setAlignment(Qt::AlignCenter);
-        layout->addWidget(label);
-
-        for (int i = 0; i < screens.size(); ++i) {
-            QScreen* screen = screens[i];
-            const QRect g = screen->geometry();
-            auto* button = new QPushButton(QStringLiteral("%1  %2x%3").arg(screen->name()).arg(g.width()).arg(g.height()), &dialog);
-            button->setMinimumHeight(32);
-            layout->addWidget(button);
-            QObject::connect(button, &QPushButton::clicked, &dialog, [&dialog, &selected_index, i] {
-                selected_index = i;
-                dialog.accept();
-            });
-        }
-        if (dialog.exec() != QDialog::Accepted) {
-            selected_index = std::clamp(selected_index, 0, std::max(0, static_cast<int>(screens.size()) - 1));
-        }
-    }
-
-    if (screens.empty()) {
-        selected_index = 0;
-    } else {
-        selected_index = std::clamp(selected_index, 0, static_cast<int>(screens.size()) - 1);
-    }
-    QScreen* selected_screen = screens.empty() ? QGuiApplication::primaryScreen() : screens[selected_index];
-    RegionManager::DisplayInfo display = displayInfoFromScreen(selected_screen);
-    const auto [profile_width, profile_height] = snapToExistingRegionProfile(display.width, display.height, paths_);
-    if (profile_width != display.width || profile_height != display.height) {
-        std::cerr << "[display] snapped detected resolution " << display.width << "x" << display.height
-                  << " to region profile " << profile_width << "x" << profile_height << "\n";
-        display.width = profile_width;
-        display.height = profile_height;
-        if (display.device_pixel_ratio > 0.0) {
-            display.qt_width = std::max(1, static_cast<int>(std::lround(display.width / display.device_pixel_ratio)));
-            display.qt_height = std::max(1, static_cast<int>(std::lround(display.height / display.device_pixel_ratio)));
-        }
-    }
-
-    config_.write([&](Json& data) {
-        data["display_config"]["screens"] = current_snapshot;
-        data["display_config"]["selected_screen"] = Json{
-            {"index", selected_index},
-            {"name", display.name},
-            {"left", display.left},
-            {"top", display.top},
-            {"width", display.width},
-            {"height", display.height},
-            {"qt_left", display.qt_left},
-            {"qt_top", display.qt_top},
-            {"qt_width", display.qt_width},
-            {"qt_height", display.qt_height},
-            {"device_pixel_ratio", display.device_pixel_ratio},
-        };
-    });
-    return display;
-}
 
 void App::printStatus() const {
     bool weapon_detection = false;
@@ -2227,6 +1982,7 @@ int App::run() {
     // in the HUD; refreshing five state setters would redraw the full overlay five times.
     callbacks.refresh_status_hud = [this] { if (status_hud_) status_hud_->render(); };
     callbacks.reload_hotkeys = [this] { reloadHotkeys(); };
+    callbacks.game_foreground = [this] { return input_.physical.isGameForeground(); };
     callbacks.prepare_for_close = [this] { prepareForUiClose(); };
     int code = 0;
     {
@@ -2242,7 +1998,7 @@ int App::run() {
         });
         window.move(regions_->qtScreenLeft(), regions_->qtScreenTop());
         window.show();
-        hotkeys_.start();
+        input_.physical.start();
         startAiStateMonitor();
         code = QApplication::exec();
         PUBG_HEAP_PROBE("run.afterExec");

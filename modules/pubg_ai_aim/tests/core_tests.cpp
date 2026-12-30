@@ -990,7 +990,7 @@ void testInternalRecognitionFrequencyWithoutTargetsAndAfterStall() {
     auto state = std::make_shared<InternalProbeState>();
     auto sink = std::make_shared<RecordingSink>();
     auto config = moduleTestConfig();
-    config.target_fps = 1; // The measurement must not echo this setting.
+    config.target_fps = 1000; // Above the probe throughput; measurement must not echo the cap.
     aim::AimModule module(config, std::make_unique<ProbeFrameSource>(state),
                           std::make_unique<ProbeDetector>(state), sink);
     module.updateActivation(enabledActivation());
@@ -998,6 +998,7 @@ void testInternalRecognitionFrequencyWithoutTargetsAndAfterStall() {
     CHECK(module.start());
     CHECK(waitUntil([&] { return module.snapshot().recognition_hz > 1.0; }, 2s));
     const auto snapshot = module.snapshot();
+    CHECK(snapshot.recognition_hz < config.target_fps);
     CHECK(snapshot.detection_frame && snapshot.detection_frame->detections.empty());
     CHECK(!snapshot.target_locked);
     state->continuous_frames = false;
@@ -1037,10 +1038,66 @@ void testAimModuleForeignDisableFence() {
     module.stop();
 }
 
+void testInternalFrameRateLimitReloadAndInterrupt() {
+    using namespace std::chrono_literals;
+    auto state = std::make_shared<InternalProbeState>();
+    state->continuous_frames = true;
+    auto config = moduleTestConfig();
+    config.target_fps = 20;
+    auto sink = std::make_shared<RecordingSink>();
+    aim::AimModule module(config, std::make_unique<ProbeFrameSource>(state),
+                          std::make_unique<ProbeDetector>(state), sink);
+    module.updateActivation(enabledActivation());
+    CHECK(module.start());
+    CHECK(waitUntil([&] { return state->infer_calls.load() > 0; }, 1s));
+    const int before = state->infer_calls;
+    std::this_thread::sleep_for(220ms);
+    const int paced_calls = state->infer_calls.load() - before;
+    std::cout << "20 FPS inference calls in 220ms: " << paced_calls << '\n';
+    CHECK(paced_calls <= 6);
+    CHECK(paced_calls > 0);
+    config.target_fps = 200;
+    const int before_raise = state->infer_calls;
+    module.updateConfig(config);
+    CHECK(waitUntil([&] { return state->infer_calls.load() >= before_raise + 5; }, 500ms));
+    config.target_fps = 1;
+    const int before_lower = state->infer_calls;
+    module.updateConfig(config);
+    CHECK(waitUntil([&] { return state->infer_calls.load() > before_lower && module.snapshot().detection_frame; }, 1s));
+    std::this_thread::sleep_for(5ms);
+    const auto stop_begin = aim::Clock::now();
+    module.stop();
+    CHECK(aim::Clock::now() - stop_begin < 250ms);
+    CHECK(!module.snapshot().running);
+}
+
+void testRepeatedInternalActivationWakeups() {
+    using namespace std::chrono_literals;
+    auto state = std::make_shared<InternalProbeState>();
+    state->continuous_frames = true;
+    auto config = moduleTestConfig();
+    config.target_fps = 1000;
+    aim::AimModule module(config, std::make_unique<ProbeFrameSource>(state),
+                          std::make_unique<ProbeDetector>(state), std::make_shared<RecordingSink>());
+    CHECK(module.start());
+    for (int i = 0; i < 30; ++i) {
+        const int before = state->infer_calls;
+        module.updateActivation(enabledActivation());
+        CHECK(waitUntil([&] { return state->infer_calls.load() > before; }, 500ms));
+        auto blocked = enabledActivation();
+        blocked.blocking_ui_open = true;
+        module.updateActivation(blocked);
+        CHECK(!module.snapshot().detection_frame);
+    }
+    module.stop();
+}
+
 } // namespace
 
 int main() {
     testRecognitionFrequencyMeasurement();
+    testInternalFrameRateLimitReloadAndInterrupt();
+    testRepeatedInternalActivationWakeups();
     testActivationAllowsProcessing();
     testIoU();
     testDecoderLayoutAndRounding();

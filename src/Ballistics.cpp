@@ -1,114 +1,84 @@
 #include "Ballistics.hpp"
-
-#include <algorithm>
-#include <cmath>
+#include "Config.hpp"
+#include <array>
+#include <limits>
 
 namespace pubg {
-
-double Interpolator::sample(const std::vector<double>& xs, const std::vector<double>& ys, double x, double fallback) {
-    if (xs.empty() || ys.empty() || xs.size() != ys.size()) {
-        return fallback;
-    }
-    if (x <= xs.front()) {
-        return ys.front();
-    }
-    if (x >= xs.back()) {
-        return ys.back();
-    }
-    for (size_t i = 1; i < xs.size(); ++i) {
-        if (x <= xs[i]) {
-            const double t = (x - xs[i - 1]) / (xs[i] - xs[i - 1]);
-            return ys[i - 1] + (ys[i] - ys[i - 1]) * t;
-        }
-    }
-    return ys.back();
+namespace {
+struct Curve {
+    std::vector<double> x, y;
+    double sample(double distance, double fallback = 0) const { return Interpolator::sample(x, y, distance, fallback); }
+};
+Curve curve(const Json& section, const char* x, const char* y) {
+    try {
+        return {section.value(x, std::vector<double>{}), section.value(y, std::vector<double>{})};
+    } catch (const Json::exception&) { return {}; }
 }
-
-static std::vector<double> vec(const Json& j, const std::string& key) {
-    std::vector<double> out;
-    if (!j.contains(key) || !j[key].is_array()) {
-        return out;
-    }
-    for (const auto& item : j[key]) {
-        out.push_back(item.get<double>());
-    }
-    return out;
+int modeIndex(int mode) { return mode == 1 || mode == 2 ? mode : 0; }
 }
-
+struct BallisticsData {
+    std::uint64_t revision = 0;
+    Curve rocket, vss, crossbow, mortar;
+    std::array<Curve, 3> elevations, times;
+    double a = 0.2, b = 0.2;
+    bool mortar_parameters_valid = true;
+};
 Ballistics::Ballistics(Config& config) : config_(config) {}
-
-double Ballistics::rocketRatio(double distance) const {
-    const auto c = config_.read([](const Json& root) {
-        return root.value("rocket_config", Json::object());
+std::shared_ptr<const BallisticsData> Ballistics::snapshot() const {
+    std::lock_guard lock(mutex_);
+    if (cached_ && cached_->revision == config_.revision()) return cached_;
+    cached_ = config_.read([&](const Json& document) {
+        auto next = std::make_shared<BallisticsData>();
+        next->revision = config_.revision();
+        auto section = [&](const char* key) -> const Json& {
+            static const Json empty = Json::object();
+            const auto found = document.find(key);
+            return found != document.end() && found->is_object() ? *found : empty;
+        };
+        next->rocket = curve(section("rocket_config"), "calib_dists", "calib_ratios");
+        next->vss = curve(section("vss_config"), "calib_dists", "calib_drops_ratio");
+        next->crossbow = curve(section("crossbow_config"), "calib_dists", "calib_drops_ratio");
+        const auto& throwables = section("throwables_config");
+        const char* distances[] = {"calib_dists", "jump_calib_dists", "run_jump_calib_dists"};
+        const char* elevations[] = {"calib_elevations_ratio", "jump_calib_elevations_ratio", "run_jump_calib_elevations_ratio"};
+        const char* times[] = {"calib_times", "jump_calib_times", "run_jump_calib_times"};
+        for (int i = 0; i < 3; ++i) {
+            next->elevations[i] = curve(throwables, distances[i], elevations[i]);
+            next->times[i] = curve(throwables, distances[i], times[i]);
+        }
+        const auto& mortar = section("mortar_config");
+        next->mortar = curve(mortar, "fpp_dists", "fpp_elevations");
+        if (next->mortar.x.size() != next->mortar.y.size() || next->mortar.x.size() < 2)
+            next->mortar = curve(mortar, "tpp_dists", "tpp_elevations");
+        try {
+            next->a = mortar.value("a_param", 0.2); next->b = mortar.value("b_param", 0.2);
+            next->mortar_parameters_valid = std::isfinite(next->a) && std::isfinite(next->b);
+        } catch (const Json::exception&) { next->mortar_parameters_valid = false; }
+        return next;
     });
-    return Interpolator::sample(vec(c, "calib_dists"), vec(c, "calib_ratios"), distance, 0.0);
+    return cached_;
 }
-
-double Ballistics::vssDropRatio(double distance) const {
-    const auto c = config_.read([](const Json& root) {
-        return root.value("vss_config", Json::object());
-    });
-    return Interpolator::sample(vec(c, "calib_dists"), vec(c, "calib_drops_ratio"), distance, 0.0);
+double Ballistics::rocketRatio(double distance) const { return snapshot()->rocket.sample(distance); }
+double Ballistics::vssDropRatio(double distance) const { return snapshot()->vss.sample(distance); }
+std::optional<double> Ballistics::vssDrop(double distance) const {
+    const double result = snapshot()->vss.sample(distance, std::numeric_limits<double>::quiet_NaN());
+    return std::isfinite(result) ? std::optional(result) : std::nullopt;
 }
-
-double Ballistics::crossbowDropRatio(double distance) const {
-    const auto c = config_.read([](const Json& root) {
-        return root.value("crossbow_config", Json::object());
-    });
-    return Interpolator::sample(vec(c, "calib_dists"), vec(c, "calib_drops_ratio"), distance, 0.0);
+double Ballistics::crossbowDropRatio(double distance) const { return snapshot()->crossbow.sample(distance); }
+std::optional<double> Ballistics::crossbowDrop(double distance) const {
+    const double result = snapshot()->crossbow.sample(distance, std::numeric_limits<double>::quiet_NaN());
+    return std::isfinite(result) ? std::optional(result) : std::nullopt;
 }
-
-double Ballistics::throwableElevationRatio(double distance, int throw_mode) const {
-    const auto c = config_.read([](const Json& root) {
-        return root.value("throwables_config", Json::object());
-    });
-    const char* x_key = throw_mode == 2 ? "run_jump_calib_dists" : throw_mode == 1 ? "jump_calib_dists" : "calib_dists";
-    const char* y_key = throw_mode == 2 ? "run_jump_calib_elevations_ratio" : throw_mode == 1 ? "jump_calib_elevations_ratio" : "calib_elevations_ratio";
-    return Interpolator::sample(
-        vec(c, x_key),
-        vec(c, y_key),
-        distance,
-        0.0);
+double Ballistics::throwableElevationRatio(double distance, int mode) const { return snapshot()->elevations[modeIndex(mode)].sample(distance); }
+double Ballistics::throwableCookTime(double distance, int mode) const { return snapshot()->times[modeIndex(mode)].sample(distance); }
+double Ballistics::mortarTrueDistance(double horizontal, double elevation) const {
+    if (!std::isfinite(horizontal) || !std::isfinite(elevation)) return 0;
+    if (horizontal <= 0) return horizontal;
+    const auto data = snapshot();
+    if (!data->mortar_parameters_valid || data->mortar.x.size() < 2) return horizontal;
+    const double flat = data->mortar.sample(horizontal, elevation);
+    const double delta = elevation - flat;
+    const double result = horizontal - (delta > 0 ? data->a : data->b) * delta * horizontal;
+    return std::isfinite(result) ? std::max(0.0, result) : horizontal;
 }
-
-double Ballistics::throwableCookTime(double distance, int throw_mode) const {
-    const auto c = config_.read([](const Json& root) {
-        return root.value("throwables_config", Json::object());
-    });
-    const char* x_key = throw_mode == 2 ? "run_jump_calib_dists" : throw_mode == 1 ? "jump_calib_dists" : "calib_dists";
-    const char* y_key = throw_mode == 2 ? "run_jump_calib_times" : throw_mode == 1 ? "jump_calib_times" : "calib_times";
-    return Interpolator::sample(
-        vec(c, x_key),
-        vec(c, y_key),
-        distance,
-        0.0);
-}
-
-double Ballistics::mortarTrueDistance(double horizontal_distance, double elevation_ratio) const {
-    if (!std::isfinite(horizontal_distance) || !std::isfinite(elevation_ratio) || horizontal_distance <= 0.0) {
-        return horizontal_distance;
-    }
-    const auto c = config_.read([](const Json& root) {
-        return root.value("mortar_config", Json::object());
-    });
-    const double a = c.value("a_param", 0.2);
-    const double b = c.value("b_param", 0.2);
-
-    auto dists = vec(c, "fpp_dists");
-    auto ratios = vec(c, "fpp_elevations");
-    if (dists.size() != ratios.size() || dists.size() < 2) {
-        dists = vec(c, "tpp_dists");
-        ratios = vec(c, "tpp_elevations");
-    }
-    if (dists.size() != ratios.size() || dists.size() < 2) {
-        return horizontal_distance;
-    }
-
-    const double flat_ground_elevation = Interpolator::sample(dists, ratios, horizontal_distance, elevation_ratio);
-    const double delta_h = elevation_ratio - flat_ground_elevation;
-    const double gain = delta_h > 0.0 ? a : b;
-    const double true_distance = horizontal_distance - gain * delta_h * horizontal_distance;
-    return std::max(0.0, true_distance);
-}
-
 } // namespace pubg

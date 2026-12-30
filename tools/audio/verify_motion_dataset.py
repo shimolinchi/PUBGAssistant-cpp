@@ -94,8 +94,8 @@ def main():
     args = p.parse_args()
     root = args.dataset.resolve()
     identity = json.loads((root / 'generation_identity.json').read_text(encoding='utf-8'))
-    assert identity['core_sha256'] == common.sha_file(Path(motion.__file__))
-    assert identity['generator_sha256'] == common.sha_file(Path(gen.__file__))
+    assert identity['core_sha256'] == common.sha_file(common.source_file(motion))
+    assert identity['generator_sha256'] == common.sha_file(common.source_file(gen))
     cfg = identity['config']
     rows = [json.loads(line) for line in (root / 'manifest.jsonl').read_text(encoding='utf-8').splitlines()]
     assert len({r['id'] for r in rows}) == len(rows)

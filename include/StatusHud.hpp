@@ -57,6 +57,14 @@ public:
     void render();
 
 private:
+    template<class T> void setAndRender(T& field, const T& value) {
+        {
+            std::lock_guard lock(mutex_);
+            if (field == value) return;
+            field = value;
+        }
+        render();
+    }
     [[nodiscard]] std::string formatWeapon(const WeaponSlotInfo& info) const;
     [[nodiscard]] std::string displayWeaponName(const std::string& name) const;
     [[nodiscard]] cv::Scalar statusColor(const std::string& name) const;

@@ -21,6 +21,7 @@ add_library(pubg_ai_aim STATIC
     src/Algorithms.cpp
     src/AimEngine.cpp
     src/AimModule.cpp
+    src/FrameDeadline.cpp
 )
 add_library(pubg_ai_aim::pubg_ai_aim ALIAS pubg_ai_aim)
 

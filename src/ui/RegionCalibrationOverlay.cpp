@@ -6,6 +6,7 @@
 #include <QCursor>
 #include <QGuiApplication>
 #include <QScreen>
+#include <QMessageBox>
 #include <cmath>
 
 namespace pubg::ui {
@@ -72,29 +73,21 @@ void RegionCalibrationOverlay::mouseReleaseEvent(QMouseEvent* event) {
         deleteLater();
         return;
     }
+    std::string error;
+    bool saved = false;
     if (mode_ == Mode::Scale) {
-        const QPoint physical_start = toPhysical(start_);
-        const QPoint physical_current = toPhysical(current_);
-        const double len = std::hypot(physical_current.x() - physical_start.x(),
-                                      physical_current.y() - physical_start.y());
-        regions_.setRealScale(target_name_.toStdString(), len);
+        const QPoint first = toPhysical(start_);
+        const QPoint last = toPhysical(current_);
+        saved = regions_.setRealScale(target_name_.toStdString(),
+            std::hypot(last.x() - first.x(), last.y() - first.y()), &error);
     } else {
-        QRect r(start_, current_);
-        if (force_square_) {
-            int side = std::max(std::abs(r.width()), std::abs(r.height()));
-            r = QRect(start_, QPoint(start_.x() + (r.width() >= 0 ? side : -side), start_.y() + (r.height() >= 0 ? side : -side)));
-        }
-        r = r.normalized();
-        const QPoint physical_top_left = toPhysical(r.topLeft());
-        const QPoint physical_bottom_right = toPhysical(r.bottomRight());
-        QRect physical_rect(physical_top_left, physical_bottom_right);
-        physical_rect = physical_rect.normalized();
-        regions_.setRealRegion(target_name_.toStdString(), Rect{
-            physical_rect.left(),
-            physical_rect.top(),
-            physical_rect.width() + 1,
-            physical_rect.height() + 1
-        });
+        const Rect box = regionCalibrationRectangle({start_.x(), start_.y()},
+            {current_.x(), current_.y()}, force_square_, regions_.geometry());
+        saved = regions_.setRealRegion(target_name_.toStdString(), box, &error);
+    }
+    if (!saved) {
+        QMessageBox::warning(this, QStringLiteral("校准保存失败"), QString::fromStdString(error));
+        return;
     }
     emit calibrationClosed(true);
     close();
@@ -110,12 +103,8 @@ void RegionCalibrationOverlay::keyPressEvent(QKeyEvent* event) {
 }
 
 QPoint RegionCalibrationOverlay::toPhysical(const QPoint& point) const {
-    const QPoint top_left = geometry().topLeft();
-    const double scale = regions_.devicePixelRatio();
-    return {
-        static_cast<int>(std::round((top_left.x() + point.x()) * scale)),
-        static_cast<int>(std::round((top_left.y() + point.y()) * scale))
-    };
+    const auto physical = regionPhysicalPoint({point.x(), point.y()}, regions_.geometry());
+    return {physical.x, physical.y};
 }
 
 } // namespace pubg::ui

@@ -1,4 +1,5 @@
 #include "HotkeyManager.hpp"
+#include "TextEncoding.hpp"
 
 #include <algorithm>
 #include <cwctype>
@@ -7,7 +8,7 @@
 namespace pubg {
 
 #ifdef _WIN32
-HotkeyManager* HotkeyManager::s_active = nullptr;
+std::atomic<HotkeyManager*> HotkeyManager::s_active{nullptr};
 #endif
 
 HotkeyManager::~HotkeyManager() {
@@ -56,47 +57,85 @@ void HotkeyManager::setPassthroughProcess(std::string exe) {
 }
 
 void HotkeyManager::start() {
-    if (running_) {
-        return;
+    if (callback_owner_ == this) return; // Host restarts after the callback returns.
+    std::lock_guard control(control_mutex_);
+    if (running_) return;
+    joinWorkers();
+    {
+        std::lock_guard lock(mutex_);
+        for (auto& hotkey : hotkeys_) hotkey.was_down = false;
+#ifdef _WIN32
+        keyboard_.reset();
+        hook_ready_ = false;
+        mouse_hook_ready_ = false;
+        hook_initialized_ = false;
+#endif
     }
     running_ = true;
-    poll_worker_ = std::thread(&HotkeyManager::pollLoop, this);
+    try {
 #ifdef _WIN32
-    hook_worker_ = std::thread(&HotkeyManager::hookLoop, this);
+        hook_worker_ = std::thread(&HotkeyManager::hookLoop, this);
+#endif
+        poll_worker_ = std::thread(&HotkeyManager::pollLoop, this);
+    } catch (...) {
+        requestStop();
+        joinWorkers();
+        throw;
+    }
+}
+
+void HotkeyManager::requestStop() noexcept {
+    running_ = false;
+    wake_.notify_all();
+#ifdef _WIN32
+    const auto id = hook_thread_id_.load();
+    if (id) PostThreadMessage(id, WM_QUIT, 0, 0);
 #endif
 }
 
-void HotkeyManager::stop() {
-    if (!running_) {
-        // 仍可能有线程残留（极少见），保险起见走 join 流程。
-    }
-    running_ = false;
-#ifdef _WIN32
-    if (hook_thread_id_ != 0) {
-        PostThreadMessage(hook_thread_id_, WM_QUIT, 0, 0);
-    }
-#endif
+void HotkeyManager::joinWorkers() {
     if (poll_worker_.joinable()) poll_worker_.join();
 #ifdef _WIN32
     if (hook_worker_.joinable()) hook_worker_.join();
-    hook_thread_id_ = 0;
 #endif
-    // 清空尚未执行的回调。
     std::lock_guard lock(queue_mutex_);
     queue_.clear();
+}
+
+void HotkeyManager::stop() {
+    if (callback_owner_ == this) { requestStop(); return; }
+    std::lock_guard control(control_mutex_);
+    requestStop();
+    joinWorkers();
+    std::lock_guard lock(mutex_);
+    for (auto& hotkey : hotkeys_) hotkey.was_down = false;
+    // Preserve the last physical snapshot for action cleanup after callbacks
+    // stop. A subsequent start resets it before accepting any new events.
+}
+
+void HotkeyManager::invoke(const Callback& callback) noexcept {
+    if (!running_ || !callback) return;
+    try { callback(); }
+    catch (const std::exception& error) { std::cerr << "[hotkey] callback: " << error.what() << '\n'; }
+    catch (...) { std::cerr << "[hotkey] unknown callback failure\n"; }
 }
 
 bool HotkeyManager::isRunning() const {
     return running_;
 }
 
+bool HotkeyManager::physicalTrackingReady() const noexcept {
+#ifdef _WIN32
+    return running_ && hook_ready_ && mouse_hook_ready_;
+#else
+    return false;
+#endif
+}
+
 bool HotkeyManager::physicalKeyDown(int vk) {
 #ifdef _WIN32
-    if (vk < 0 || vk >= static_cast<int>(key_down_.size())) {
-        return false;
-    }
     std::lock_guard lock(mutex_);
-    return key_down_[static_cast<size_t>(vk)];
+    return keyboard_.down(vk);
 #else
     return InputController::isKeyDown(vk);
 #endif
@@ -106,10 +145,6 @@ void HotkeyManager::clear() {
     stop();
     std::lock_guard lock(mutex_);
     hotkeys_.clear();
-}
-
-bool HotkeyManager::isModifier(int vk) {
-    return vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU;
 }
 
 bool HotkeyManager::isMouseKey(int vk) const {
@@ -125,26 +160,34 @@ bool HotkeyManager::isFunctionKey(int vk) {
 void HotkeyManager::enqueue(std::function<void()> fn) {
     std::lock_guard lock(queue_mutex_);
     queue_.push_back(std::move(fn));
+    wake_.notify_one();
 }
 
 void HotkeyManager::pollLoop() {
-    // 轮询鼠标按钮型热键/状态监听（键盘键由钩子处理），并排空钩子线程投递的键盘回调。
-    // 非 Windows 平台没有钩子，这里退化为对所有键的轮询。
+    // Native hooks queue ordered edges; polling is only the unavailable-hook fallback.
+    callback_owner_ = this;
     while (running_) {
         std::vector<Callback> callbacks;
         std::vector<std::pair<StateCallback, bool>> state_callbacks;
         {
             std::lock_guard lock(mutex_);
+            const auto keyDown = [this](int key) {
+#ifdef _WIN32
+                if ((isMouseKey(key) && mouse_hook_ready_) || (!isMouseKey(key) && hook_ready_))
+                    return keyboard_.down(key);
+#endif
+                return InputController::isKeyDown(key);
+            };
             for (auto& hk : hotkeys_) {
                 if (!hk.combo.key) continue;
 #ifdef _WIN32
-                if (!hk.mouse && hook_ready_) {
+                if (!hook_initialized_ || (hk.mouse ? mouse_hook_ready_.load() : hook_ready_.load())) {
                     continue;
                 }
 #endif
-                bool down = InputController::isKeyDown(hk.combo.key);
+                bool down = keyDown(hk.combo.key);
                 for (const int modifier : hk.combo.modifiers) {
-                    if (!InputController::isKeyDown(modifier)) {
+                    if (!keyDown(modifier)) {
                         down = false;
                         break;
                     }
@@ -154,7 +197,7 @@ void HotkeyManager::pollLoop() {
                     const int modifiers[] = {VK_CONTROL, VK_SHIFT, VK_MENU};
                     for (const int modifier : modifiers) {
                         const bool required = std::find(hk.combo.modifiers.begin(), hk.combo.modifiers.end(), modifier) != hk.combo.modifiers.end();
-                        if (!required && InputController::isKeyDown(modifier)) {
+                        if (!required && keyDown(modifier)) {
                             down = false;
                             break;
                         }
@@ -170,175 +213,100 @@ void HotkeyManager::pollLoop() {
             }
         }
         for (const auto& [cb, state] : state_callbacks) {
-            if (cb) cb(state);
+            invoke([&] { if (cb) cb(state); });
         }
         for (const auto& cb : callbacks) {
-            if (cb) cb();
+            invoke(cb);
         }
-        // 排空钩子线程投递的键盘热键回调，在本轮询线程上执行（与鼠标回调同一线程，简化时序）。
+        // Run keyboard and mouse callbacks off the hook thread.
         std::deque<std::function<void()>> pending;
         {
             std::lock_guard lock(queue_mutex_);
             pending.swap(queue_);
         }
         for (auto& fn : pending) {
-            if (fn) fn();
+            invoke(fn);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        std::unique_lock wait(queue_mutex_);
+        wake_.wait_for(wait, std::chrono::milliseconds(12), [this] { return !queue_.empty() || !running_; });
     }
+    callback_owner_ = nullptr;
 }
 
 #ifdef _WIN32
 
-bool HotkeyManager::comboDownFromState(const HotkeyCombo& combo, bool exact_modifiers) const {
-    if (!combo.key) return false;
-    for (const int modifier : combo.modifiers) {
-        if (modifier && modifier < 256 && !key_down_[modifier]) {
-            return false;
-        }
-    }
-    if (exact_modifiers) {
-        const int modifiers[] = {VK_CONTROL, VK_SHIFT, VK_MENU};
-        for (const int modifier : modifiers) {
-            const bool required = std::find(combo.modifiers.begin(), combo.modifiers.end(), modifier) != combo.modifiers.end();
-            if (!required && key_down_[modifier]) {
-                return false;
-            }
-        }
-    }
-    if (combo.key < 0 || combo.key >= 256) return false;
-    return key_down_[combo.key];
-}
-
-bool HotkeyManager::foregroundAllowsKeys() {
-    // 仅钩子线程调用，按前台 hwnd 缓存，避免每个按键都查询进程。
-    HWND fg = GetForegroundWindow();
-    if (fg == fg_cache_hwnd_) {
-        return fg_cache_allow_;
-    }
-    fg_cache_hwnd_ = fg;
-    bool allow = false;
-    if (fg) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(fg, &pid);
-        if (pid == GetCurrentProcessId()) {
-            // 本程序自己在前台：放行，保证能录制 F 键、切页。
-            allow = true;
-        } else if (pid) {
-            std::string target;
-            {
-                std::lock_guard lock(mutex_);
-                target = passthrough_exe_;
-            }
-            if (!target.empty()) {
-                HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-                if (h) {
-                    wchar_t path[MAX_PATH];
-                    DWORD size = MAX_PATH;
-                    if (QueryFullProcessImageNameW(h, 0, path, &size)) {
-                        std::wstring full(path, size);
-                        const auto slash = full.find_last_of(L"\\/");
-                        const std::wstring base = slash == std::wstring::npos ? full : full.substr(slash + 1);
-                        const std::wstring want = widen(target);
-                        allow = base.size() == want.size() &&
-                                std::equal(base.begin(), base.end(), want.begin(), [](wchar_t a, wchar_t b) {
-                                    return std::towlower(a) == std::towlower(b);
-                                });
-                    }
-                    CloseHandle(h);
-                }
-            }
-        }
-    }
-    fg_cache_allow_ = allow;
-    return allow;
-}
-
-bool HotkeyManager::isGameForeground() {
+bool HotkeyManager::foregroundMatches(bool allow_self) {
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(foreground, &pid);
+    if (pid == GetCurrentProcessId()) return allow_self;
+    if (!pid) return false;
     std::string target;
     {
         std::lock_guard lock(mutex_);
+        if (passthrough_exe_.empty()) return false;
+        if (foreground == foreground_window_ && pid == foreground_pid_ && passthrough_exe_ == foreground_target_)
+            return foreground_match_;
         target = passthrough_exe_;
     }
-    if (target.empty()) {
-        return false;
-    }
-
-    const HWND foreground = GetForegroundWindow();
-    if (!foreground) {
-        return false;
-    }
-    DWORD pid = 0;
-    GetWindowThreadProcessId(foreground, &pid);
-    if (!pid || pid == GetCurrentProcessId()) {
-        return false;
-    }
-
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) {
-        return false;
-    }
+    if (!process) return false;
     wchar_t path[32768]{};
     DWORD size = 32768;
     const bool queried = QueryFullProcessImageNameW(process, 0, path, &size) != FALSE;
     CloseHandle(process);
-    if (!queried) {
-        return false;
-    }
-
-    std::wstring full(path, size);
+    if (!queried) return false;
+    const std::wstring full(path, size);
     const auto slash = full.find_last_of(L"\\/");
     const std::wstring base = slash == std::wstring::npos ? full : full.substr(slash + 1);
     const std::wstring wanted = widen(target);
-    return base.size() == wanted.size() &&
-           std::equal(base.begin(), base.end(), wanted.begin(), [](wchar_t a, wchar_t b) {
-               return std::towlower(a) == std::towlower(b);
-           });
+    const bool matches = base.size() == wanted.size() &&
+        std::equal(base.begin(), base.end(), wanted.begin(), [](wchar_t a, wchar_t b) {
+            return std::towlower(a) == std::towlower(b);
+        });
+    std::lock_guard lock(mutex_);
+    foreground_window_ = foreground;
+    foreground_pid_ = pid;
+    foreground_target_ = std::move(target);
+    foreground_match_ = matches;
+    return matches;
 }
 
-bool HotkeyManager::onKeyboardEvent(int vk, bool down) {
+bool HotkeyManager::isGameForeground() { return foregroundMatches(false); }
+
+bool HotkeyManager::onPhysicalEvent(int vk, bool down) {
     if (vk < 0 || vk >= 256) return false;
 
-    // 把左右修饰键归并到通用 VK，便于组合匹配。
-    auto normalize = [](int code) -> int {
-        switch (code) {
-            case VK_LCONTROL: case VK_RCONTROL: return VK_CONTROL;
-            case VK_LSHIFT:   case VK_RSHIFT:   return VK_SHIFT;
-            case VK_LMENU:    case VK_RMENU:    return VK_MENU;
-            default: return code;
-        }
-    };
-    const int norm = normalize(vk);
-
+    const int norm = KeyboardState::normalized(vk);
     std::vector<Callback> to_fire;
     std::vector<std::pair<StateCallback, bool>> states_to_fire;
     // F1~F12 默认吞掉，但当前台是游戏或本程序自身时放行，
     // 让游戏能收到 F8 开火、本程序能录制 F 键。
-    bool intercept = isFunctionKey(vk) && !foregroundAllowsKeys();
+    bool intercept = isFunctionKey(vk) && !foregroundMatches(true);
     {
         std::lock_guard lock(mutex_);
-        // 更新权威按键状态（通用 + 归并后的）。
-        key_down_[vk] = down;
-        if (norm != vk && norm < 256) key_down_[norm] = down;
+        const bool press_edge = down && !keyboard_.down(vk);
+        keyboard_.update(vk, down);
 
         for (auto& hk : hotkeys_) {
-            if (hk.mouse || !hk.combo.key) continue;
-            if (hk.combo.key != vk && hk.combo.key != norm) continue;
+            if (!hk.combo.key) continue;
+            const bool main_event = hk.combo.key == vk || hk.combo.key == norm;
 
             if (hk.state_mode) {
-                const bool now = comboDownFromState(hk.combo, false);
+                const bool now = keyboard_.comboDown(hk.combo.key, hk.combo.modifiers, false);
                 if (now != hk.was_down) {
                     if (hk.state_callback) states_to_fire.emplace_back(hk.state_callback, now);
                     hk.was_down = now;
                 }
-                if (hk.intercept) intercept = true;
+                if (main_event && hk.intercept) intercept = true;
             } else {
-                const bool now = comboDownFromState(hk.combo, true);
-                if (now && !hk.was_down && hk.callback) {
+                const bool now = keyboard_.comboDown(hk.combo.key, hk.combo.modifiers, !hk.mouse);
+                if (now && !hk.was_down && (hk.mouse || (main_event && press_edge)) && hk.callback) {
                     to_fire.push_back(hk.callback);
                 }
                 hk.was_down = now;
-                if (hk.intercept) intercept = true;
+                if (main_event && hk.intercept) intercept = true;
             }
         }
     }
@@ -350,7 +318,7 @@ bool HotkeyManager::onKeyboardEvent(int vk, bool down) {
 }
 
 LRESULT CALLBACK HotkeyManager::lowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
-    HotkeyManager* self = s_active;
+    HotkeyManager* self = s_active.load();
     if (nCode == HC_ACTION && self) {
         const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
         if (kb && (kb->flags & LLKHF_INJECTED)) {
@@ -359,7 +327,7 @@ LRESULT CALLBACK HotkeyManager::lowLevelKeyboardProc(int nCode, WPARAM wParam, L
         const bool down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
         const bool up = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
         if (down || up) {
-            if (self->onKeyboardEvent(static_cast<int>(kb->vkCode), down)) {
+            if (self->onPhysicalEvent(static_cast<int>(kb->vkCode), down)) {
                 // 吞掉该按键：系统和其它程序都收不到。
                 return 1;
             }
@@ -368,28 +336,70 @@ LRESULT CALLBACK HotkeyManager::lowLevelKeyboardProc(int nCode, WPARAM wParam, L
     return CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
-void HotkeyManager::hookLoop() {
-    hook_thread_id_ = GetCurrentThreadId();
-    s_active = this;
-    hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, &HotkeyManager::lowLevelKeyboardProc,
-                              GetModuleHandleW(nullptr), 0);
-    hook_ready_ = hook_ != nullptr;
-    if (!hook_ready_) {
-        std::cerr << "[hotkey] WH_KEYBOARD_LL hook install failed: " << GetLastError()
-                  << ". Falling back to keyboard polling.\n";
+LRESULT CALLBACK HotkeyManager::lowLevelMouseProc(int code, WPARAM message, LPARAM parameter) {
+    HotkeyManager* self = s_active.load();
+    if (code == HC_ACTION && self) {
+        const auto* event = reinterpret_cast<const MSLLHOOKSTRUCT*>(parameter);
+        if (event && !(event->flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED))) {
+            int key = 0;
+            bool down = false;
+            switch (message) {
+            case WM_LBUTTONDOWN: down = true; [[fallthrough]];
+            case WM_LBUTTONUP: key = VK_LBUTTON; break;
+            case WM_RBUTTONDOWN: down = true; [[fallthrough]];
+            case WM_RBUTTONUP: key = VK_RBUTTON; break;
+            case WM_MBUTTONDOWN: down = true; [[fallthrough]];
+            case WM_MBUTTONUP: key = VK_MBUTTON; break;
+            case WM_XBUTTONDOWN: down = true; [[fallthrough]];
+            case WM_XBUTTONUP:
+                if (HIWORD(event->mouseData) == XBUTTON1) key = VK_XBUTTON1;
+                if (HIWORD(event->mouseData) == XBUTTON2) key = VK_XBUTTON2;
+                break;
+            }
+            if (key) self->onPhysicalEvent(key, down);
+        }
     }
-    MSG msg;
+    // Physical tracking never intercepts mouse input or performs business work.
+    return CallNextHookEx(nullptr, code, message, parameter);
+}
+
+void HotkeyManager::hookLoop() {
+    // Create the message queue before publishing its id. stop() can now post
+    // WM_QUIT even when it races hook initialization.
+    MSG msg{};
+    PeekMessage(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    hook_thread_id_ = GetCurrentThreadId();
+    HotkeyManager* expected = nullptr;
+    const bool owner = s_active.compare_exchange_strong(expected, this);
+    if (owner && running_) {
+        hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, &HotkeyManager::lowLevelKeyboardProc,
+                                 GetModuleHandleW(nullptr), 0);
+        mouse_hook_ = SetWindowsHookExW(WH_MOUSE_LL, &HotkeyManager::lowLevelMouseProc,
+                                       GetModuleHandleW(nullptr), 0);
+        if (mouse_hook_) {
+            for (int key : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2})
+                if (InputController::isKeyDown(key)) onPhysicalEvent(key, true);
+        }
+    }
+    hook_ready_ = hook_ != nullptr;
+    mouse_hook_ready_ = mouse_hook_ != nullptr;
+    hook_initialized_ = true;
+    if (!hook_ready_ && running_) {
+        std::cerr << "[hotkey] Hook unavailable; falling back to polling.\n";
+    }
+    if (!mouse_hook_ready_ && running_)
+        std::cerr << "[hotkey] Physical mouse tracking unavailable; active input remains blocked.\n";
     while (running_ && GetMessage(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessage(&msg);
     }
-    if (hook_) {
-        UnhookWindowsHookEx(hook_);
-        hook_ = nullptr;
-    }
+    if (hook_) { UnhookWindowsHookEx(hook_); hook_ = nullptr; }
+    if (mouse_hook_) { UnhookWindowsHookEx(mouse_hook_); mouse_hook_ = nullptr; }
     hook_ready_ = false;
-    s_active = nullptr;
-    key_down_.fill(false);
+    mouse_hook_ready_ = false;
+    if (owner) s_active = nullptr;
+    hook_thread_id_ = 0;
+
 }
 
 #else

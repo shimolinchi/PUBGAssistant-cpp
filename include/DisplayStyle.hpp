@@ -1,0 +1,39 @@
+#pragma once
+
+#include "Config.hpp"
+#include <algorithm>
+#include <cmath>
+
+namespace pubg {
+
+[[nodiscard]] inline Json displaySettings(const Config& config) {
+    return config.read([](const Json& root) {
+        const auto ui = root.find("ui_state");
+        if (ui == root.end() || !ui->is_object())
+            return Json::object();
+        const auto display = ui->find("display");
+        return display != ui->end() && display->is_object() ? *display : Json::object();
+    });
+}
+
+[[nodiscard]] inline double displayNumber(const Json& display, const char* key, double fallback) {
+    const auto value = display.find(key);
+    if (value == display.end() || !value->is_number())
+        return fallback;
+    const double number = value->get<double>();
+    return std::isfinite(number) ? number : fallback;
+}
+
+[[nodiscard]] inline double displayValue(const Config& config, const char* key, double fallback) {
+    return displayNumber(displaySettings(config), key, fallback);
+}
+
+[[nodiscard]] inline int assistTextSize(const Config& config, int fallback) {
+    return static_cast<int>(std::round(std::clamp(displayValue(config, "assist_text_size", fallback), 12.0, 28.0)));
+}
+
+[[nodiscard]] inline int assistTextAlpha(const Config& config) {
+    return static_cast<int>(std::round(std::clamp(displayValue(config, "assist_text_alpha", 1.0), 0.0, 1.0) * 255.0));
+}
+
+} // namespace pubg

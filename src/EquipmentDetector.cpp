@@ -1,12 +1,22 @@
 #include "EquipmentDetector.hpp"
+#include "FrameTiming.hpp"
+#include "ScreenCapture.hpp"
+#include <opencv2/imgproc.hpp>
+#include <algorithm>
+#include <cmath>
 
 #include <thread>
+#include <opencv2/imgcodecs.hpp>
+#include <stdexcept>
+#include <exception>
+#include "ScopeExit.hpp"
 
 namespace pubg {
 
-EquipmentDetector::EquipmentDetector(Config& config, RegionManager& regions, int fps, double idle_timeout)
-    : config_(config), regions_(regions), fps_(fps), idle_timeout_(idle_timeout) {
-    const auto root = config_.paths().templatesDir() / "equipments";
+EquipmentDetector::EquipmentDetector(const std::filesystem::path& templates_root, IRegionLayoutSource& regions, int fps, FrameCaptureFactory capture_factory)
+    : regions_(regions), fps_(fps),
+      capture_factory_(capture_factory ? std::move(capture_factory) : [] { return std::make_unique<ScreenCapture>(); }) {
+    const auto root = templates_root / "equipments";
     name_templates_ = TemplateMatcher::loadGrayTemplates(root / "names");
     scope_templates_ = TemplateMatcher::loadMaskedTemplates(root / "scopes");
     grip_templates_ = TemplateMatcher::loadMaskedTemplates(root / "grips");
@@ -47,40 +57,19 @@ double EquipmentDetector::thresholdFor(const std::string& key) {
     return 0.0;
 }
 
-void EquipmentDetector::setEnabled(bool enabled, Callback cb) {
-    if (cb) {
+bool EquipmentDetector::setEnabled(bool enabled, Callback cb) {
+    if (cb) { std::lock_guard lock(mutex_); callback_ = std::move(cb); }
+    std::uint64_t reset_session = 0;
+    const bool result = worker_.setEnabled(enabled, [this] { run(); }, [&] {
+        active_ = false;
+        reset_session = ++session_id_;
+        scan_requested_ = false;
         std::lock_guard lock(mutex_);
-        callback_ = std::move(cb);
-    }
-    if (enabled && !enabled_) {
-        stop_ = false;
-        enabled_ = true;
-        active_ = false;
-        ++session_id_;
-        scan_requested_ = false;
-        {
-            std::lock_guard lock(mutex_);
-            confirming_until_time_ = 0.0;
-            consecutive_no_numbers_ = 0;
-        }
-        emitStatus("closed");
-        worker_ = std::thread(&EquipmentDetector::run, this);
-    } else if (!enabled && enabled_) {
-        stop_ = true;
-        enabled_ = false;
-        active_ = false;
-        ++session_id_;
-        scan_requested_ = false;
-        if (worker_.joinable()) {
-            worker_.join();
-        }
-        {
-            std::lock_guard lock(mutex_);
-            confirming_until_time_ = 0.0;
-            consecutive_no_numbers_ = 0;
-        }
-        emitStatus("closed");
-    }
+        confirming_until_time_ = 0.0;
+        consecutive_no_numbers_ = 0;
+    });
+    if (reset_session != 0 && reset_session == session_id_.load()) emitStatus("closed");
+    return result;
 }
 
 void EquipmentDetector::setStatusCallback(StatusCallback cb) {
@@ -113,32 +102,23 @@ std::map<int, WeaponSlotInfo> EquipmentDetector::currentWeapons() const {
     return current_;
 }
 
-std::pair<int, int> EquipmentDetector::nameTargetSize(const std::string& region_key) const {
-    int w = 237;
-    int h = 36;
+std::pair<int, int> EquipmentDetector::nameTargetSize(const std::string& region_key, const RegionLayout& layout) const {
+    RegionSize fallback{237, 36};
     if (!name_templates_.empty() && !name_templates_.begin()->second.empty()) {
-        w = name_templates_.begin()->second.front().cols;
-        h = name_templates_.begin()->second.front().rows;
+        const auto& first = name_templates_.begin()->second.front();
+        fallback = {first.cols, first.rows};
     }
-    config_.read([&](const Json& data) {
-        if (data.contains("region_scaling_settings") && data["region_scaling_settings"].contains(region_key)) {
-            const auto& r = data["region_scaling_settings"][region_key];
-            w = r.value("width", w);
-            h = r.value("height", h);
-        }
-    });
-    return {w, h};
+    const auto size = layout.targetSize(region_key, fallback);
+    return {size.width, size.height};
 }
 
-bool EquipmentDetector::detectWeaponNumber(ScreenCapture& capture, int slot) {
-    const auto rect = regions_.getRealRegion("weapon" + std::to_string(slot) + "_number_region");
+bool EquipmentDetector::detectWeaponNumber(IFrameCapture& capture, int slot, const RegionLayout& layout) {
+    const auto rect = layout.region("weapon" + std::to_string(slot) + "_number_region");
     if (!rect || number_templates_.empty()) {
         return false;
     }
     cv::Mat bgr = capture.grabBgr(*rect);
-    if (bgr.empty()) {
-        return false;
-    }
+    if (bgr.empty()) throw std::runtime_error("Equipment number capture unavailable");
     cv::Mat resized;
     cv::resize(bgr, resized, {32, 32});
     bgr = resized;
@@ -159,18 +139,16 @@ bool EquipmentDetector::detectWeaponNumber(ScreenCapture& capture, int slot) {
     return false;
 }
 
-bool EquipmentDetector::detectAnyNumber(ScreenCapture& capture) {
-    return detectWeaponNumber(capture, 1) || detectWeaponNumber(capture, 2);
-}
-
-WeaponSlotInfo EquipmentDetector::detectWeapon(ScreenCapture& capture, int slot) {
+WeaponSlotInfo EquipmentDetector::detectWeapon(IFrameCapture& capture, int slot, const RegionLayout& layout) {
     WeaponSlotInfo info;
     const std::string prefix = "weapon" + std::to_string(slot);
     const std::string name_region = prefix + "_name_region";
-    if (const auto rect = regions_.getRealRegion(name_region)) {
+    if (const auto rect = layout.region(name_region)) {
         cv::Mat bgr = capture.grabBgr(*rect);
-        if (!bgr.empty()) {
-            auto [w, h] = nameTargetSize(name_region);
+        if (bgr.empty()) throw std::runtime_error("Equipment name capture unavailable");
+        {
+            auto [w, h] = nameTargetSize(name_region, layout);
+            if (w <= 0 || h <= 0) return info;
             cv::Mat resized;
             cv::resize(bgr, resized, {w, h});
             bgr = resized;
@@ -190,14 +168,12 @@ WeaponSlotInfo EquipmentDetector::detectWeapon(ScreenCapture& capture, int slot)
 
     auto detectPart = [&](const std::string& key,
                           const std::unordered_map<std::string, std::vector<MaskedTemplate>>& templates) {
-        const auto rect = regions_.getRealRegion(prefix + "_" + key + "_region");
+        const auto rect = layout.region(prefix + "_" + key + "_region");
         if (!rect) {
             return std::pair<std::string, double>{"", 0.0};
         }
         cv::Mat bgr = capture.grabBgr(*rect);
-        if (bgr.empty()) {
-            return std::pair<std::string, double>{"", 0.0};
-        }
+        if (bgr.empty()) throw std::runtime_error("Equipment attachment capture unavailable");
         cv::Mat resized;
         cv::resize(bgr, resized, {50, 50});
         bgr = resized;
@@ -224,7 +200,7 @@ WeaponSlotInfo EquipmentDetector::detectWeapon(ScreenCapture& capture, int slot)
 }
 
 void EquipmentDetector::requestEquipmentConfirmation() {
-    if (!enabled_) {
+    if (!worker_.enabled()) {
         return;
     }
 
@@ -241,101 +217,116 @@ void EquipmentDetector::requestEquipmentConfirmation() {
 
 void EquipmentDetector::requestScan() {
     // 鼠标左键松开等外部事件触发：只在装备栏激活期间强制扫一次。
-    if (enabled_ && active_) {
+    if (worker_.enabled() && active_) {
         scan_requested_.store(true);
     }
 }
 
 void EquipmentDetector::run() {
-    ScreenCapture capture;
+    std::unique_ptr<IFrameCapture> capture;
     bool was_open = false;
-    while (!stop_) {
+    while (!worker_.stopRequested()) {
         const double start = nowSeconds();
-        if (!active_) {
-            was_open = false;
-            scan_requested_.store(false);
-            std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)));
-            continue;
-        }
-        const std::uint64_t session_id = session_id_.load();
-
-        const bool n1 = detectWeaponNumber(capture, 1);
-        const bool n2 = detectWeaponNumber(capture, 2);
-        if (!active_ || session_id != session_id_.load()) {
-            was_open = false;
-            scan_requested_.store(false);
-            std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)));
-            continue;
-        }
-        const bool equipment_open = n1 || n2;
-        const bool forced = scan_requested_.exchange(false);
-
-        if (equipment_open) {
-            double confirming_until = 0.0;
-            {
-                std::lock_guard lock(mutex_);
-                confirming_until = confirming_until_time_;
-                confirming_until_time_ = 0.0;
-                last_detected_time_ = nowSeconds();
-                consecutive_no_numbers_ = 0;
+        worker_.guardedStep([&] {
+            if (!capture) capture = capture_factory_();
+            if (!capture) throw std::runtime_error("Capture factory returned null");
+            if (!active_) {
+                was_open = false;
+                scan_requested_.store(false);
+                return;
             }
+            const std::uint64_t session_id = session_id_.load();
+
+            const auto layout = regions_.layoutSnapshot();
+            const bool n1 = detectWeaponNumber(*capture, 1, *layout);
+            const bool n2 = detectWeaponNumber(*capture, 2, *layout);
             if (!active_ || session_id != session_id_.load()) {
                 was_open = false;
-                continue;
+                scan_requested_.store(false);
+                return;
             }
-            emitStatus("opened");
-            if (!was_open || forced || confirming_until > start) {
-                scanCurrentEquipment(capture, session_id);
-            }
-        } else {
-            double confirming_until = 0.0;
-            int missing_count = 0;
-            {
-                std::lock_guard lock(mutex_);
-                confirming_until = confirming_until_time_;
-                if (confirming_until <= nowSeconds()) {
-                    missing_count = ++consecutive_no_numbers_;
-                }
-            }
-            const double now = nowSeconds();
-            if (confirming_until > now) {
-                scan_requested_ = true;
-                if (active_ && session_id == session_id_.load()) {
-                    emitStatus("confirming");
-                }
-            } else if (missing_count >= 4) {
-                active_ = false;
-                ++session_id_;
-                scan_requested_ = false;
+            const bool equipment_open = n1 || n2;
+            const bool forced = scan_requested_.exchange(false);
+
+            if (equipment_open) {
+                double confirming_until = 0.0;
                 {
                     std::lock_guard lock(mutex_);
+                    confirming_until = confirming_until_time_;
                     confirming_until_time_ = 0.0;
                     consecutive_no_numbers_ = 0;
                 }
-                emitStatus("closed");
+                if (!active_ || session_id != session_id_.load()) {
+                    was_open = false;
+                    return;
+                }
+                emitStatus("opened");
+                if (!was_open || forced || confirming_until > start) {
+                    scanCurrentEquipment(*capture, session_id);
+                }
             } else {
-                if (active_ && session_id == session_id_.load()) {
-                    emitStatus("confirming");
+                double confirming_until = 0.0;
+                int missing_count = 0;
+                {
+                    std::lock_guard lock(mutex_);
+                    confirming_until = confirming_until_time_;
+                    if (confirming_until <= nowSeconds()) {
+                        missing_count = ++consecutive_no_numbers_;
+                    }
+                }
+                const double now = nowSeconds();
+                if (confirming_until > now) {
+                    scan_requested_ = true;
+                    if (active_ && session_id == session_id_.load()) {
+                        emitStatus("confirming");
+                    }
+                } else if (missing_count >= 4) {
+                    active_ = false;
+                    ++session_id_;
+                    scan_requested_ = false;
+                    {
+                        std::lock_guard lock(mutex_);
+                        confirming_until_time_ = 0.0;
+                        consecutive_no_numbers_ = 0;
+                    }
+                    emitStatus("closed");
+                } else {
+                    if (active_ && session_id == session_id_.load()) {
+                        emitStatus("confirming");
+                    }
                 }
             }
-        }
-        was_open = equipment_open;
+            was_open = equipment_open;
+        }, [&] {
+            capture.reset();
+            scan_requested_ = true;
+            was_open = false;
+            if (active_) emitStatus("confirming");
+        });
         std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)));
     }
 }
 
-void EquipmentDetector::scanCurrentEquipment(ScreenCapture& capture, std::uint64_t session_id) {
+void EquipmentDetector::scanCurrentEquipment(IFrameCapture& capture, std::uint64_t session_id) {
     if (!active_ || session_id != session_id_.load()) {
         return;
     }
+    const auto layout = regions_.layoutSnapshot();
     WeaponSlotInfo slot1;
     WeaponSlotInfo slot2;
+    std::exception_ptr slot2_error;
     std::thread slot2_worker([&] {
-        ScreenCapture slot2_capture;
-        slot2 = detectWeapon(slot2_capture, 2);
+        try {
+            auto slot2_capture = capture_factory_();
+            if (!slot2_capture) throw std::runtime_error("Capture factory returned null");
+            slot2 = detectWeapon(*slot2_capture, 2, *layout);
+        } catch (...) { slot2_error = std::current_exception(); }
     });
-    slot1 = detectWeapon(capture, 1);
+    const ScopeExit join_worker([&]() noexcept { if (slot2_worker.joinable()) slot2_worker.join(); });
+    slot1 = detectWeapon(capture, 1, *layout);
     slot2_worker.join();
+    if (slot2_error) std::rethrow_exception(slot2_error);
+    if (layout != regions_.layoutSnapshot()) { scan_requested_ = true; return; }
     if (!active_ || session_id != session_id_.load()) {
         return;
     }
@@ -348,7 +339,6 @@ void EquipmentDetector::scanCurrentEquipment(ScreenCapture& capture, std::uint64
         if (!slot1.name.empty()) { current_[1] = slot1; changed = true; }
         if (!slot2.name.empty()) { current_[2] = slot2; changed = true; }
         if (changed) {
-            last_detected_time_ = nowSeconds();
             snapshot = current_;
         }
     }

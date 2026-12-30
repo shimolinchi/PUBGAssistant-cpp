@@ -3,6 +3,8 @@
 #include "AiAimHudIndicator.hpp"
 #include "BuildConfig.hpp"
 #include "StatusHudLayout.hpp"
+#include "DisplayStyle.hpp"
+#include "WeaponCapabilities.hpp"
 
 #include <algorithm>
 #include <sstream>
@@ -10,11 +12,6 @@
 namespace pubg {
 
 namespace {
-const std::unordered_map<std::string, std::string> kSpecialNames{
-    {"Rocket", "火箭筒"}, {"Grenade", "投掷物"}, {"VSS", "VSS"},
-    {"Crossbow", "十字弩"}, {"C4", "C4"}, {"Mortar", "迫击炮"},
-};
-
 const std::unordered_map<std::string, std::string> kScopeNames{
     {"red_dot", "红点"}, {"holographic", "全息"}, {"2", "二倍"}, {"3", "三倍"},
     {"4", "四倍"}, {"6", "六倍"}, {"8", "八倍"}, {"multiple", "蛤蟆"},
@@ -107,11 +104,7 @@ void StatusHud::setAiSnapshot(const ai_aim::AimSnapshot& snapshot,
 }
 
 void StatusHud::setEquipmentStatus(const std::string& status) {
-    {
-        std::lock_guard lock(mutex_);
-        equipment_status_ = status;
-    }
-    render();
+    setAndRender(equipment_status_, status);
 }
 
 void StatusHud::setEquipment(const std::map<int, WeaponSlotInfo>& equipment_slots) {
@@ -123,19 +116,11 @@ void StatusHud::setEquipment(const std::map<int, WeaponSlotInfo>& equipment_slot
 }
 
 void StatusHud::setCurrentWeapon(const std::string& weapon) {
-    {
-        std::lock_guard lock(mutex_);
-        current_weapon_ = weapon;
-    }
-    render();
+    setAndRender(current_weapon_, weapon);
 }
 
 void StatusHud::setStance(const std::string& stance) {
-    {
-        std::lock_guard lock(mutex_);
-        current_stance_ = stance;
-    }
-    render();
+    setAndRender(current_stance_, stance);
 }
 
 void StatusHud::setPeekDirection(int direction, bool visible) {
@@ -148,11 +133,7 @@ void StatusHud::setPeekDirection(int direction, bool visible) {
 }
 
 void StatusHud::setMarkerColor(const std::string& color) {
-    {
-        std::lock_guard lock(mutex_);
-        marker_color_ = color;
-    }
-    render();
+    setAndRender(marker_color_, color);
 }
 
 void StatusHud::reloadMarkerHex() {
@@ -164,11 +145,7 @@ void StatusHud::reloadMarkerHex() {
 }
 
 void StatusHud::setMarkerIndicatorVisible(bool visible) {
-    {
-        std::lock_guard lock(mutex_);
-        marker_indicator_visible_ = visible;
-    }
-    render();
+    setAndRender(marker_indicator_visible_, visible);
 }
 
 void StatusHud::showTemporaryMessage(const std::string& text, int duration_ms, const std::string& color_hex) {
@@ -227,7 +204,8 @@ std::string StatusHud::displayWeaponName(const std::string& name) const {
     if (name.empty()) {
         return "无";
     }
-    return mapped(kSpecialNames, name);
+    if (const auto* capability = specialWeapon(name)) return std::string(capability->display_name);
+    return name;
 }
 
 std::string StatusHud::formatWeapon(const WeaponSlotInfo& info) const {
@@ -268,9 +246,7 @@ void StatusHud::render() {
     std::vector<OverlayCommand> cmds;
     {
         std::lock_guard lock(mutex_);
-        const Json display_cfg = config_.read([](const Json& data) {
-            return data.value("ui_state", Json::object()).value("display", Json::object());
-        });
+        const Json display_cfg = displaySettings(config_);
         const AiAimTargetOverlayState target_state{
             display_enabled_, ai_aim_enabled_, ai_boxes_enabled_,
             regions_.screenLeft(), regions_.screenTop(),
@@ -281,13 +257,15 @@ void StatusHud::render() {
                 0, "", cv::Scalar(0, outline.green, outline.red),
                 outline.width, 18, outline.alpha});
         }
-        const double base_x = 35.0;
-        const double top_y = static_cast<double>(regions_.screenHeight()) - 300.0;
-        const auto layout = statusHudLayout(display_cfg.value("status_font_size", 13.0),
-                                            display_cfg.value("status_line_gap", 25.0));
+        const auto layout = statusHudLayout(displayNumber(display_cfg, "status_font_size", 13.0),
+                                            displayNumber(display_cfg, "status_line_gap", 25.0));
+        const auto position = statusHudPosition(regions_.screenWidth(), regions_.screenHeight(),
+            displayNumber(display_cfg, "status_offset_x", 0.0), displayNumber(display_cfg, "status_offset_y", 0.0), layout);
+        const double base_x = position.x;
+        const double top_y = position.y;
         const double font = layout.font_size;
         const double line_gap = layout.line_gap;
-        const int text_alpha = std::clamp(static_cast<int>(std::round(display_cfg.value("status_text_alpha", 1.0) * 255.0)), 0, 255);
+        const int text_alpha = static_cast<int>(std::round(std::clamp(displayNumber(display_cfg, "status_text_alpha", 1.0), 0.0, 1.0) * 255.0));
         double y = top_y + 5.0;
 
         if (marker_indicator_visible_) {

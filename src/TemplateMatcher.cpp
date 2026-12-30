@@ -1,10 +1,26 @@
 #include "TemplateMatcher.hpp"
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <iostream>
 
 namespace pubg {
+
+std::vector<cv::Mat> TemplateMatcher::loadFlatGrayTemplates(const std::filesystem::path& directory, int width, int height) {
+    std::vector<cv::Mat> templates;
+    if (width <= 0 || height <= 0 || !std::filesystem::exists(directory)) return templates;
+    for (const auto& file : std::filesystem::directory_iterator(directory)) {
+        if (!file.is_regular_file() || file.path().extension() != ".png") continue;
+        auto image = cv::imread(file.path().string(), cv::IMREAD_GRAYSCALE);
+        if (image.empty()) continue;
+        cv::resize(image, image, {width, height});
+        cv::Scalar mean, deviation; cv::meanStdDev(image, mean, deviation);
+        if (deviation[0] > 0) templates.push_back(image);
+    }
+    return templates;
+}
 
 cv::Mat TemplateMatcher::preprocessWeapon(const cv::Mat& bgr) {
     cv::Mat gray;

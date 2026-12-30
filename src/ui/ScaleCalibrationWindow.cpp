@@ -154,42 +154,11 @@ cv::Mat whiteTextPreview(const cv::Mat& input) {
     return binaryPreview(binary);
 }
 
-cv::Mat matchMatForRegion(const cv::Mat& input, const std::string& key) {
-    if (key == "weapon_region") return TemplateMatcher::preprocessWeapon(toBgr(input));
-    if (key == "weapon1_name_region" || key == "weapon2_name_region") return toGray(input);
-    if (key == "stance_region") return toGray(input);
-    return toGray(input);
-}
-
 cv::Mat previewForRegion(const cv::Mat& input, const std::string& key) {
     if (key == "weapon_region") return weaponOutlinePreview(input);
     if (key == "weapon1_name_region" || key == "weapon2_name_region") return whiteTextPreview(input);
     if (key == "stance_region") return weaponOutlinePreview(input);
     return grayPreview(input);
-}
-
-std::optional<double> matchScoreForRegion(const cv::Mat& roi, const cv::Mat& tpl, const std::string& key) {
-    if (roi.empty() || tpl.empty() || tpl.rows > roi.rows || tpl.cols > roi.cols) return std::nullopt;
-    cv::Mat roi_match = matchMatForRegion(roi, key);
-    cv::Mat tpl_match = matchMatForRegion(tpl, key);
-    if (roi_match.empty() || tpl_match.empty() || tpl_match.rows > roi_match.rows || tpl_match.cols > roi_match.cols) {
-        return std::nullopt;
-    }
-
-    cv::Mat result;
-    if (key == "weapon_region") {
-        cv::Mat mask;
-        cv::dilate(tpl_match, mask, cv::Mat::ones(5, 5, CV_8U), {-1, -1}, 1);
-        if (cv::countNonZero(mask) == 0 || cv::countNonZero(roi_match) < 5) return std::nullopt;
-        cv::matchTemplate(roi_match, tpl_match, result, cv::TM_CCORR_NORMED, mask);
-    } else {
-        cv::matchTemplate(roi_match, tpl_match, result, cv::TM_CCOEFF_NORMED);
-    }
-
-    double max_val = 0.0;
-    cv::minMaxLoc(result, nullptr, &max_val);
-    if (!std::isfinite(max_val)) return std::nullopt;
-    return max_val;
 }
 
 QPixmap matToPixmap(const cv::Mat& bgr) {
@@ -200,15 +169,6 @@ QPixmap matToPixmap(const cv::Mat& bgr) {
     rgb = rgb.clone();
     QImage image(rgb.data, rgb.cols, rgb.rows, static_cast<int>(rgb.step), QImage::Format_RGB888);
     return QPixmap::fromImage(image.copy());
-}
-
-QPixmap previewPixmapFromFile(const std::filesystem::path& path, const std::string& key) {
-    if (path.empty()) return {};
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) return {};
-    const cv::Mat image = cv::imread(path.string(), cv::IMREAD_UNCHANGED);
-    if (image.empty()) return {};
-    return matToPixmap(previewForRegion(image, key));
 }
 
 int scaledValue(int base, int percent) {
@@ -223,8 +183,10 @@ struct BoolGuard {
 
 } // namespace
 
-ScaleCalibrationWindow::ScaleCalibrationWindow(Config& config, RegionManager& regions, QWidget* parent)
-    : QWidget(parent), config_(config), regions_(regions) {
+ScaleCalibrationWindow::ScaleCalibrationWindow(Config& config, RegionManager& regions, QWidget* parent,
+                                               std::shared_ptr<const IRegionScaleCalibrator> calibrator)
+    : QWidget(parent), config_(config), regions_(regions),
+      calibrator_(calibrator ? std::move(calibrator) : std::make_shared<TemplateScaleCalibrator>()) {
     setWindowTitle(QStringLiteral("截图区域缩放比例校准"));
     resize(710, 390);
     applyThemedPopupWindow(this, config_);
@@ -257,6 +219,7 @@ void ScaleCalibrationWindow::showEvent(QShowEvent* event) {
     closing_ = false;
     QWidget::showEvent(event);
     startRefresh();
+    loadTemplatePreview();
     updatePreview();
 }
 
@@ -291,6 +254,8 @@ void ScaleCalibrationWindow::buildUi() {
     size_form->setVerticalSpacing(7);
     width_edit_ = new QLineEdit(this);
     height_edit_ = new QLineEdit(this);
+    width_edit_->setObjectName("regionWidth");
+    height_edit_->setObjectName("regionHeight");
     width_edit_->setFixedWidth(72);
     height_edit_->setFixedWidth(72);
     width_slider_ = new QSlider(Qt::Horizontal, this);
@@ -323,6 +288,7 @@ void ScaleCalibrationWindow::buildUi() {
     auto* template_title = new QLabel(QStringLiteral("模板处理图"), this);
     template_title->setStyleSheet(QStringLiteral("font-size:13px;font-weight:700;color:%1;").arg(theme.button_text));
     template_preview_ = makePreviewLabel(this);
+    template_preview_->setObjectName("regionTemplatePreview");
     template_preview_->setStyleSheet(QStringLiteral("%1font-size:12px;font-weight:700;").arg(themedPanelStyle(theme)));
     template_col->addWidget(template_title);
     template_col->addWidget(template_preview_);
@@ -349,6 +315,7 @@ void ScaleCalibrationWindow::buildUi() {
         if (index < 0 || index >= static_cast<int>(template_paths_.size())) {
             current_template_path_.clear();
             template_outline_ = {};
+            template_image_ = {};
         } else {
             current_template_path_ = template_paths_[static_cast<size_t>(index)];
             loadTemplatePreview();
@@ -384,11 +351,9 @@ std::string ScaleCalibrationWindow::currentRegionKey() const {
 
 void ScaleCalibrationWindow::loadRegion() {
     const std::string key = currentRegionKey();
-    const auto scaling = config_.read([&](const Json& data) {
-        return data.value("region_scaling_settings", Json::object()).value(key, Json::object());
-    });
-    base_width_ = std::max(1, scaling.value("width", 100));
-    base_height_ = std::max(1, scaling.value("height", 50));
+    const auto size = regions_.layoutSnapshot()->targetSize(key, {100, 50});
+    base_width_ = std::max(1, size.width);
+    base_height_ = std::max(1, size.height);
     {
         QSignalBlocker bw(width_slider_);
         QSignalBlocker bh(height_slider_);
@@ -403,22 +368,22 @@ void ScaleCalibrationWindow::loadRegion() {
     updatePreview();
 }
 
-void ScaleCalibrationWindow::applySize() {
+bool ScaleCalibrationWindow::applySize() {
     const std::string key = currentRegionKey();
     const int width = std::max(1, width_edit_->text().toInt());
     const int height = std::max(1, height_edit_->text().toInt());
-    config_.write([&](Json& data) {
-        auto& r = data["region_scaling_settings"][key];
-        r["width"] = width;
-        r["height"] = height;
-    });
+    std::string error;
+    if (!regions_.setTargetSize(key, {width, height}, &error)) {
+        result_label_->setText(QStringLiteral("配置保存失败：") + QString::fromStdString(error));
+        return false;
+    }
     base_width_ = width;
     base_height_ = height;
+    return true;
 }
 
 void ScaleCalibrationWindow::saveConfig() {
-    applySize();
-    config_.save();
+    if (!applySize()) return;
     refreshRegionComboWarnings();
     {
         QSignalBlocker bw(width_slider_);
@@ -436,16 +401,14 @@ void ScaleCalibrationWindow::saveConfig() {
 void ScaleCalibrationWindow::refreshRegionComboWarnings() {
     if (!region_combo_) return;
     const int current = region_combo_->currentIndex();
-    const auto settings = config_.read([](const Json& data) {
-        return data.value("region_scaling_settings", Json::object());
-    });
+    const auto layout = regions_.layoutSnapshot();
     for (int i = 0; i < region_combo_->count(); ++i) {
         const QString key = region_combo_->itemData(i).toString();
         QString text = region_combo_->itemText(i);
         text.remove(QStringLiteral("! "));
         const auto k = key.toStdString();
-        const bool missing = !settings.contains(k) || !settings[k].is_object() ||
-            settings[k].value("width", 0) <= 0 || settings[k].value("height", 0) <= 0;
+        const auto size = layout->targetSize(k, {});
+        const bool missing = size.width <= 0 || size.height <= 0;
         region_combo_->setItemText(i, missing ? QStringLiteral("! ") + text : text);
     }
     region_combo_->setCurrentIndex(current);
@@ -469,7 +432,7 @@ void ScaleCalibrationWindow::runAutoSearch() {
     try {
         ScreenCapture capture;
         source = capture.grabBgr(*rect);
-        tpl = cv::imread(current_template_path_.string(), cv::IMREAD_UNCHANGED);
+        tpl = template_image_;
     } catch (...) {
         result_label_->setText(QStringLiteral("截图失败，无法自动校准。"));
         return;
@@ -479,57 +442,22 @@ void ScaleCalibrationWindow::runAutoSearch() {
         return;
     }
 
-    auto scoreAt = [&](int w, int h) -> std::optional<double> {
-        cv::Mat resized;
-        cv::resize(source, resized, cv::Size(w, h), 0.0, 0.0, cv::INTER_AREA);
-        return matchScoreForRegion(resized, tpl, key);
-    };
-
-    int best_w = std::clamp(width_edit_->text().toInt(), 1, 2000);
-    int best_h = std::clamp(height_edit_->text().toInt(), 1, 2000);
-    double best_score = -std::numeric_limits<double>::infinity();
-
-    auto consider = [&](int w, int h) {
-        if (w <= 0 || h <= 0 || w > 2000 || h > 2000) return;
-        const auto score = scoreAt(w, h);
-        if (score && *score > best_score) {
-            best_score = *score;
-            best_w = w;
-            best_h = h;
-        }
-    };
-
-    const int start_w = std::max(1, width_edit_->text().toInt());
-    const int start_h = std::max(1, height_edit_->text().toInt());
-    const int min_w = std::max(1, scaledValue(base_width_, kScaleMin));
-    const int max_w = std::min(2000, scaledValue(base_width_, kScaleMax));
-    const int min_h = std::max(1, scaledValue(base_height_, kScaleMin));
-    const int max_h = std::min(2000, scaledValue(base_height_, kScaleMax));
-
-    const int coarse_w_step = std::max(1, base_width_ / 20);
-    const int coarse_h_step = std::max(1, base_height_ / 20);
-    for (int w = min_w; w <= max_w; w += coarse_w_step) {
-        for (int h = min_h; h <= max_h; h += coarse_h_step) {
-            consider(w, h);
-        }
+    std::optional<ScaleCalibrationResult> result;
+    try {
+        result = calibrator_->calibrate({source, tpl, key, {base_width_, base_height_},
+            {width_edit_->text().toInt(), height_edit_->text().toInt()}});
+    } catch (const std::exception&) {
+        result_label_->setText(QStringLiteral("自动校准失败，现有标定未改变。"));
+        return;
     }
-    consider(start_w, start_h);
-    consider(max_w, max_h);
-
-    const int fine_w_min = std::max(min_w, best_w - coarse_w_step * 2);
-    const int fine_w_max = std::min(max_w, best_w + coarse_w_step * 2);
-    const int fine_h_min = std::max(min_h, best_h - coarse_h_step * 2);
-    const int fine_h_max = std::min(max_h, best_h + coarse_h_step * 2);
-    for (int w = fine_w_min; w <= fine_w_max; ++w) {
-        for (int h = fine_h_min; h <= fine_h_max; ++h) {
-            consider(w, h);
-        }
-    }
-
-    if (!std::isfinite(best_score)) {
+    if (!result || !std::isfinite(result->score) || result->size.width <= 0 || result->size.height <= 0 ||
+        result->size.width > 2000 || result->size.height > 2000) {
         result_label_->setText(QStringLiteral("自动校准没有得到有效匹配分数。"));
         return;
     }
+    const int best_w = result->size.width;
+    const int best_h = result->size.height;
+    const double best_score = result->score;
 
     {
         QSignalBlocker bw(width_slider_);
@@ -591,20 +519,30 @@ void ScaleCalibrationWindow::updatePreview() {
     const int width = std::clamp(width_edit_->text().toInt(), 1, 2000);
     const int height = std::clamp(height_edit_->text().toInt(), 1, 2000);
     setPreviewPixmap(template_preview_, template_outline_, QStringLiteral("请选择模板"));
-    setPreviewPixmap(capture_preview_, scaledCapturePixmap(key, width, height), QStringLiteral("无法截取当前区域"));
-    const auto score = scaledMatchScore(key, width, height);
+    cv::Mat resized;
+    std::optional<double> score;
+    try {
+        if (const auto box = regions_.getRealRegion(key)) {
+            ScreenCapture capture;
+            const auto image = capture.grabBgr(*box);
+            if (!image.empty()) {
+                cv::resize(image, resized, {width, height}, 0, 0, cv::INTER_AREA);
+                score = calibrator_->score(resized, template_image_, key);
+            }
+        }
+    } catch (const std::exception&) { resized = {}; }
+    setPreviewPixmap(capture_preview_, matToPixmap(previewForRegion(resized, key)), QStringLiteral("无法截取当前区域"));
     if (score) {
         result_label_->setText(QStringLiteral("当前尺寸：%1 x %2，当前模板匹配分数：%3")
-            .arg(width)
-            .arg(height)
-            .arg(*score, 0, 'f', 3));
+            .arg(width).arg(height).arg(*score, 0, 'f', 3));
     } else {
         result_label_->setText(QStringLiteral("当前尺寸：%1 x %2，暂无有效匹配分数").arg(width).arg(height));
     }
 }
 
 void ScaleCalibrationWindow::loadTemplatePreview() {
-    template_outline_ = previewPixmapFromFile(current_template_path_, currentRegionKey());
+    template_image_ = current_template_path_.empty() ? cv::Mat{} : cv::imread(current_template_path_.string(), cv::IMREAD_UNCHANGED);
+    template_outline_ = matToPixmap(previewForRegion(template_image_, currentRegionKey()));
 }
 
 void ScaleCalibrationWindow::stopRefresh() {
@@ -616,43 +554,6 @@ void ScaleCalibrationWindow::stopRefresh() {
 void ScaleCalibrationWindow::startRefresh() {
     if (refresh_timer_ && !refresh_timer_->isActive()) {
         refresh_timer_->start();
-    }
-}
-
-QPixmap ScaleCalibrationWindow::scaledCapturePixmap(const std::string& key, int width, int height) const {
-    try {
-        const auto rect = regions_.getRealRegion(key);
-        if (!rect || !rect->valid()) return {};
-        ScreenCapture capture;
-        cv::Mat bgr = capture.grabBgr(*rect);
-        if (bgr.empty()) return {};
-        cv::Mat resized;
-        cv::resize(bgr, resized, cv::Size(width, height), 0.0, 0.0, cv::INTER_AREA);
-        return matToPixmap(previewForRegion(resized, key));
-    } catch (const std::exception&) {
-        return {};
-    } catch (...) {
-        return {};
-    }
-}
-
-std::optional<double> ScaleCalibrationWindow::scaledMatchScore(const std::string& key, int width, int height) const {
-    if (current_template_path_.empty()) return std::nullopt;
-    try {
-        const auto rect = regions_.getRealRegion(key);
-        if (!rect || !rect->valid()) return std::nullopt;
-        ScreenCapture capture;
-        cv::Mat bgr = capture.grabBgr(*rect);
-        if (bgr.empty()) return std::nullopt;
-        cv::Mat resized;
-        cv::resize(bgr, resized, cv::Size(width, height), 0.0, 0.0, cv::INTER_AREA);
-        const cv::Mat tpl = cv::imread(current_template_path_.string(), cv::IMREAD_UNCHANGED);
-        if (tpl.empty()) return std::nullopt;
-        return matchScoreForRegion(resized, tpl, key);
-    } catch (const std::exception&) {
-        return std::nullopt;
-    } catch (...) {
-        return std::nullopt;
     }
 }
 

@@ -1,82 +1,51 @@
 #include "MortarMountDetector.hpp"
-
-#include <iostream>
-
+#include "Config.hpp"
+#include "TemplateMatcher.hpp"
+#include "ScreenCapture.hpp"
+#include <opencv2/imgproc.hpp>
+#include <cmath>
+#include <stdexcept>
 namespace pubg {
-
-MortarMountDetector::MortarMountDetector(Config& config, RegionManager& regions)
-    : config_(config), regions_(regions) {
-    loadTemplates();
-}
-
-void MortarMountDetector::loadTemplates() {
-    templates_.clear();
-    auto loadFrom = [this](const std::filesystem::path& dir) {
-        if (!std::filesystem::exists(dir)) {
-            return;
-        }
-        for (const auto& file : std::filesystem::directory_iterator(dir)) {
-            if (!file.is_regular_file() || file.path().extension() != ".png") {
-                continue;
-            }
-            cv::Mat img = cv::imread(file.path().string(), cv::IMREAD_GRAYSCALE);
-            if (img.empty()) {
-                continue;
-            }
-            cv::Mat resized;
-            cv::resize(img, resized, {30, 30});
-            templates_.push_back(resized);
-        }
-    };
-
-    const auto others = config_.paths().templatePath("others");
-    loadFrom(others / "motar_sign");
-    if (templates_.empty()) {
-        loadFrom(others / "mortar_sign");
+MortarMountDetector::MortarMountDetector(Config& config, IRegionLayoutSource& regions)
+    : MortarMountDetector(config.paths().templatesDir(), regions) {}
+MortarMountDetector::MortarMountDetector(const std::filesystem::path& root, IRegionLayoutSource& regions, FrameCaptureFactory factory)
+    : regions_(regions), capture_factory_(factory ? std::move(factory) : [] { return std::make_unique<ScreenCapture>(); }) {
+    for (const auto* directory : {"others/motar_sign", "others/mortar_sign", "others"}) {
+        templates_ = TemplateMatcher::loadFlatGrayTemplates(root / directory, 30, 30);
+        if (!templates_.empty()) break;
     }
-    if (templates_.empty()) {
-        loadFrom(others);
-    }
-    std::cerr << "[templates] mortar mount templates: " << templates_.size() << "\n";
+    std::cerr << "[templates] mortar mount templates: " << templates_.size() << '\n';
 }
-
 bool MortarMountDetector::detectMounted() {
-    const auto rect = regions_.getRealRegion("mortar_mount_region");
-    if (!rect || templates_.empty()) {
-        std::cerr << "[mortar-mount] missing region or templates\n";
-        return false;
-    }
-
-    ScreenCapture capture;
-    cv::Mat bgr = capture.grabBgr(*rect);
-    if (bgr.empty()) {
-        return false;
-    }
-
-    cv::Mat resized;
-    cv::resize(bgr, resized, {35, 35});
-    cv::Mat gray;
-    cv::cvtColor(resized, gray, cv::COLOR_BGR2GRAY);
-
-    double best_score = 0.0;
-    for (const auto& tpl : templates_) {
-        if (tpl.rows > gray.rows || tpl.cols > gray.cols) {
-            continue;
+    bool mounted = false;
+    diagnostics_.guardedStep([&] {
+        const auto layout = regions_.layoutSnapshot();
+        const auto rect = layout->region("mortar_mount_region");
+        if (!rect || templates_.empty()) return;
+        auto capture = capture_factory_();
+        if (!capture) throw std::runtime_error("Mortar mount capture factory returned null");
+        const auto bgr = capture->grabBgr(*rect);
+        if (bgr.empty()) return;
+        cv::Mat resized, gray; cv::resize(bgr, resized, {35, 35}); cv::cvtColor(resized, gray, cv::COLOR_BGR2GRAY);
+        for (const auto& tpl : templates_) {
+            cv::Mat result; cv::matchTemplate(gray, tpl, result, cv::TM_CCOEFF_NORMED);
+            double score = 0; cv::minMaxLoc(result, nullptr, &score);
+            if (std::isfinite(score) && score >= 0.5) {
+                mounted = layout == regions_.layoutSnapshot();
+                if (mounted) {
+                    std::lock_guard lock(confirmation_mutex_);
+                    confirmed_at_ = nowSeconds(); confirmed_layout_ = layout;
+                }
+                break;
+            }
         }
-        cv::Mat res;
-        cv::matchTemplate(gray, tpl, res, cv::TM_CCOEFF_NORMED);
-        double max_val = 0.0;
-        cv::minMaxLoc(res, nullptr, &max_val);
-        if (std::isfinite(max_val) && max_val > best_score) {
-            best_score = max_val;
-        }
-        if (std::isfinite(max_val) && max_val >= 0.5) {
-            std::cerr << "[mortar-mount] matched score=" << max_val << "\n";
-            return true;
-        }
-    }
-    std::cerr << "[mortar-mount] no match best=" << best_score << "\n";
-    return false;
+    }, [] {});
+    return mounted;
 }
-
+bool MortarMountDetector::recentlyMounted(double max_age) const {
+    double timestamp;
+    std::shared_ptr<const RegionLayout> layout;
+    { std::lock_guard lock(confirmation_mutex_); timestamp = confirmed_at_; layout = confirmed_layout_; }
+    return timestamp >= 0 && nowSeconds() - timestamp <= max_age && layout == regions_.layoutSnapshot();
+}
 } // namespace pubg

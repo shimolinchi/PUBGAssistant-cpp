@@ -417,15 +417,20 @@ AiAimRuntimeStatus AiAimCoordinator::status() const {
 AimSnapshot AiAimCoordinator::snapshot() const {
     std::shared_ptr<AimModule> module;
     std::uint64_t generation = 0;
+    std::uint64_t combat_revision = 0;
+    ActivationState activation;
     {
         std::lock_guard lock(mutex_);
         module = module_;
         generation = generation_;
+        combat_revision = combat_.revision;
+        activation = activation_;
     }
     auto result = module ? module->snapshot() : AimSnapshot{};
     {
         std::lock_guard lock(mutex_);
-        if (module != module_ || generation != generation_ || shutdown_ ||
+        if (module != module_ || generation != generation_ || combat_revision != combat_.revision ||
+            !sameActivation(activation, activation_) || shutdown_ ||
             !desired_enabled_ || !module_ready_ || module_restart_requested_ ||
             combat_.weapon.empty() || !activationAllowsProcessing(activation_)) {
             result.detection_frame.reset();
@@ -612,41 +617,11 @@ void AiAimCoordinator::controlLoop(std::stop_token stop) noexcept {
                 created,
                 combat.weapon.empty() ? AiAimRuntimeState::Paused : AiAimRuntimeState::Ready,
                 combat.weapon.empty() ? "等待武器" : backend_status);
-        } catch (const std::exception& error) {
-            bool current_failure = false;
-            std::uint64_t failure_generation = 0;
-            {
-                std::lock_guard gate_lock(motion_gate_mutex_);
-                {
-                    std::lock_guard lock(mutex_);
-                    current_failure = generation == generation_ &&
-                                      desired_enabled_ && !shutdown_;
-                    if (module_ == created) {
-                        if (module_motion_permit_) {
-                            module_motion_permit_->revoke();
-                            module_motion_permit_.reset();
-                        }
-                        module_.reset();
-                        module_warning_.clear();
-                        module_ready_ = false;
-                    }
-                    if (current_failure) {
-                        desired_enabled_ = false;
-                        activation_.enabled = false;
-                        failure_generation = ++generation_;
-                    }
-                }
-                reconcileMotionGateLocked();
-            }
-            if (created) {
-                created->stop();
-            }
-            if (current_failure) {
-                publishTransitionStatus(
-                    failure_generation, false, AiAimRuntimeState::Error, error.what());
-            }
-            finishBuildAttempt(build_attempt);
         } catch (...) {
+            std::string detail;
+            try { throw; }
+            catch (const std::exception& error) { detail = error.what(); }
+            catch (...) { detail = "unknown AI initialization error"; }
             bool current_failure = false;
             std::uint64_t failure_generation = 0;
             {
@@ -677,10 +652,7 @@ void AiAimCoordinator::controlLoop(std::stop_token stop) noexcept {
             }
             if (current_failure) {
                 publishTransitionStatus(
-                    failure_generation,
-                    false,
-                    AiAimRuntimeState::Error,
-                    "unknown AI initialization error");
+                    failure_generation, false, AiAimRuntimeState::Error, std::move(detail));
             }
             finishBuildAttempt(build_attempt);
         }

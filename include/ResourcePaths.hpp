@@ -1,6 +1,8 @@
 #pragma once
 
-#include "Common.hpp"
+#include <filesystem>
+#include <string>
+#include <utility>
 
 namespace pubg {
 
@@ -20,6 +22,9 @@ public:
     [[nodiscard]] std::filesystem::path regionConfigDir() const;
     [[nodiscard]] std::pair<int, int> normalizeRegionResolution(int width, int height) const;
     [[nodiscard]] std::filesystem::path regionConfigFile(int width, int height) const;
+    // A profile already selected by normalizeRegionResolution must retain its
+    // exact file identity for loading, conflict checks and saving.
+    [[nodiscard]] std::filesystem::path selectedRegionConfigFile(int width, int height) const;
 
     [[nodiscard]] std::filesystem::path templatesDir() const;
     [[nodiscard]] std::filesystem::path templatePath(const std::string& relative) const;

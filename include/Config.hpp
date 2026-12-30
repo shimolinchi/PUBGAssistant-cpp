@@ -18,6 +18,13 @@ struct AiAimSettingsDocumentSnapshot {
     bool operator==(const AiAimSettingsDocumentSnapshot&) const = default;
 };
 
+struct RegionProfileSnapshot {
+    Json document;
+    Json persisted_document;
+    std::uint64_t revision = 0;
+    bool file_exists = false;
+};
+
 // 全局配置管理器，对应 Python 版中各模块直接读取的配置数据。
 // 磁盘上会把大块配置拆到多个 JSON 文件，内存中仍合并为一份完整配置供各模块读取。
 class Config {
@@ -29,11 +36,16 @@ public:
     // 如果分文件不存在，会保留主配置里同名字段，便于兼容旧版单文件配置。
     bool load();
     bool loadRegionProfile(int width, int height);
+    bool loadSelectedRegionProfile(int width, int height);
 
     // 将 UI 可编辑配置按职责写回多个 JSON 文件。AI 参数独立编辑、下次启动生效；
     // 普通保存不会重写 ai_aim_settings.json，避免覆盖运行期间的外部编辑。
     bool save();
     bool saveRegionProfile() const;
+    [[nodiscard]] std::uint64_t revision() const noexcept { return revision_.load(std::memory_order_acquire); }
+    [[nodiscard]] RegionProfileSnapshot regionProfileSnapshot() const;
+    [[nodiscard]] bool commitRegionProfile(const Json& document, const RegionProfileSnapshot& expected,
+                                          std::string& error);
     [[nodiscard]] bool hasActiveRegionProfile() const noexcept { return active_region_w_ > 0 && active_region_h_ > 0; }
     [[nodiscard]] std::pair<int, int> activeRegionResolution() const noexcept { return {active_region_w_, active_region_h_}; }
 
@@ -51,6 +63,7 @@ public:
     template <class Fn>
     auto write(Fn&& fn) {
         std::unique_lock<std::shared_mutex> lock(mutex_);
+        revision_.fetch_add(1, std::memory_order_release);
         return fn(data_);
     }
 
@@ -86,19 +99,26 @@ private:
     bool saveJsonFile(const std::filesystem::path& path, const Json& data) const;
     bool readAiAimSettingsDocumentUnlocked(
         AiAimSettingsDocumentSnapshot& snapshot, std::string& error) const;
-    void mergeSplitConfig();
+    bool mergeSplitConfig();
     [[nodiscard]] Json baseConfigWithoutSplitSections() const;
     [[nodiscard]] Json regionProfileConfig() const;
+    [[nodiscard]] bool regionProfileUnchangedOnDisk(const Json& expected, bool existed, std::string& error) const;
     [[nodiscard]] Json specialAssistantsConfig() const;
     // markerColors() 的无锁实现，供已持有 mutex_ 的 markerColors()/markerHex() 复用，避免共享锁递归。
     [[nodiscard]] std::vector<MarkerColor> markerColorsUnlocked() const;
 
     ResourcePaths paths_;
     Json data_;
+    // Disk-baseline metadata is also protected by persistence_mutex_ for shared-lock saves.
+    mutable Json region_profile_document_ = Json::object();
+    mutable bool region_profile_exists_ = false;
+    std::atomic_uint64_t revision_{0};
     int active_region_w_ = 0;
     int active_region_h_ = 0;
     // 保护 data_：后台识别线程读、UI 线程写。read()/save() 取共享锁，write()/load() 取独占锁。
     mutable std::shared_mutex mutex_;
+    // Lock after mutex_; serializes disk writers while recognition may keep reading.
+    mutable std::mutex persistence_mutex_;
 };
 
 } // namespace pubg

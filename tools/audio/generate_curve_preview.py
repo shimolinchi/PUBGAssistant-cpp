@@ -56,8 +56,8 @@ def main():
     cfg.update(dataset_id='pubg_explicit_curves_preview_20260906', split_clip_counts={'preview': len(rows)})
     identity = dict(config=cfg, source_manifest_sha256=common.sha_file(sources_root / 'sources.json'),
         source_root=str(sources_root), hrir_file=str(hrir), hrir_sha256=common.sha_file(hrir),
-        generator_sha256=common.sha_file(Path(gen.__file__)), core_sha256=common.sha_file(Path(motion.__file__)),
-        shared_v1_sha256=common.sha_file(Path(common.__file__)),
+        generator_sha256=common.sha_file(common.source_file(gen)), core_sha256=common.sha_file(common.source_file(motion)),
+        shared_v1_sha256=common.sha_file(common.source_file(common)),
         curve_planner_sha256=common.sha_file(Path(__file__)), python=sys.version.split()[0], numpy=np.__version__)
     output.mkdir(parents=True, exist_ok=True)
     target = output / 'generation_identity.json'

@@ -211,6 +211,31 @@ void testConcurrentShutdownIsIdempotent() {
     require(!dispatcher->snapshot().running, "dispatcher remained running after shutdown");
 }
 
+void testClampingDoesNotReplayOverflow() {
+    auto backend = std::make_shared<RecordingBackend>();
+    auto dispatcher = pubg::makeMouseMotionDispatcher(backend);
+    auto channel = dispatcher->createChannel(MotionSource::Recoil, MotionPolicy::Accumulate);
+    channel->open();
+    const double excessive = static_cast<double>(std::numeric_limits<int>::max()) + 4096.0;
+    require(channel->submit(excessive, 0, 1), "large finite request rejected");
+    require(backend->waitForCalls(1), "large request not dispatched");
+    require(channel->submit(5, 0, 2), "normal request rejected after clamp");
+    require(backend->waitForCalls(2), "normal request not dispatched after clamp");
+    channel->closeAndFence();
+    require(backend->calls().at(1).first == 5, "clamped overflow leaked into later normal motion");
+}
+
+void testFutureMotionIsDiscarded() {
+    auto backend = std::make_shared<RecordingBackend>();
+    auto dispatcher = pubg::makeMouseMotionDispatcher(backend);
+    auto channel = dispatcher->createChannel(MotionSource::AiAim, MotionPolicy::Latest);
+    channel->open();
+    require(channel->submit(9, 0, 1, MotionClock::now() + 1s), "future command not accepted for validation");
+    require(waitUntil([&] { return dispatcher->snapshot().dropped_stale == 1; }), "future timestamp reached output instead of expiry validation");
+    channel->closeAndFence();
+    require(backend->calls().empty(), "future motion reached native backend");
+}
+
 } // namespace
 
 int main() {
@@ -223,6 +248,8 @@ int main() {
         testFiniteMotionClampsPerSourceAndBatch();
         testStaleAndBackendFailureAreReported();
         testConcurrentShutdownIsIdempotent();
+        testClampingDoesNotReplayOverflow();
+        testFutureMotionIsDiscarded();
         std::cout << "MouseMotionDispatcher tests passed\n";
         return 0;
     } catch (const std::exception& error) {

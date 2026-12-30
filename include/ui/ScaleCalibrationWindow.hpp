@@ -14,6 +14,7 @@
 
 #include "Config.hpp"
 #include "RegionManager.hpp"
+#include "ScaleCalibration.hpp"
 
 namespace pubg::ui {
 
@@ -22,7 +23,8 @@ namespace pubg::ui {
 class ScaleCalibrationWindow : public QWidget {
     Q_OBJECT
 public:
-    ScaleCalibrationWindow(Config& config, RegionManager& regions, QWidget* parent = nullptr);
+    ScaleCalibrationWindow(Config& config, RegionManager& regions, QWidget* parent = nullptr,
+                           std::shared_ptr<const IRegionScaleCalibrator> calibrator = {});
 
 signals:
     void calibrationSaved();
@@ -35,7 +37,7 @@ protected:
 private:
     void buildUi();
     void loadRegion();
-    void applySize();
+    bool applySize();
     void saveConfig();
     void runAutoSearch();
     void updatePreview();
@@ -46,11 +48,10 @@ private:
     void stopRefresh();
     void startRefresh();
     [[nodiscard]] std::string currentRegionKey() const;
-    [[nodiscard]] QPixmap scaledCapturePixmap(const std::string& key, int width, int height) const;
-    [[nodiscard]] std::optional<double> scaledMatchScore(const std::string& key, int width, int height) const;
 
     Config& config_;
     RegionManager& regions_;
+    std::shared_ptr<const IRegionScaleCalibrator> calibrator_;
     QComboBox* region_combo_ = nullptr;
     QLineEdit* width_edit_ = nullptr;
     QLineEdit* height_edit_ = nullptr;
@@ -66,6 +67,7 @@ private:
     std::vector<std::filesystem::path> template_paths_;
     std::filesystem::path current_template_path_;
     QPixmap template_outline_;
+    cv::Mat template_image_;
     int base_width_ = 100;
     int base_height_ = 50;
     bool updating_preview_ = false;

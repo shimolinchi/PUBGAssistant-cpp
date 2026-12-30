@@ -4,13 +4,38 @@ if(NOT DEFINED SOURCE_DIR OR NOT DEFINED BUILD_DIR OR NOT DEFINED PACKAGE_DIR)
     message(FATAL_ERROR "SOURCE_DIR, BUILD_DIR and PACKAGE_DIR are required")
 endif()
 
-file(REMOVE_RECURSE "${PACKAGE_DIR}")
+get_filename_component(SOURCE_DIR "${SOURCE_DIR}" ABSOLUTE)
+get_filename_component(PACKAGE_DIR "${PACKAGE_DIR}" ABSOLUTE)
+if(NOT PACKAGE_DIR STREQUAL "${SOURCE_DIR}/release")
+    message(FATAL_ERROR "The runtime destination must be the project's release directory")
+endif()
+find_program(POWERSHELL_EXECUTABLE NAMES pwsh powershell REQUIRED)
+string(TIMESTAMP package_time "%Y%m%d-%H%M%S")
+string(RANDOM LENGTH 8 package_nonce)
+set(package_work "${SOURCE_DIR}/temp/refactor/release-backups/package-${package_time}-${package_nonce}")
+set(final_package_dir "${PACKAGE_DIR}")
+set(config_arguments)
+if(DEFINED USER_CONFIG_DIR)
+    list(APPEND config_arguments -UserConfigDir "${USER_CONFIG_DIR}")
+endif()
+execute_process(COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -File
+    "${CMAKE_CURRENT_LIST_DIR}/prepare_runtime_config.ps1"
+    -SourceDir "${SOURCE_DIR}" -PackageDir "${final_package_dir}"
+    -SnapshotDir "${package_work}/settings" ${config_arguments}
+    COMMAND_ERROR_IS_FATAL ANY)
+set(PACKAGE_DIR "${package_work}/stage")
 file(MAKE_DIRECTORY "${PACKAGE_DIR}")
 file(MAKE_DIRECTORY "${PACKAGE_DIR}/platforms")
 
 file(COPY "${BUILD_DIR}/PUBGAssistant-cpp.exe" DESTINATION "${PACKAGE_DIR}")
 file(COPY "${SOURCE_DIR}/assets" DESTINATION "${PACKAGE_DIR}")
-file(COPY "${SOURCE_DIR}/config" DESTINATION "${PACKAGE_DIR}")
+file(COPY "${package_work}/settings/config" DESTINATION "${PACKAGE_DIR}")
+set(DEFAULT_CONFIG_DIR "${SOURCE_DIR}/assets/config")
+if(NOT EXISTS "${DEFAULT_CONFIG_DIR}/config.json")
+    set(DEFAULT_CONFIG_DIR "${SOURCE_DIR}/config")
+endif()
+set(RUNTIME_CONFIG_DIR "${PACKAGE_DIR}/config")
+include("${CMAKE_CURRENT_LIST_DIR}/seed_runtime_config.cmake")
 file(COPY "${SOURCE_DIR}/icon.ico" DESTINATION "${PACKAGE_DIR}")
 file(MAKE_DIRECTORY "${PACKAGE_DIR}/ai_aim_runtime")
 file(COPY "${SOURCE_DIR}/modules/pubg_ai_aim/runtime/"
@@ -72,12 +97,7 @@ file(GLOB vc_redist_dirs
 if(vc_redist_dirs)
     list(SORT vc_redist_dirs COMPARE NATURAL ORDER DESCENDING)
     list(GET vc_redist_dirs 0 vc_redist_dir)
-    file(GLOB vc_runtime_dlls
-        "${vc_redist_dir}/msvcp140.dll"
-        "${vc_redist_dir}/vcruntime140.dll"
-        "${vc_redist_dir}/vcruntime140_1.dll"
-        "${vc_redist_dir}/concrt140.dll"
-    )
+    file(GLOB vc_runtime_dlls "${vc_redist_dir}/*.dll")
     foreach(runtime_dll IN LISTS vc_runtime_dlls)
         file(COPY "${runtime_dll}" DESTINATION "${PACKAGE_DIR}")
     endforeach()
@@ -119,7 +139,35 @@ file(WRITE "${PACKAGE_DIR}/README_RELEASE.txt"
 Run PUBGAssistant-cpp.exe from this folder.
 
 Copy this whole folder to another computer:
-  .build/package/release
+  release
 
-Do not copy .build/release as the final package. That directory is a CMake/vcpkg build workspace and may contain debug DLLs such as Qt6Cored.dll or opencv_core4d.dll, which require VCRUNTIME140D.dll and ucrtbased.dll.
+The .build directory is only an internal CMake/vcpkg build workspace and is not part of the release package.
 ")
+
+# Refuse to publish a stale snapshot if the user saved settings during packaging.
+execute_process(COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -File
+    "${CMAKE_CURRENT_LIST_DIR}/prepare_runtime_config.ps1"
+    -SourceDir "${SOURCE_DIR}" -PackageDir "${final_package_dir}"
+    -SnapshotDir "${package_work}/settings" -Verify
+    COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -File
+    "${CMAKE_CURRENT_LIST_DIR}/publish_runtime.ps1"
+    -SourceDir "${SOURCE_DIR}" -StageDir "${PACKAGE_DIR}"
+    -BackupDir "${package_work}/previous-release"
+    COMMAND_ERROR_IS_FATAL ANY)
+# Keep recovery copies available without leaving additional launchable applications.
+foreach(recovery_dir IN ITEMS "${PACKAGE_DIR}" "${package_work}/previous-release")
+    if(EXISTS "${recovery_dir}/PUBGAssistant-cpp.exe")
+        file(RENAME "${recovery_dir}/PUBGAssistant-cpp.exe" "${recovery_dir}/PUBGAssistant-cpp.exe.bak")
+    endif()
+endforeach()
+set(internal_build_root "${SOURCE_DIR}/.build")
+cmake_path(IS_PREFIX internal_build_root "${BUILD_DIR}" NORMALIZE local_build)
+if(local_build)
+    file(SHA256 "${final_package_dir}/PUBGAssistant-cpp.exe" published_hash)
+    file(SHA256 "${BUILD_DIR}/PUBGAssistant-cpp.exe" compiled_hash)
+    if(compiled_hash STREQUAL published_hash)
+        file(RENAME "${BUILD_DIR}/PUBGAssistant-cpp.exe" "${BUILD_DIR}/PUBGAssistant-cpp.exe.bak")
+    endif()
+endif()
+message(STATUS "Published release with user settings; backup: ${package_work}")

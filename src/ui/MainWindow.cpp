@@ -1,6 +1,7 @@
 #include "ui/MainWindow.hpp"
 
 #include "PrimaryHotkeys.hpp"
+#include "InputController.hpp"
 #include "ui/AiAimSettingsWindow.hpp"
 
 #include <QGridLayout>
@@ -31,6 +32,9 @@
 #include <QTextBrowser>
 #include <QVBoxLayout>
 #include <QUrl>
+#include <QMessageBox>
+#include <QToolButton>
+#include <QMenu>
 
 #include <algorithm>
 #include <filesystem>
@@ -49,6 +53,7 @@
 #include "ui/SpecialWeaponDebuggerWindow.hpp"
 #include "ui/DisplaySettingsWindow.hpp"
 #include "ui/Theme.hpp"
+#include "ui/IconCollectionWindow.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -242,19 +247,29 @@ QString supportedHotkeyFromEvent(QKeyEvent* event) {
     return {};
 }
 
-QStringList activeModifierNames(QKeyEvent* event) {
-    QStringList modifiers;
 #ifdef _WIN32
-    if (GetAsyncKeyState(VK_CONTROL) & 0x8000) modifiers << QStringLiteral("<ctrl>");
-    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) modifiers << QStringLiteral("<shift>");
-    if (GetAsyncKeyState(VK_MENU) & 0x8000) modifiers << QStringLiteral("<alt>");
+QStringList activeModifierNames() {
+    QStringList modifiers;
+    if (InputController::isKeyDown(VK_CONTROL)) modifiers << QStringLiteral("<ctrl>");
+    if (InputController::isKeyDown(VK_SHIFT)) modifiers << QStringLiteral("<shift>");
+    if (InputController::isKeyDown(VK_MENU)) modifiers << QStringLiteral("<alt>");
+    return modifiers;
+}
+
+#endif
+
+QStringList activeModifierNames(QKeyEvent* event) {
+#ifdef _WIN32
+    (void)event;
+    return activeModifierNames();
 #else
+    QStringList modifiers;
     const auto mods = event->modifiers();
     if (mods.testFlag(Qt::ControlModifier)) modifiers << QStringLiteral("<ctrl>");
     if (mods.testFlag(Qt::ShiftModifier)) modifiers << QStringLiteral("<shift>");
     if (mods.testFlag(Qt::AltModifier)) modifiers << QStringLiteral("<alt>");
-#endif
     return modifiers;
+#endif
 }
 
 #ifdef _WIN32
@@ -277,14 +292,6 @@ QString supportedHotkeyFromWindowsMessage(const MSG* msg) {
     if (vk == VK_RIGHT) return QStringLiteral("<right>");
     if (vk == VK_DOWN) return QStringLiteral("<down>");
     return {};
-}
-
-QStringList activeModifierNames() {
-    QStringList modifiers;
-    if (GetAsyncKeyState(VK_CONTROL) & 0x8000) modifiers << QStringLiteral("<ctrl>");
-    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) modifiers << QStringLiteral("<shift>");
-    if (GetAsyncKeyState(VK_MENU) & 0x8000) modifiers << QStringLiteral("<alt>");
-    return modifiers;
 }
 
 QString supportedHotkeyFromLowLevelHook(const KBDLLHOOKSTRUCT* kb) {
@@ -730,7 +737,28 @@ void MainWindow::buildLaunchTab(QWidget* tab) {
 
     auto* lab = new QLabel(QStringLiteral("功能开关"), tab);
     lab->setAlignment(Qt::AlignCenter);
-    lab->setGeometry(3, 70, 256, 22);
+    lab->setGeometry(3, 70, 126, 22);
+    auto* collect = new RoundedButton(QStringLiteral("武器图标采集"), tab);
+    collect->setObjectName("openIconCollection");
+    collect->configure(126, 24, 10, 12);
+    collect->setGeometry(133, 69, 126, 24);
+    connect(collect, &QPushButton::clicked, this, [this] {
+        if (!icon_collection_window_) {
+            const auto templates = config_.paths().templatesDir() / "weapons";
+            QDir root(QCoreApplication::applicationDirPath());
+            const QDir standalone = root;
+            while (!root.exists("tools/icon_methods") || !root.exists("CMakeLists.txt")) {
+                if (!root.cdUp()) {
+                    root = standalone;
+                    break;
+                }
+            }
+            const auto output = root.filePath("datasets/weapon-icons/raw");
+            icon_collection_window_ = new IconCollectionWindow(regions_, QString::fromStdWString(templates.wstring()),
+                                                                output, callbacks_.game_foreground, this);
+        }
+        showWindowInsideScreen(icon_collection_window_);
+    });
     lab->setStyleSheet("color:#6B7280;font-family:'Microsoft YaHei';font-size:13px;font-weight:700;");
 
     QStringList names{
@@ -756,6 +784,65 @@ void MainWindow::buildLaunchTab(QWidget* tab) {
         assistant_buttons_[keys[i]] = b;
         connect(b, &QPushButton::clicked, this, [this, key = keys[i]] { toggleAssistant(key); });
     }
+    auto* selector = new QToolButton(tab);
+    selector->setObjectName("weaponIconMethod");
+    selector->setGeometry(3, 268, 192, 28);
+    selector->setPopupMode(QToolButton::MenuButtonPopup);
+    selector->setToolTip(QStringLiteral("点击切换本地方法；点击箭头选择指定方法。"));
+    auto* menu = new QMenu(selector);
+    selector->setMenu(menu);
+    auto* rate = new QLabel(QStringLiteral("0.0 Hz"), tab);
+    rate->setGeometry(197, 268, 62, 28);
+    rate->setAlignment(Qt::AlignCenter);
+    rate->setToolTip(QStringLiteral("最近一秒完成的武器图标识别次数，包含未识别帧。"));
+    auto* timer = new QTimer(rate);
+    connect(timer, &QTimer::timeout, rate, [this, rate] {
+        rate->setText(QString::number(weapon_detector_.recognitionHz(), 'f', 1) + " Hz");
+    });
+    timer->start(500);
+    const std::pair<IconMethod, QString> methods[] = {
+        {IconMethod::Template, QStringLiteral("武器图标 · 边缘模板")},
+        {IconMethod::LocalCnn, QStringLiteral("武器图标 · 当前实验 CNN")},
+        {IconMethod::Official, QStringLiteral("武器图标 · 官方轮廓")},
+        {IconMethod::Mobile, QStringLiteral("武器图标 · MobileNetV3-Small")},
+        {IconMethod::Parser, QStringLiteral("击杀栏 ResNet34")},
+        {IconMethod::Hosted, QStringLiteral("Roboflow 在线分类")}
+    };
+    selector->setText(methods[0].second);
+    for (const auto& [method, name] : methods) {
+        const bool available = weapon_detector_.available(method);
+        QString suffix;
+        if (!available) suffix = method == IconMethod::Hosted ? QStringLiteral("（缺 API Key）") :
+            method == IconMethod::Parser ? QStringLiteral("（缺权重）") : QStringLiteral("（未安装）");
+        auto* action = menu->addAction(name + suffix);
+        action->setData(static_cast<int>(method));
+        action->setEnabled(available);
+        if (method == IconMethod::Mobile && available) {
+            weapon_detector_.selectMethod(method);
+            selector->setText(name);
+        }
+    }
+    connect(menu, &QMenu::triggered, this, [this, selector, rate](QAction* action) {
+        const auto method = static_cast<IconMethod>(action->data().toInt());
+        if (method == IconMethod::Hosted && QMessageBox::question(this, QStringLiteral("在线图标识别"),
+            QStringLiteral("每秒最多发送一张游戏武器栏裁图到 Roboflow，可能消耗账户额度。继续？"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+        weapon_detector_.selectMethod(method);
+        selector->setText(action->text());
+        rate->setText(QStringLiteral("… Hz"));
+    });
+    connect(selector, &QToolButton::clicked, this, [selector, menu] {
+        const auto actions = menu->actions();
+        int current = 0;
+        while (current < actions.size() && actions[current]->text() != selector->text()) ++current;
+        for (int offset = 1; offset <= actions.size(); ++offset) {
+            auto* next = actions[(current + offset) % actions.size()];
+            if (next->isEnabled() && next->data().toInt() != static_cast<int>(IconMethod::Hosted)) {
+                next->trigger();
+                break;
+            }
+        }
+    });
 }
 void MainWindow::buildCalibrationTab(QWidget* tab) {
     tab->setFixedSize(262, 299);
@@ -774,8 +861,24 @@ void MainWindow::buildCalibrationTab(QWidget* tab) {
         b->configure(256, 31, 12, 14);
         b->setGeometry(3, 6 + i * 36, 256, 31);
         if (i == 0) {
+            b->configure(124, 31, 12, 13);
+            b->setGeometry(3, 6, 124, 31);
             b->setToggleMode(true);
+            b->setToolTip(QStringLiteral("打开时启用当前分辨率的自动布局，显示与识别共用的区域；再次点击隐藏区域框。"));
             btn_debug_ = b;
+            auto* mode = new RoundedButton(regions_.automaticLayoutEnabled() ? QStringLiteral("自动布局：开") : QStringLiteral("自动布局：关"), tab);
+            btn_automatic_layout_ = mode;
+            mode->configure(126, 31, 12, 13);
+            mode->setGeometry(133, 6, 126, 31);
+            mode->setEnabled(regions_.automaticLayoutAvailable());
+            mode->setToolTip(QStringLiteral("自动布局与手动标定独立保存；关闭后恢复当前分辨率原有手动标定。"));
+            connect(mode, &QPushButton::clicked, this, [this] {
+                std::string error;
+                if (!regions_.setAutomaticLayoutEnabled(!regions_.automaticLayoutEnabled(), error)) {
+                    QMessageBox::warning(this, QStringLiteral("布局切换失败"), QString::fromStdString(error)); return;
+                }
+                refreshCalibrationWarnings();
+            });
         }
         if (i == 1) {
             btn_region_calibration_ = b;
@@ -810,22 +913,19 @@ bool MainWindow::hasMissingScaleCalibration() const {
     static const std::vector<std::string> scale_keys{
         "weapon_region", "weapon1_name_region", "weapon2_name_region", "stance_region",
     };
-    return config_.read([&](const Json& data) {
-        const auto settings = data.value("region_scaling_settings", Json::object());
-        for (const auto& key : scale_keys) {
-            if (!settings.contains(key) || !settings[key].is_object()) {
-                return true;
-            }
-            const auto& item = settings[key];
-            if (item.value("width", 0) <= 0 || item.value("height", 0) <= 0) {
-                return true;
-            }
-        }
-        return false;
-    });
+    const auto layout = regions_.layoutSnapshot();
+    for (const auto& key : scale_keys) {
+        const auto size = layout->targetSize(key, {});
+        if (size.width <= 0 || size.height <= 0) return true;
+    }
+    return false;
 }
 
 void MainWindow::refreshCalibrationWarnings() {
+    if (btn_automatic_layout_) {
+        btn_automatic_layout_->setText(regions_.automaticLayoutEnabled() ? QStringLiteral("自动布局：开") : QStringLiteral("自动布局：关"));
+        btn_automatic_layout_->setEnabled(regions_.automaticLayoutAvailable());
+    }
     if (btn_region_calibration_) {
         btn_region_calibration_->setWarning(hasMissingRegionCalibration());
     }
@@ -833,6 +933,7 @@ void MainWindow::refreshCalibrationWarnings() {
         btn_scale_calibration_->setWarning(hasMissingScaleCalibration());
     }
     refreshHelpText();
+    if (debug_overlay_enabled_ && debug_overlay_.created()) drawDebugOverlay();
 }
 
 void MainWindow::refreshHelpText() {
@@ -862,6 +963,9 @@ void MainWindow::refreshHelpText() {
 }
 
 void MainWindow::openRegionCalibrationWindow() {
+    if (regions_.automaticLayoutEnabled()) {
+        QMessageBox::information(this, QStringLiteral("区域设置"), QStringLiteral("请先关闭自动布局，再编辑手动标定。自动布局保留已迁移的裁剪修正。")); return;
+    }
     if (region_calibration_window_) {
         showWindowInsideScreen(region_calibration_window_);
         return;
@@ -1292,28 +1396,38 @@ void MainWindow::selectPntColorMode(const QString& mode) {
     if (callbacks_.sync_marker_colors) callbacks_.sync_marker_colors();
 }
 void MainWindow::toggleDebugOverlay() {
-    debug_overlay_enabled_ = btn_debug_ ? btn_debug_->active() : !debug_overlay_enabled_;
-    if (!debug_overlay_.created()) {
-        regions_.createOverlay(debug_overlay_, L"PUBGAssistant DebugRegions", true, false);
+    const bool show = !debug_overlay_enabled_;
+    auto failed = [&](const QString& message) {
+        debug_overlay_enabled_ = false;
+        if (btn_debug_) btn_debug_->setActive(false);
+        debug_overlay_.clear();
+        debug_overlay_.show(false);
+        refreshCalibrationWarnings();
+        QMessageBox::warning(this, QStringLiteral("区域显示失败"), message);
+    };
+    std::string error;
+    if (show && !regions_.setAutomaticLayoutEnabled(true, error)) {
+        failed(QString::fromStdString(error));
+        return;
     }
-    debug_overlay_.show(debug_overlay_enabled_);
-    if (debug_overlay_enabled_) drawDebugOverlay();
-    else debug_overlay_.clear();
+    if (show && !debug_overlay_.created() &&
+        !regions_.createOverlay(debug_overlay_, L"PUBGAssistant DebugRegions", true, false)) {
+        failed(QStringLiteral("无法创建区域显示窗口"));
+        return;
+    }
+    debug_overlay_enabled_ = show;
+    if (btn_debug_) btn_debug_->setActive(show);
+    debug_overlay_.show(show);
+    if (!show) debug_overlay_.clear();
+    refreshCalibrationWarnings();
 }
 
 void MainWindow::drawDebugOverlay() {
     std::vector<OverlayCommand> cmds;
-    const auto region_names = config_.read([](const Json& data) {
-        std::vector<std::string> names;
-        if (data.contains("real_regions") && data["real_regions"].is_object()) {
-            for (auto it = data["real_regions"].begin(); it != data["real_regions"].end(); ++it) {
-                names.push_back(it.key());
-            }
-        }
-        return names;
-    });
-    for (const auto& region_name : region_names) {
-            const auto rect = regions_.getRealRegion(region_name);
+    const auto layout = regions_.layoutSnapshot();
+    for (const auto& [region_name, physical] : layout->regions) {
+            if (!layout->region(region_name)) continue;
+            const auto rect = regionOverlayRectangle(physical, regions_.geometry());
             if (!rect) continue;
             cv::Scalar color = cv::Scalar(255, 255, 255);
             if (region_name.find("weapon") != std::string::npos) {
@@ -1342,15 +1456,21 @@ void MainWindow::drawDebugOverlay() {
             cmds.push_back({OverlayCommand::Type::Text, static_cast<double>(rect->left + 5), static_cast<double>(std::max(5, rect->top - 16)),
                             0, 0, 0, regionDisplayName(region_name), color, 1, 13});
     }
-    const double large_scale = regions_.getRealScale("largemap_1km_px", 0.0);
+    const auto scale = layout->scales.find("largemap_1km_px");
+    const double large_scale = scale == layout->scales.end() ? 0.0 : scale->second;
     cmds.push_back({OverlayCommand::Type::Text, regions_.screenWidth() / 2.0 - 110.0, 50.0, 0, 0, 0,
-                    "大地图 1km = " + std::to_string(static_cast<int>(std::round(large_scale))) + " px",
+                    std::string(regions_.automaticLayoutEnabled() ? "自动区域 " : "手动区域 ") +
+                        std::to_string(regions_.screenWidth()) + "×" + std::to_string(regions_.screenHeight()) +
+                        "；大地图 1km = " + std::to_string(static_cast<int>(std::round(large_scale))) + " px",
                     {178, 209, 0}, 1, 16});
     debug_overlay_.setCommands(std::move(cmds));
     debug_overlay_.pumpMessages();
 }
 
 void MainWindow::openScaleCalibrator() {
+    if (regions_.automaticLayoutEnabled()) {
+        QMessageBox::information(this, QStringLiteral("缩放设置"), QStringLiteral("请先关闭自动布局，再编辑手动标定的模板缩放。")); return;
+    }
     if (!scale_calibration_window_) {
         scale_calibration_window_ = new ScaleCalibrationWindow(config_, regions_, this);
         scale_calibration_window_->setWindowFlag(Qt::Window, true);
@@ -1655,6 +1775,7 @@ void MainWindow::saveHotkeys() {
 }
 
 void MainWindow::closeAuxiliaryWindows() {
+    delete icon_collection_window_.data();
 #ifdef _WIN32
     stopCaptureHook();
 #endif
@@ -1690,6 +1811,10 @@ void MainWindow::closeAuxiliaryWindows() {
     destroyPointer(special_weapon_debugger_window_);
     destroyPointer(hotkey_settings_window_);
     destroyPointer(help_window_);
+}
+
+void MainWindow::toggleIconCollection() {
+    if (icon_collection_window_) icon_collection_window_->toggle();
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {

@@ -51,6 +51,7 @@ private:
 
     Config& config_;
     bool loading_ = false;
+    bool dirty_ = false;
     std::vector<SliderBinding> sliders_;
     QTimer* preview_timer_ = nullptr;
     QLabel* message_ = nullptr;

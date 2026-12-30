@@ -1,27 +1,15 @@
 #pragma once
 
-#include "Common.hpp"
+#include "OverlayCommand.hpp"
+#include "VirtualKeys.hpp"
+#include <atomic>
+#include <mutex>
+#include <vector>
 
 namespace pubg {
 
-// 一个 HUD 绘制命令。OverlayWindow 每次重绘时按命令列表画线、框、圆和文字。
-// 这样各业务模块不直接操作 Win32 GDI，只生成抽象绘制指令。
-struct OverlayCommand {
-    enum class Type { Line, Rect, RoundedRect, Circle, Text, TextCenter, Clear } type = Type::Clear;
-    double x1 = 0;
-    double y1 = 0;
-    double x2 = 0;
-    double y2 = 0;
-    double radius = 0;
-    std::string text;
-    cv::Scalar bgr{255, 255, 255};
-    int width = 2;
-    double font_size = 18.0;
-    int alpha = 255;
-};
-
 // Win32 透明置顶 HUD 窗口，对应 Python 版多个 Tkinter Toplevel overlay。
-// 当前使用黑色 colorkey 透明，支持点击穿透和基础 GDI 绘制。
+// 使用逐像素 alpha；创建/重建及最终关闭由窗口所属线程负责，关闭前先停止生产者。
 class OverlayWindow {
 public:
     // 构造时不创建窗口，create 成功后才有 hwnd。
@@ -65,9 +53,10 @@ private:
     void renderLayered();
     void requestRender();
     bool isOwnerThread() const;
-    HWND hwnd_ = nullptr;
-    DWORD owner_thread_id_ = 0;
+    std::atomic<HWND> hwnd_{nullptr};
+    std::atomic<DWORD> owner_thread_id_{0};
     std::atomic_bool destroying_{false};
+    std::atomic_bool render_pending_{false};
 #endif
     std::mutex mutex_;
     std::vector<OverlayCommand> commands_;

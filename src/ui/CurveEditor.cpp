@@ -13,7 +13,7 @@
 #include <utility>
 
 #ifdef _WIN32
-#include <windows.h>
+#include "InputController.hpp"
 #endif
 
 namespace pubg::ui {
@@ -22,7 +22,7 @@ namespace {
 
 bool axisLockKeyDown(char key) {
 #ifdef _WIN32
-    return (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
+    return InputController::isKeyDown(static_cast<int>(key));
 #else
     (void)key;
     return false;

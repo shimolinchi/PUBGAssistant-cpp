@@ -298,6 +298,7 @@ private:
                     continue;
                 }
                 if (pending.produced_at == MotionClock::time_point{} ||
+                    pending.produced_at > now ||
                     now - pending.produced_at > pending.max_age) {
                     state.residual_x = 0.0;
                     state.residual_y = 0.0;
@@ -309,8 +310,14 @@ private:
                 const double source_y = pending.dy + state.residual_y;
                 const int rounded_x = roundedAndClamped(source_x);
                 const int rounded_y = roundedAndClamped(source_y);
-                state.residual_x = source_x - static_cast<double>(rounded_x);
-                state.residual_y = source_y - static_cast<double>(rounded_y);
+                // Residuals represent fractional pixels, never saturated or
+                // overflowed movement that would replay on a later frame.
+                auto fractional = [](double value, int rounded) {
+                    const double remainder = value - static_cast<double>(rounded);
+                    return std::isfinite(remainder) && std::abs(remainder) <= 0.5 ? remainder : 0.0;
+                };
+                state.residual_x = fractional(source_x, rounded_x);
+                state.residual_y = fractional(source_y, rounded_y);
                 combined_x += rounded_x;
                 combined_y += rounded_y;
                 batch_sources |= sourceBit(source);

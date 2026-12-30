@@ -4,7 +4,8 @@
 #include "OverlayWindow.hpp"
 #include "RegionManager.hpp"
 #include "ScreenCapture.hpp"
-#include "TemplateMatcher.hpp"
+#include "MarkerMatcher.hpp"
+#include "RecognitionThread.hpp"
 
 namespace pubg {
 
@@ -13,7 +14,7 @@ namespace pubg {
 class MinimapRadar {
 public:
     // config 提供 pnt_colors 和模板路径，regions 提供 minimap_region。
-    MinimapRadar(Config& config, RegionManager& regions, int fps = 60);
+    MinimapRadar(Config& config, RegionManager& regions, int fps = 60, FrameCaptureFactory capture_factory = {});
 
     // 停止后台线程。
     ~MinimapRadar();
@@ -39,6 +40,11 @@ private:
 
     // 后台检测循环：截图、HSV 阈值、模板匹配、NMS、距离换算。
     void run();
+    void clearObservation();
+    FrameCaptureFactory capture_factory_;
+    std::shared_ptr<const RegionLayout> published_layout_;
+    std::uint64_t colors_revision_ = 0;
+    RecognitionThread worker_{"MinimapRadar"};
 
     // 将检测结果画到 overlay 上，主要用于调试和实时距离显示。
     void draw(const std::vector<TargetPoint>& points, const Rect& rect);
@@ -52,17 +58,11 @@ private:
     std::vector<MarkerColor> colors_;
 
     // 标点形状模板缓存，以及模板最大尺寸，用于缩小局部搜索区域。
-    std::vector<cv::Mat> point_templates_;
-    int max_tpl_w_ = 1;
-    int max_tpl_h_ = 1;
-    cv::Mat kernel_ = cv::Mat::ones(3, 3, CV_8U);
+    MarkerMatcher matcher_;
 
     // 后台线程和显示开关。
     mutable std::mutex mutex_;
-    std::atomic_bool enabled_{false};
     std::atomic_bool display_{true};
-    std::atomic_bool stop_{false};
-    std::thread worker_;
 
     // 最近一次检测结果。latest_ 给调试/HUD，distances_ 给特殊武器计算。
     std::vector<TargetPoint> latest_;

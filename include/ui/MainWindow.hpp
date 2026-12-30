@@ -38,6 +38,7 @@ namespace pubg::ui {
 
 class ScaleCalibrationWindow;
 class DisplaySettingsWindow;
+class IconCollectionWindow;
 class RegionCalibrationOverlay;
 
 // Qt 主窗口，对应 Python main.py 中 TacticalHub 的可见控制台。
@@ -56,6 +57,7 @@ public:
         std::function<void()> refresh_status_hud;
         std::function<void()> reload_hotkeys;
         std::function<void()> prepare_for_close;
+        std::function<bool()> game_foreground;
     };
 
     MainWindow(Config& config,
@@ -76,6 +78,7 @@ public:
 
     // 全局热键线程通过 Qt 主线程调用这两个函数，保持和 Python 的 Home/方向键体验一致。
     void toggleWindowVisible();
+    void toggleIconCollection();
     void switchTab(int direction);
     void setWeaponDetectionState(bool enabled);
     void setDisplayState(bool enabled);
@@ -184,6 +187,7 @@ private:
     RoundedButton* btn_recoil_ = nullptr;
     RoundedButton* btn_ai_aim_ = nullptr;
     RoundedButton* btn_debug_ = nullptr;
+    RoundedButton* btn_automatic_layout_ = nullptr;
     RoundedButton* btn_region_calibration_ = nullptr;
     RoundedButton* btn_scale_calibration_ = nullptr;
     QVector<RoundedButton*> map_buttons_;
@@ -202,6 +206,7 @@ private:
     QPointer<QWidget> special_weapon_debugger_window_;
     QPointer<QWidget> hotkey_settings_window_;
     QPointer<QWidget> help_window_;
+    QPointer<IconCollectionWindow> icon_collection_window_;
 };
 
 } // namespace pubg::ui

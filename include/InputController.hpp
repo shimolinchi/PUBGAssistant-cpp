@@ -1,6 +1,9 @@
 #pragma once
 
-#include "Common.hpp"
+#include "VirtualKeys.hpp"
+#include <optional>
+#include <string>
+#include <utility>
 
 namespace pubg {
 
@@ -17,6 +20,7 @@ public:
 
     // 按下一个虚拟键码，例如 VK_END。
     static void keyDown(int vk);
+    static bool trySetVirtualKey(int vk, bool down, unsigned long* error_code = nullptr) noexcept;
 
     // 松开一个虚拟键码。
     static void keyUp(int vk);
@@ -39,6 +43,7 @@ public:
 
     // 滚动鼠标滚轮。positive 表示向上，negative 表示向下；notches 是滚动格数。
     static void mouseWheel(int notches);
+    static bool tryMouseWheel(int notches, unsigned long* error_code = nullptr) noexcept;
 
     // 查询某个虚拟键当前是否处于按下状态。
     static bool isKeyDown(int vk);

@@ -1,16 +1,22 @@
 #pragma once
 
 #include "InputController.hpp"
+#include "KeyboardState.hpp"
 
-#include <array>
+#include <atomic>
+#include <functional>
+#include <string>
+#include <thread>
+#include <vector>
 #include <deque>
+#include <condition_variable>
 #include <mutex>
 
 namespace pubg {
 
 // 全局热键管理器。
-// 键盘键走 WH_KEYBOARD_LL 低级钩子，可对指定热键“吞掉”按键，使其只被本程序捕捉、
-// 系统和其它程序（含游戏）都收不到；鼠标按钮无法被键盘钩子捕获，仍用轮询监听。
+// 键盘热键使用 WH_KEYBOARD_LL；WH_MOUSE_LL 只记录物理按钮、不拦截鼠标。
+// 物理键鼠边沿按顺序投递到工作线程，模拟输入不会成为玩家的物理按键状态。
 // 非 Windows 平台退化为纯轮询，仅用于语法检查。
 class HotkeyManager {
 public:
@@ -45,7 +51,7 @@ public:
     // 前台是其它程序时 F 键仍被吞，系统/其它程序收不到。留空表示无条件吞 F 键。
     void setPassthroughProcess(std::string exe);
 
-    // 启动后台线程并安装键盘钩子。
+    // 启动后台线程并安装物理键盘/鼠标钩子。
     void start();
 
     // 停止后台线程并卸载钩子。
@@ -54,18 +60,23 @@ public:
     // 当前是否处于运行状态。
     [[nodiscard]] bool isRunning() const;
 
-    // 查询低级键盘钩子看到的真实物理按键状态；SendInput 注入按键不会更新这个状态。
+    // 查询钩子看到的物理按键；停止时保留最后快照供动作清理，下次启动重新初始化。
     [[nodiscard]] bool physicalKeyDown(int vk);
 
     // 严格判断当前前台窗口是否属于 setPassthroughProcess() 指定的游戏进程。
     // 本程序自身处于前台时返回 false，供主动鼠标控制做安全门控。
     [[nodiscard]] bool isGameForeground();
+    [[nodiscard]] bool physicalTrackingReady() const noexcept;
 
     // 清空所有已注册热键。重载配置时在 stop() 后调用。
     void clear();
 
 private:
-    static bool isModifier(int vk);
+    void requestStop() noexcept;
+    void joinWorkers();
+    void invoke(const Callback& callback) noexcept;
+    inline static thread_local HotkeyManager* callback_owner_ = nullptr;
+    std::mutex control_mutex_;
     static bool isFunctionKey(int vk);
     bool isMouseKey(int vk) const;
 
@@ -84,7 +95,7 @@ private:
     // 把钩子线程产生的回调投递到队列，由 pollLoop 排空执行，避免在钩子线程里做重活。
     void enqueue(std::function<void()> fn);
 
-    // 鼠标按钮轮询线程；同时排空并执行钩子线程投递的键盘回调。
+    // 分发键盘与鼠标回调；钩子不可用时轮询。
     // 非 Windows 平台退化为对所有键的全量轮询。
     void pollLoop();
 
@@ -92,12 +103,12 @@ private:
     // 钩子线程：安装钩子并跑消息循环。
     void hookLoop();
     static LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam);
     // 处理单个键盘事件，返回 true 表示吞掉该键。
-    bool onKeyboardEvent(int vk, bool down);
+    bool onPhysicalEvent(int vk, bool down);
     // 在当前已知按键状态下判断组合是否成立。
-    bool comboDownFromState(const HotkeyCombo& combo, bool exact_modifiers = false) const;
     // 前台窗口是否属于“放行进程”或本程序自身（此时 F 键不吞）。按 hwnd 缓存结果。
-    bool foregroundAllowsKeys();
+    bool foregroundMatches(bool allow_self);
 #endif
 
     std::vector<Hotkey> hotkeys_;
@@ -106,6 +117,7 @@ private:
 
     // 钩子线程投递、pollLoop 排空的回调队列。
     std::mutex queue_mutex_;
+    std::condition_variable wake_;
     std::deque<std::function<void()>> queue_;
 
     // 鼠标轮询 + 回调执行线程。
@@ -117,15 +129,21 @@ private:
 #ifdef _WIN32
     std::thread hook_worker_;
     HHOOK hook_ = nullptr;
+    HHOOK mouse_hook_ = nullptr;
     std::atomic_bool hook_ready_{false};
-    unsigned long hook_thread_id_ = 0;
-    // 前台窗口判定缓存（仅钩子线程访问）。
-    HWND fg_cache_hwnd_ = nullptr;
-    bool fg_cache_allow_ = false;
+    std::atomic_bool mouse_hook_ready_{false};
+    std::atomic_bool hook_initialized_{false};
+    std::atomic_ulong hook_thread_id_{0};
+    // Cached process identity is keyed by window, PID and configured target.
+    // Readers and configuration changes share mutex_.
+    HWND foreground_window_ = nullptr;
+    DWORD foreground_pid_ = 0;
+    std::string foreground_target_;
+    bool foreground_match_ = false;
     // 由钩子事件维护的权威按键状态（含 Ctrl/Shift/Alt 的左右归并到通用键）。
-    std::array<bool, 256> key_down_{};
+    KeyboardState keyboard_;
     // 当前持有钩子、供静态钩子过程回调的实例。
-    static HotkeyManager* s_active;
+    static std::atomic<HotkeyManager*> s_active;
 #endif
 };
 

@@ -1,39 +1,40 @@
 #pragma once
 
-#include "AiAimSettings.hpp"
-#include "AiAimHostContext.hpp"
-#include "AiAimRuntimeErrorTracker.hpp"
-#include "EquipmentDetector.hpp"
 #include "AiAimCoordinator.hpp"
-#include "GestureIdentifier.hpp"
+#include "Config.hpp"
 #include "GameMenuStateTracker.hpp"
-#include "HotkeyManager.hpp"
-#include "C4Assistant.hpp"
-#include "LargeMapRadar.hpp"
-#include "MapPointAssistant.hpp"
-#include "MinimapRadar.hpp"
-#include "MortarAutoAim.hpp"
-#include "MortarMountDetector.hpp"
-#include "RecoilControl.hpp"
-#include "ScopeExit.hpp"
+#include "InputService.hpp"
+#include "WeaponHandoff.hpp"
 #include "ShutdownSequence.hpp"
-#include "SpecialAssistants.hpp"
-#include "StatusHud.hpp"
-#include "ThrowablesAssistant.hpp"
-#include "WeaponDetector.hpp"
-#include "ui/MainWindow.hpp"
+#include "LatestRenderPublication.hpp"
 #include <memory>
 #include <mutex>
 #include <thread>
 
 namespace pubg {
+namespace ui { class MainWindow; }
+class RegionManager;
+class MinimapRadar;
+class ElevationRadar;
+class WeaponDetector;
+class EquipmentDetector;
+class GestureIdentifier;
+class RecoilControl;
+class LargeMapRadar;
+class SpecialAssistants;
+class MapPointAssistant;
+class MortarAutoAim;
+class MortarMountDetector;
+class ThrowablesAssistant;
+class C4Assistant;
+class StatusHud;
 
 // C++ 版主控入口，承担 Python main.py 中 TacticalHub 的“总调度”职责。
 // 负责加载配置、创建识别/辅助模块、连接回调、启动 Qt 主窗口和全局热键轮询。
 class App {
 public:
     // 构造时加载配置，并按正确顺序创建 RegionManager、识别模块、压枪模块和特殊武器 HUD。
-    App();
+    explicit App(ResourcePaths paths = ResourcePaths{});
     // 异常离开 run() 时也先停止并 join 所有 producer，再按成员顺序析构依赖状态。
     ~App() noexcept;
 
@@ -67,7 +68,7 @@ private:
     // WeaponDetector 识别到手持武器变化时调用。
     // weapon 为空表示当前没有识别到有效武器；score 是模板匹配置信度。
     void updateWeaponFromDetectors(const std::string& weapon, double score);
-    void applyWeaponUpdate(const std::string& weapon, double score);
+    void applyWeaponUpdate(const WeaponReading& reading);
 
     // EquipmentDetector 扫描装备栏后调用。
     // slots 包含 1/2 号武器槽的武器名和配件信息，用于限定手持武器候选和更新压枪倍率。
@@ -85,17 +86,14 @@ private:
     void updateStatusHud();
     void updateSpecialWeaponMinimapState(const std::string& previous_weapon, const std::string& current_weapon);
     void setSpecialDisplayActive(bool active);
-    bool shouldAutoUseMinimapForWeapon(const std::string& weapon) const;
-    bool shouldRunSpecialAssistantsForWeapon(const std::string& weapon) const;
-    void toggleGameMinimap();
-    void openGameMinimapForAssist();
-    void closeGameMinimapForAssist();
+    void setGameMinimapOpen(bool open);
+    std::mutex minimap_command_mutex_;
     void handleManualGameMinimapToggle(bool pressed);
     void handleEscapeKey(bool pressed);
     // state_mutex_ must be held while taking this cross-module UI snapshot.
     [[nodiscard]] GameMenuStateTracker::KnownUiState knownGameUiStateLocked() const noexcept;
     void holdMortarStateForBlockingUi();
-    bool gameMenuInputSuppressed() const;
+    bool gameInputAllowed();
     bool shouldHoldMortarStateAfterEsc() const;
     void handleMortarInteractKey(bool pressed);
     void handleMeasureMapHotkey();
@@ -109,7 +107,7 @@ private:
     bool shouldShowMarkerIndicator() const;
     bool canShowMapPointsNow() const;
     bool isRecoilWeapon(const std::string& weapon) const;
-    void syncRecoilAttachmentsForCurrentWeapon();
+    void publishRecoilObservation();
     void publishAiCombatContext();
     void publishAiActivation(bool game_foreground);
     void startAiStateMonitor();
@@ -117,7 +115,6 @@ private:
     void handleAiAimStatus(const AiAimRuntimeStatus& status);
     [[nodiscard]] bool applyAiAimSettings(const AiAimSettings& settings, std::string& error);
     [[nodiscard]] bool isAiAimWeapon(const std::string& weapon) const;
-    RegionManager::DisplayInfo resolveGameDisplay();
 
     // 资源路径和全局配置。必须先 load config，再构造依赖配置的模块。
     ResourcePaths paths_;
@@ -131,7 +128,7 @@ private:
     std::unique_ptr<WeaponDetector> weapon_detector_;
     std::unique_ptr<EquipmentDetector> equipment_detector_;
     std::unique_ptr<GestureIdentifier> gesture_identifier_;
-    std::shared_ptr<MouseMotionDispatcher> mouse_motion_dispatcher_;
+    InputService input_;
     std::unique_ptr<RecoilControl> recoil_;
     std::unique_ptr<LargeMapRadar> large_map_;
     std::unique_ptr<SpecialAssistants> special_;
@@ -142,14 +139,15 @@ private:
     std::unique_ptr<C4Assistant> c4_;
     std::unique_ptr<StatusHud> status_hud_;
     std::unique_ptr<AiAimCoordinator> ai_aim_;
-    HotkeyManager hotkeys_;
 
-    std::atomic_bool running_{true};
     mutable std::mutex control_mutex_;
     // Serializes AI switch transitions with status delivery. Recursive because
     // AiAimCoordinator may synchronously publish Loading/Off from setEnabled().
     mutable std::recursive_mutex ai_aim_status_mutex_;
     mutable std::mutex state_mutex_;
+    LatestRenderPublication routing_publication_;
+    LatestRenderPublication hud_publication_;
+    std::uint64_t recoil_observation_revision_ = 0;
     bool weapon_detection_enabled_ = false;
     bool display_enabled_ = false;
     bool special_display_active_ = false;
@@ -157,7 +155,7 @@ private:
     bool ai_aim_enabled_ = false;
     std::uint64_t ai_aim_session_revision_ = 0;
     std::string current_weapon_;
-    bool current_weapon_icon_visible_ = false;
+    std::atomic_int hip_aim_key_{0};
     bool left_pressed_ = false;
     bool middle_pressed_ = false;
     bool right_pressed_ = false;
@@ -179,10 +177,10 @@ private:
     bool hold_mortar_until_reacquired_ = false;
     std::atomic_uint64_t mortar_mount_session_{0};
     std::mutex mortar_mount_mutex_;
-    std::thread mortar_mount_worker_;
+    std::jthread mortar_mount_worker_;
     std::atomic_uint64_t mortar_auto_aim_hold_session_{0};
     std::mutex mortar_auto_aim_hold_mutex_;
-    std::thread mortar_auto_aim_hold_worker_;
+    std::jthread mortar_auto_aim_hold_worker_;
     std::jthread ai_state_worker_;
     AiAimRuntimeStatus ai_aim_status_{};
     std::string ai_aim_runtime_error_;
@@ -192,7 +190,7 @@ private:
     std::map<int, WeaponSlotInfo> equipment_;
     std::string current_stance_;
     std::unordered_map<std::string, bool> assistant_enabled_;
-    std::optional<std::pair<std::string, double>> pending_weapon_update_;
+    WeaponHandoff weapon_handoff_;
     std::atomic<ui::MainWindow*> main_window_{nullptr};
     const std::thread::id owner_thread_id_{std::this_thread::get_id()};
     ShutdownLifecycle runtime_shutdown_;

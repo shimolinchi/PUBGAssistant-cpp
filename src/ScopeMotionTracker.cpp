@@ -1,15 +1,12 @@
 #include "ScopeMotionTracker.hpp"
+#include <opencv2/imgproc.hpp>
+#include <algorithm>
+#include <cmath>
 
 namespace pubg {
 
-ScopeMotionTracker::ScopeMotionTracker(RegionManager& regions, std::string region_name, Json config)
-    : regions_(regions), region_name_(std::move(region_name)) {
-    black_threshold_ = config.value("black_threshold", black_threshold_);
-    min_bright_ratio_ = config.value("min_bright_ratio", min_bright_ratio_);
-    min_gradient_ = config.value("min_gradient", min_gradient_);
-    max_edge_jump_ = config.value("max_edge_jump", max_edge_jump_);
-    min_points_ = config.value("min_points", min_points_);
-}
+ScopeMotionTracker::ScopeMotionTracker(IRegionLayoutSource& regions, std::string region_name, ScopeTrackerSettings config)
+    : regions_(regions), region_name_(std::move(region_name)), config_(config) {}
 
 void ScopeMotionTracker::setRegionName(std::string region_name) {
     region_name_ = std::move(region_name);
@@ -18,32 +15,30 @@ void ScopeMotionTracker::setRegionName(std::string region_name) {
 
 void ScopeMotionTracker::reset() {
     last_edge_y_.reset();
-    last_confidence_ = 0.0;
+    last_layout_.reset();
 }
 
-std::tuple<double, double, bool> ScopeMotionTracker::detectMotion(ScreenCapture& capture) {
-    auto rect = regions_.getRealRegion(region_name_);
+std::tuple<double, double, bool> ScopeMotionTracker::detectMotion(IFrameCapture& capture) {
+    const auto layout = regions_.layoutSnapshot();
+    if (layout != last_layout_) { last_edge_y_.reset(); last_layout_ = layout; }
+    auto rect = layout->region(region_name_);
     if (!rect) return {0.0, 0.0, false};
     cv::Mat bgr = capture.grabBgr(*rect);
-    if (bgr.empty()) return {0.0, 0.0, false};
+    if (bgr.empty() || layout != regions_.layoutSnapshot()) { reset(); return {0.0, 0.0, false}; }
     auto [edge_y, confidence, found] = detectTopEdge(bgr, *rect);
     if (!found) {
-        last_confidence_ = 0.0;
         return {0.0, confidence, false};
     }
     if (!last_edge_y_) {
         last_edge_y_ = edge_y;
-        last_confidence_ = confidence;
         return {0.0, confidence, true};
     }
     const double dy = edge_y - *last_edge_y_;
-    if (std::abs(dy) > max_edge_jump_) {
+    if (std::abs(dy) > config_.max_edge_jump) {
         last_edge_y_ = edge_y;
-        last_confidence_ = 0.0;
         return {0.0, 0.0, false};
     }
     last_edge_y_ = edge_y;
-    last_confidence_ = confidence;
     return {dy, confidence, true};
 }
 
@@ -73,7 +68,7 @@ std::tuple<double, double, bool> ScopeMotionTracker::detectTopEdge(const cv::Mat
         cv::GaussianBlur(column, smooth, {1, 9}, 0.0);
         cv::Mat bright(h, 1, CV_32F);
         for (int y = 0; y < h; ++y) {
-            bright.at<float>(y, 0) = smooth.at<float>(y, 0) > static_cast<float>(black_threshold_) ? 1.0f : 0.0f;
+            bright.at<float>(y, 0) = smooth.at<float>(y, 0) > static_cast<float>(config_.black_threshold) ? 1.0f : 0.0f;
         }
         cv::Mat bright_ratio;
         cv::GaussianBlur(bright, bright_ratio, {1, 11}, 0.0);
@@ -82,7 +77,7 @@ std::tuple<double, double, bool> ScopeMotionTracker::detectTopEdge(const cv::Mat
         double candidate_grad = 0.0;
         for (int y = 0; y < h - 1; ++y) {
             const double grad = static_cast<double>(bright_ratio.at<float>(y + 1, 0) - bright_ratio.at<float>(y, 0));
-            if (grad >= min_gradient_ && bright_ratio.at<float>(y + 1, 0) >= min_bright_ratio_) {
+            if (grad >= config_.min_gradient && bright_ratio.at<float>(y + 1, 0) >= config_.min_bright_ratio) {
                 candidate = y;
                 candidate_grad = grad;
                 break;
@@ -99,7 +94,7 @@ std::tuple<double, double, bool> ScopeMotionTracker::detectTopEdge(const cv::Mat
         col_scores.push_back(candidate_grad);
     }
 
-    if (static_cast<int>(col_edges.size()) < min_points_) {
+    if (static_cast<int>(col_edges.size()) < config_.min_points) {
         return {0.0, 0.0, false};
     }
 
@@ -124,7 +119,7 @@ std::tuple<double, double, bool> ScopeMotionTracker::detectTopEdge(const cv::Mat
             inliers.push_back(p);
         }
     }
-    if (static_cast<int>(inliers.size()) < min_points_) {
+    if (static_cast<int>(inliers.size()) < config_.min_points) {
         return {0.0, 0.0, false};
     }
 

@@ -1,17 +1,14 @@
 #pragma once
 
-#include "Config.hpp"
+#include "Interpolator.hpp"
+#include <memory>
+#include <mutex>
+#include <optional>
 
 namespace pubg {
 
-// 一维线性插值工具。
-// Python 版里大量使用 np.interp 计算弹道曲线，C++ 版统一收敛到这里。
-class Interpolator {
-public:
-    // 在 xs/ys 曲线上按 x 做线性插值。
-    // xs 和 ys 长度不一致或为空时返回 fallback；x 超出范围时返回端点值。
-    static double sample(const std::vector<double>& xs, const std::vector<double>& ys, double x, double fallback = 0.0);
-};
+class Config;
+struct BallisticsData;
 
 // 特殊武器弹道/时间计算模块。
 // 对应 Python 版 rocket/vss/crossbow/throwables/mortar 各助手中的配置曲线读取和插值计算。
@@ -27,10 +24,12 @@ public:
     // VSS：根据距离返回弹道下坠比例。
     // 读取 vss_config.calib_dists 和 vss_config.calib_drops_ratio。
     double vssDropRatio(double distance) const;
+    [[nodiscard]] std::optional<double> vssDrop(double distance) const;
 
     // 十字弩：根据距离返回弹道下坠比例。
     // 读取 crossbow_config.calib_dists 和 crossbow_config.calib_drops_ratio。
     double crossbowDropRatio(double distance) const;
+    [[nodiscard]] std::optional<double> crossbowDrop(double distance) const;
 
     // 投掷物：根据距离返回抬高比例。
     // jump_throw=false 使用普通投掷曲线；true 使用跳投曲线。
@@ -45,7 +44,10 @@ public:
     double mortarTrueDistance(double horizontal_distance, double elevation_ratio) const;
 
 private:
+    std::shared_ptr<const BallisticsData> snapshot() const;
     Config& config_;
+    mutable std::mutex mutex_;
+    mutable std::shared_ptr<const BallisticsData> cached_;
 };
 
 } // namespace pubg

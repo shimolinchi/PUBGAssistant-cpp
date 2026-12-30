@@ -1,5 +1,5 @@
 #include "Config.hpp"
-#include "ScopeExit.hpp"
+#include "AtomicFile.hpp"
 
 #include <array>
 #include <fstream>
@@ -12,22 +12,33 @@ Config::Config(ResourcePaths paths) : paths_(std::move(paths)) {}
 
 bool Config::load() {
     std::unique_lock<std::shared_mutex> lock(mutex_);
-    if (!loadJsonFile(paths_.configFile(), data_)) {
+    revision_.fetch_add(1, std::memory_order_release);
+    if (!loadJsonFile(paths_.configFile(), data_) || !data_.is_object()) {
         data_ = Json::object();
         return false;
     }
-    mergeSplitConfig();
-    return true;
+    return mergeSplitConfig();
 }
 
 bool Config::loadRegionProfile(int width, int height) {
-    std::unique_lock<std::shared_mutex> lock(mutex_);
     const auto [normalized_w, normalized_h] = paths_.normalizeRegionResolution(width, height);
+    return loadSelectedRegionProfile(normalized_w, normalized_h);
+}
+
+bool Config::loadSelectedRegionProfile(int normalized_w, int normalized_h) {
+    if (normalized_w <= 0 || normalized_h <= 0) return false;
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    Json profile;
+    const auto path = paths_.selectedRegionConfigFile(normalized_w, normalized_h);
+    const bool loaded = loadOptionalJsonFile(path, profile) && profile.is_object();
+    std::error_code status_error;
+    const bool exists = std::filesystem::exists(path, status_error);
+    if (status_error || (exists && !loaded)) return false;
     active_region_w_ = normalized_w;
     active_region_h_ = normalized_h;
-
-    Json profile;
-    const bool loaded = loadOptionalJsonFile(paths_.regionConfigFile(normalized_w, normalized_h), profile) && profile.is_object();
+    region_profile_document_ = loaded ? profile : Json::object();
+    region_profile_exists_ = loaded;
+    revision_.fetch_add(1, std::memory_order_release);
     if (loaded) {
         data_["real_regions"] = profile.value("real_regions", Json::object());
         data_["real_scales"] = profile.value("real_scales", Json::object());
@@ -48,7 +59,7 @@ bool Config::loadRegionProfile(int width, int height) {
 
 bool Config::save() {
     std::shared_lock<std::shared_mutex> lock(mutex_);
-    std::filesystem::create_directories(paths_.configDir());
+    std::lock_guard disk_lock(persistence_mutex_);
     const bool ok_main = saveJsonFile(paths_.configFile(), baseConfigWithoutSplitSections());
     const bool ok_map = data_.contains("map_data")
         ? saveJsonFile(paths_.mapDataFile(), data_["map_data"])
@@ -57,18 +68,90 @@ bool Config::save() {
         ? saveJsonFile(paths_.recoilSettingsFile(), data_["recoil_settings"])
         : true;
     const bool ok_special = saveJsonFile(paths_.specialAssistantsFile(), specialAssistantsConfig());
-    const bool ok_region = hasActiveRegionProfile()
-        ? saveJsonFile(paths_.regionConfigFile(active_region_w_, active_region_h_), regionProfileConfig())
-        : true;
+    bool ok_region = true;
+    if (hasActiveRegionProfile()) {
+        Json profile = regionProfileConfig();
+        bool changed = false;
+        for (const auto* key : {"real_regions", "real_scales", "region_scaling_settings"})
+            changed = changed || profile[key] != region_profile_document_.value(key, Json::object());
+        if (changed) {
+            std::string error;
+            ok_region = regionProfileUnchangedOnDisk(region_profile_document_, region_profile_exists_, error) &&
+                saveJsonFile(paths_.selectedRegionConfigFile(active_region_w_, active_region_h_), profile);
+            if (ok_region) { region_profile_document_.swap(profile); region_profile_exists_ = true; }
+        }
+    }
     return ok_main && ok_map && ok_recoil && ok_special && ok_region;
 }
 
 bool Config::saveRegionProfile() const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
+    std::lock_guard disk_lock(persistence_mutex_);
     if (!hasActiveRegionProfile()) {
         return false;
     }
-    return saveJsonFile(paths_.regionConfigFile(active_region_w_, active_region_h_), regionProfileConfig());
+    Json profile = regionProfileConfig();
+    std::string error;
+    if (!regionProfileUnchangedOnDisk(region_profile_document_, region_profile_exists_, error)) return false;
+    if (!saveJsonFile(paths_.selectedRegionConfigFile(active_region_w_, active_region_h_), profile)) return false;
+    region_profile_document_.swap(profile);
+    region_profile_exists_ = true;
+    return true;
+}
+
+RegionProfileSnapshot Config::regionProfileSnapshot() const {
+    std::shared_lock lock(mutex_);
+    std::lock_guard disk_lock(persistence_mutex_);
+    return {regionProfileConfig(), region_profile_document_, revision(), region_profile_exists_};
+}
+
+bool Config::commitRegionProfile(const Json& document, const RegionProfileSnapshot& expected,
+                                 std::string& error) {
+    error.clear();
+    std::unique_lock lock(mutex_);
+    if (!hasActiveRegionProfile() || revision() != expected.revision) {
+        error = "Calibration changed; retry with the current layout";
+        return false;
+    }
+    try {
+        Json next = data_;
+        for (const auto* key : {"real_regions", "real_scales", "region_scaling_settings"}) {
+            if (!document.contains(key) || !document[key].is_object()) {
+                error = "Invalid calibration section";
+                return false;
+            }
+            next[key] = document[key];
+        }
+        Json next_document = document;
+        const auto path = paths_.selectedRegionConfigFile(active_region_w_, active_region_h_);
+        auto unchanged = [&] { return regionProfileUnchangedOnDisk(expected.persisted_document, expected.file_exists, error); };
+        if (!unchanged()) { error = "Calibration file changed outside this editor"; return false; }
+        detail::AtomicFile file(path);
+        if (!file.stage(document.dump(4), error)) return false;
+        if (!unchanged()) { error = "Calibration file changed outside this editor"; return false; }
+        if (!file.commit(expected.file_exists, error)) return false;
+        data_.swap(next);
+        region_profile_document_.swap(next_document);
+        region_profile_exists_ = true;
+        revision_.fetch_add(1, std::memory_order_release);
+        return true;
+    } catch (const std::exception& failure) {
+        error = failure.what();
+        return false;
+    }
+}
+
+bool Config::regionProfileUnchangedOnDisk(const Json& expected, bool existed, std::string& error) const {
+    std::error_code status;
+    const auto path = paths_.selectedRegionConfigFile(active_region_w_, active_region_h_);
+    const bool exists = std::filesystem::exists(path, status);
+    if (!status && exists == existed) {
+        if (!exists) return true;
+        Json current;
+        if (loadJsonFile(path, current) && current == expected) return true;
+    }
+    error = "Calibration file changed outside this editor";
+    return false;
 }
 
 bool Config::loadJsonFile(const std::filesystem::path& path, Json& out) const {
@@ -79,8 +162,8 @@ bool Config::loadJsonFile(const std::filesystem::path& path, Json& out) const {
         return false;
     }
     try {
-        in >> out;
-        return true;
+        out = Json::parse(in);
+        return !in.bad();
     } catch (const std::exception& e) {
         std::cerr << "[config] parse failed in " << path << ": " << e.what() << "\n";
         out = Json::object();
@@ -98,25 +181,36 @@ bool Config::loadOptionalJsonFile(const std::filesystem::path& path, Json& out) 
 }
 
 bool Config::saveJsonFile(const std::filesystem::path& path, const Json& data) const {
-    std::filesystem::create_directories(path.parent_path());
-    std::ofstream out(path);
-    if (!out) {
-        std::cerr << "[config] cannot write " << path << "\n";
-        return false;
+    try {
+        detail::AtomicFile file(path);
+        std::string error;
+        if (file.stage(data.dump(4), error) && file.commit(true, error)) return true;
+        std::cerr << "[config] cannot save " << path << ": " << error << "\n";
+    } catch (const std::exception& error) {
+        std::cerr << "[config] cannot save " << path << ": " << error.what() << "\n";
     }
-    out << data.dump(4);
-    return true;
+    return false;
 }
 
-void Config::mergeSplitConfig() {
+bool Config::mergeSplitConfig() {
     Json split;
-    if (loadOptionalJsonFile(paths_.mapDataFile(), split)) {
+    auto loadSection = [&](const std::filesystem::path& path) {
+        std::error_code error;
+        const bool exists = std::filesystem::exists(path, error);
+        split = Json{};
+        if (error) return false;
+        return !exists || (loadJsonFile(path, split) && split.is_object());
+    };
+    if (!loadSection(paths_.mapDataFile())) return false;
+    if (split.is_object()) {
         data_["map_data"] = std::move(split);
     }
-    if (loadOptionalJsonFile(paths_.recoilSettingsFile(), split)) {
+    if (!loadSection(paths_.recoilSettingsFile())) return false;
+    if (split.is_object()) {
         data_["recoil_settings"] = std::move(split);
     }
-    if (loadOptionalJsonFile(paths_.specialAssistantsFile(), split) && split.is_object()) {
+    if (!loadSection(paths_.specialAssistantsFile())) return false;
+    if (split.is_object()) {
         for (auto it = split.begin(); it != split.end(); ++it) {
             data_[it.key()] = it.value();
         }
@@ -131,6 +225,7 @@ void Config::mergeSplitConfig() {
             data_["ai_aim"] = Json{};
         }
     }
+    return true;
 }
 
 Json Config::baseConfigWithoutSplitSections() const {
@@ -159,7 +254,7 @@ Json Config::baseConfigWithoutSplitSections() const {
 }
 
 Json Config::regionProfileConfig() const {
-    Json out = Json::object();
+    Json out = region_profile_document_;
     out["resolution"] = Json{{"width", active_region_w_}, {"height", active_region_h_}};
     out["real_regions"] = data_.value("real_regions", Json::object());
     out["real_scales"] = data_.value("real_scales", Json::object());
@@ -348,65 +443,8 @@ bool Config::saveAiAimSettings(
             return false;
         }
         const auto path = paths_.aiAimSettingsFile();
-        std::filesystem::create_directories(path.parent_path());
-        static std::atomic_uint64_t next_temporary_id{0};
-        auto temporary = path;
-        temporary += ".tmp." + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()) + "." +
-            std::to_string(next_temporary_id.fetch_add(1, std::memory_order_relaxed));
-        bool temporary_created = false;
-        const ScopeExit cleanup([&]() noexcept {
-            if (temporary_created) {
-                std::error_code ignored;
-                std::filesystem::remove(temporary, ignored);
-            }
-        });
-
-#ifdef _WIN32
-        HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr,
-                                 CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) {
-            error = "Cannot create temporary AI settings: " +
-                std::system_category().message(static_cast<int>(GetLastError()));
-            return false;
-        }
-        temporary_created = true;
-        {
-            const ScopeExit close_file([&]() noexcept { CloseHandle(file); });
-            std::size_t written = 0;
-            while (written < serialized.size()) {
-                const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(
-                    serialized.size() - written, 1024 * 1024));
-                DWORD count = 0;
-                if (!WriteFile(file, serialized.data() + written, chunk, &count, nullptr) ||
-                    count == 0) {
-                    error = "Cannot write temporary AI settings";
-                    return false;
-                }
-                written += count;
-            }
-            if (!FlushFileBuffers(file)) {
-                error = "Cannot flush temporary AI settings";
-                return false;
-            }
-        }
-#else
-        {
-            std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-            if (!output) {
-                error = "Cannot create temporary AI settings";
-                return false;
-            }
-            temporary_created = true;
-            output << serialized;
-            output.flush();
-            output.close();
-            if (!output) {
-                error = "Cannot write temporary AI settings";
-                return false;
-            }
-        }
-#endif
+        detail::AtomicFile file(path);
+        if (!file.stage(serialized, error)) return false;
 
         // Recheck after staging the write as well; an external edit while the
         // temporary file was being written must not be silently replaced.
@@ -417,22 +455,9 @@ bool Config::saveAiAimSettings(
             error = "AI settings changed outside this editor; reopen the settings before saving";
             return false;
         }
-#ifdef _WIN32
-        // A baseline without a split file may create one, but must not replace
-        // a file another editor creates after the final optimistic check.
-        const DWORD move_flags = MOVEFILE_WRITE_THROUGH |
-            (expected.split_file_exists ? MOVEFILE_REPLACE_EXISTING : 0);
-        if (!MoveFileExW(temporary.c_str(), path.c_str(),
-                         move_flags)) {
-            error = "Cannot replace AI settings file: " +
-                std::system_category().message(static_cast<int>(GetLastError()));
-            return false;
-        }
-#else
-        std::filesystem::rename(temporary, path);
-#endif
-        temporary_created = false;
+        if (!file.commit(expected.split_file_exists, error)) return false;
         data_.swap(saved_data);
+        revision_.fetch_add(1, std::memory_order_release);
         return true;
     } catch (const std::exception& failure) {
         error = std::string("Cannot save AI settings: ") + failure.what();

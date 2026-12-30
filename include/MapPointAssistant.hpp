@@ -3,6 +3,7 @@
 #include "Config.hpp"
 #include "OverlayWindow.hpp"
 #include "RegionManager.hpp"
+#include "LatestRenderPublication.hpp"
 
 namespace pubg {
 
@@ -41,6 +42,7 @@ private:
         {"vehicles", true}, {"planes", true}, {"rooms", true}, {"other", true}
     };
     OverlayWindow overlay_;
+    LatestRenderPublication render_publication_;
 };
 
 } // namespace pubg

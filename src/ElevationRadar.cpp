@@ -1,17 +1,11 @@
 #include "ElevationRadar.hpp"
+#include <stdexcept>
 
 namespace pubg {
 
-ElevationRadar::ElevationRadar(Config& config, RegionManager& regions, int fps)
-    : config_(config), regions_(regions), fps_(fps), colors_(config.markerColors()) {
-    point_templates_ = TemplateMatcher::loadAlphaBinaryTemplates(config_.paths().templatePath("pnt/elevation"));
-    if (point_templates_.empty()) {
-        point_templates_ = TemplateMatcher::loadAlphaBinaryTemplates(config_.paths().templatePath("pnt"));
-    }
-    for (const auto& tpl : point_templates_) {
-        max_tpl_w_ = std::max(max_tpl_w_, tpl.cols);
-        max_tpl_h_ = std::max(max_tpl_h_, tpl.rows);
-    }
+ElevationRadar::ElevationRadar(Config& config, RegionManager& regions, int fps, FrameCaptureFactory capture_factory)
+    : config_(config), regions_(regions), fps_(fps), colors_(config.markerColors()), matcher_(loadMarkerMasks(config.paths().templatePath("pnt"), "elevation")) {
+    capture_factory_ = capture_factory ? std::move(capture_factory) : [] { return std::make_unique<ScreenCapture>(); };
     regions_.createOverlay(overlay_, L"PUBGAssistant Elevation", true);
 }
 
@@ -19,19 +13,12 @@ ElevationRadar::~ElevationRadar() {
     setEnabled(false);
 }
 
+void ElevationRadar::clearObservation() {
+    { std::lock_guard lock(mutex_); elevations_.clear(); published_layout_.reset(); }
+    overlay_.clear();
+}
 void ElevationRadar::setEnabled(bool enabled) {
-    if (enabled && !enabled_) {
-        stop_ = false;
-        enabled_ = true;
-        worker_ = std::thread(&ElevationRadar::run, this);
-    } else if (!enabled && enabled_) {
-        stop_ = true;
-        enabled_ = false;
-        if (worker_.joinable()) {
-            worker_.join();
-        }
-        overlay_.clear();
-    }
+    worker_.setEnabled(enabled, [this] { run(); }, [this] { clearObservation(); });
 }
 
 void ElevationRadar::setDisplay(bool display) {
@@ -42,79 +29,46 @@ void ElevationRadar::setDisplay(bool display) {
 void ElevationRadar::setMarkerColors(std::vector<MarkerColor> colors) {
     std::lock_guard lock(mutex_);
     colors_ = std::move(colors);
+    ++colors_revision_; elevations_.clear(); published_layout_.reset();
 }
 
 ElevationMap ElevationRadar::measuredElevations() const {
-    std::lock_guard lock(mutex_);
-    return elevations_;
+    std::shared_ptr<const RegionLayout> layout;
+    ElevationMap result;
+    { std::lock_guard lock(mutex_); layout = published_layout_; result = elevations_; }
+    return layout == regions_.layoutSnapshot() ? result : ElevationMap{};
 }
 
 ElevationRadar::Match ElevationRadar::matchMarkerInMask(const cv::Mat& mask) const {
-    if (point_templates_.empty() || cv::countNonZero(mask) == 0) {
-        return {};
-    }
-    cv::Mat search;
-    cv::dilate(mask, search, kernel_, {-1, -1}, 1);
-    std::vector<std::vector<cv::Point>> contours;
-    cv::findContours(search, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-
     Match best;
-    for (const auto& contour : contours) {
-        const cv::Rect bound = cv::boundingRect(contour);
-        if (bound.area() < 4) {
-            continue;
-        }
-        const int x1 = std::max(0, bound.x - max_tpl_w_);
-        const int y1 = std::max(0, bound.y - max_tpl_h_);
-        const int x2 = std::min(mask.cols, bound.x + bound.width + max_tpl_w_);
-        const int y2 = std::min(mask.rows, bound.y + bound.height + max_tpl_h_);
-        const cv::Mat roi = mask(cv::Rect(x1, y1, x2 - x1, y2 - y1));
-
-        for (const auto& tpl : point_templates_) {
-            if (tpl.empty() || roi.rows < tpl.rows || roi.cols < tpl.cols) {
-                continue;
-            }
-            cv::Mat res;
-            cv::matchTemplate(roi, tpl, res, cv::TM_CCOEFF_NORMED);
-            double max_val = 0.0;
-            cv::Point max_loc;
-            cv::minMaxLoc(res, nullptr, &max_val, nullptr, &max_loc);
-            if (std::isfinite(max_val) && max_val >= 0.55 && max_val > best.score) {
-                best.score = max_val;
-                best.left = x1 + max_loc.x;
-                best.top = y1 + max_loc.y;
-                best.right = best.left + tpl.cols;
-                best.bottom = best.top + tpl.rows;
-                best.y = best.bottom;
-            }
-        }
-    }
+    for (const auto& match : matcher_.match(mask, 0.55, MarkerSearch::Elevation)) if (match.score > best.score)
+        best = {match.y(), static_cast<double>(match.left), static_cast<double>(match.top),
+                static_cast<double>(match.left + match.width), static_cast<double>(match.top + match.height), match.score};
     return best;
 }
 
 void ElevationRadar::run() {
-    ScreenCapture capture;
-    while (!stop_) {
+    std::unique_ptr<IFrameCapture> capture;
+    while (!worker_.stopRequested()) {
         const double start = nowSeconds();
-        auto rect = regions_.getRealRegion("elevation_region");
-        if (!rect) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            continue;
-        }
-        cv::Mat bgr = capture.grabBgr(*rect);
-        if (bgr.empty()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            continue;
-        }
+        worker_.guardedStep([&] {
+        const auto layout = regions_.layoutSnapshot();
+        const auto rect = layout->region("elevation_region");
+        if (!rect) { clearObservation(); return; }
+        if (!capture) capture = capture_factory_();
+        if (!capture) throw std::runtime_error("Elevation capture factory returned null");
+        cv::Mat bgr = capture->grabBgr(*rect);
+        if (bgr.empty()) throw std::runtime_error("Elevation capture unavailable");
         cv::Mat hsv;
         cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
 
         ElevationMap next;
         std::vector<OverlayCommand> cmds;
+        std::uint64_t colors_revision;
         std::vector<MarkerColor> colors;
         {
             std::lock_guard lock(mutex_);
-            colors = colors_;
+            colors = colors_; colors_revision = colors_revision_;
         }
         for (const auto& c : colors) {
             cv::Mat mask;
@@ -126,10 +80,10 @@ void ElevationRadar::run() {
                 next[c.name] = ratio;
                 if (display_) {
                     constexpr double padding = 2.0;
-                    const double x1 = rect->left + match.left - padding;
-                    const double y1 = rect->top + match.top - padding;
-                    const double x2 = rect->left + match.right + padding;
-                    const double y2 = rect->top + match.bottom + padding;
+                    const double x1 = rect->left - regions_.screenLeft() + match.left - padding;
+                    const double y1 = rect->top - regions_.screenTop() + match.top - padding;
+                    const double x2 = rect->left - regions_.screenLeft() + match.right + padding;
+                    const double y2 = rect->top - regions_.screenTop() + match.bottom + padding;
                     const auto color = hexToBgr(c.hex);
                     cmds.push_back({OverlayCommand::Type::Rect, x1, y1, x2, y2, 0, "", color, 0, 18, 70});
                     cmds.push_back({OverlayCommand::Type::Rect, x1, y1, x2, y2, 0, "", color, 2, 18, 220});
@@ -140,12 +94,15 @@ void ElevationRadar::run() {
         }
         {
             std::lock_guard lock(mutex_);
+            if (colors_revision != colors_revision_ || layout != regions_.layoutSnapshot()) return;
+            published_layout_ = layout;
             elevations_ = next;
         }
         if (display_) {
             overlay_.setCommands(std::move(cmds));
         }
         overlay_.pumpMessages();
+        }, [&] { capture.reset(); clearObservation(); });
         std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)));
     }
 }

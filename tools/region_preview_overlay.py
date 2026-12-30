@@ -45,7 +45,7 @@ REGION_NAMES = {
     "stance_region": "姿势区域",
     "weapon1_muzzle_region": "武器1枪口",
     "weapon2_muzzle_region": "武器2枪口",
-    "": "四倍镜内边",
+    "scope_top_edge_4x_region": "四倍镜内边",
     "weapon1_grip_region": "武器1握把",
     "weapon2_grip_region": "武器2握把",
     "scope_top_edge_6x_region": "六倍镜内边",
@@ -124,7 +124,7 @@ def load_regions() -> dict[str, dict[str, int]]:
             top = int(round(float(value["top"])))
             width = int(round(float(value["width"])))
             height = int(round(float(value["height"])))
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
         if width > 0 and height > 0:
             regions[key] = {"left": left, "top": top, "width": width, "height": height}
