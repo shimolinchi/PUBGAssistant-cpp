@@ -29,9 +29,10 @@ private:
     void releaseSurface() const noexcept;
     mutable HDC mem_dc_ = nullptr;
     mutable HBITMAP bitmap_ = nullptr;
+    mutable HGDIOBJ previous_bitmap_ = nullptr;
+    mutable void* dib_bits_ = nullptr;
     mutable int cached_width_ = 0;
     mutable int cached_height_ = 0;
-    mutable cv::Mat bgra_;
 #endif
 };
 

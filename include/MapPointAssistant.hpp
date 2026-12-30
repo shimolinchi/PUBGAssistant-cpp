@@ -29,6 +29,12 @@ public:
     void render();
 
 private:
+    struct CachedCategory {
+        std::string group;
+        std::string key;
+        std::vector<std::pair<double, double>> points;
+    };
+
     // 将 config.json 中的分类 key 映射到 UI 上的四组按钮。
     [[nodiscard]] std::vector<std::string> categoryKeysForGroup(const std::string& group) const;
 
@@ -41,6 +47,11 @@ private:
     std::unordered_map<std::string, bool> groups_{
         {"vehicles", true}, {"planes", true}, {"rooms", true}, {"other", true}
     };
+    bool cache_valid_ = false;
+    std::uint64_t cached_config_revision_ = 0;
+    std::string cached_map_name_;
+    bool cached_has_map_ = false;
+    std::vector<CachedCategory> cached_categories_;
     OverlayWindow overlay_;
     LatestRenderPublication render_publication_;
 };

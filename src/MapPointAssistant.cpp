@@ -40,27 +40,37 @@ void MapPointAssistant::setEnabled(bool enabled) {
 }
 
 void MapPointAssistant::setMap(const std::string& map_name) {
+    bool should_render = false;
     {
         std::lock_guard lock(mutex_);
+        if (current_map_ == map_name) return;
         current_map_ = map_name;
+        should_render = enabled_;
     }
-    render();
+    if (should_render) render();
 }
 
 void MapPointAssistant::setMarkerSize(const std::string& size) {
+    bool should_render = false;
     {
         std::lock_guard lock(mutex_);
+        if (marker_size_ == size) return;
         marker_size_ = size;
+        should_render = enabled_;
     }
-    render();
+    if (should_render) render();
 }
 
 void MapPointAssistant::setCategoryEnabled(const std::string& group_key, bool enabled) {
+    bool should_render = false;
     {
         std::lock_guard lock(mutex_);
+        auto it = groups_.find(group_key);
+        if (it != groups_.end() && it->second == enabled) return;
         groups_[group_key] = enabled;
+        should_render = enabled_;
     }
-    render();
+    if (should_render) render();
 }
 
 std::vector<std::string> MapPointAssistant::categoryKeysForGroup(const std::string& group) const {
@@ -101,65 +111,102 @@ void MapPointAssistant::render() {
         local_rect.top -= regions_.screenTop();
         const int radius = marker_size == "small" ? 2 : (marker_size == "large" ? 4 : 3);
         const int line_width = marker_size == "large" ? 3 : 1;
-        std::vector<OverlayCommand> cmds;
-        std::vector<std::pair<std::string, cv::Scalar>> legend;
+        const std::uint64_t config_rev = config_.revision();
+        std::vector<CachedCategory> categories;
         bool has_map_object = false;
-        config_.read([&](const Json& root) {
-            if (!root.contains("map_data") || !root["map_data"].is_object()) {
-                return;
+        bool cache_hit = false;
+        {
+            std::lock_guard lock(mutex_);
+            if (cache_valid_ && cached_config_revision_ == config_rev && cached_map_name_ == current_map) {
+                has_map_object = cached_has_map_;
+                categories = cached_categories_;
+                cache_hit = true;
             }
-            const auto& maps = root["map_data"];
-            const Json* data_ptr = nullptr;
-            if (maps.contains(current_map)) {
-                data_ptr = &maps[current_map];
-            } else {
-                std::string normalized = current_map;
-                const auto paren = normalized.find('(');
-                if (paren != std::string::npos && paren > 0 && normalized[paren - 1] != ' ') {
-                    normalized.insert(paren, " ");
+        }
+        if (!cache_hit) {
+            bool parsed_has_map = false;
+            std::vector<CachedCategory> parsed_categories;
+            config_.read([&](const Json& root) {
+                const auto map_it = root.find("map_data");
+                if (map_it == root.end() || !map_it->is_object()) {
+                    return;
                 }
-                if (maps.contains(normalized)) {
-                    data_ptr = &maps[normalized];
-                }
-            }
-            if (!data_ptr || !data_ptr->is_object()) {
-                return;
-            }
-            has_map_object = true;
-            const Json& data = *data_ptr;
-            static constexpr std::array<const char*, 4> group_order{"vehicles", "planes", "rooms", "other"};
-            for (const char* group_name : group_order) {
-                const std::string group(group_name);
-                const auto enabled_it = groups.find(group);
-                if (enabled_it == groups.end() || !enabled_it->second) {
-                    continue;
-                }
-                for (const auto& key : categoryKeysForGroup(group)) {
-                    const auto cat_it = data.find(key);
-                    if (cat_it == data.end() || !cat_it->is_array()) {
-                        continue;
+                const auto& maps = *map_it;
+                const Json* data_ptr = nullptr;
+                if (auto found = maps.find(current_map); found != maps.end()) {
+                    data_ptr = &*found;
+                } else {
+                    std::string normalized = current_map;
+                    const auto paren = normalized.find('(');
+                    if (paren != std::string::npos && paren > 0 && normalized[paren - 1] != ' ') {
+                        normalized.insert(paren, " ");
                     }
-                    const auto style = styleForCategory(key);
-                    bool has_any = false;
-                    for (const auto& pt : *cat_it) {
-                        if (!pt.is_array() || pt.size() < 2 || !pt[0].is_number() || !pt[1].is_number()) {
+                    if (auto norm_found = maps.find(normalized); norm_found != maps.end()) {
+                        data_ptr = &*norm_found;
+                    }
+                }
+                if (!data_ptr || !data_ptr->is_object()) {
+                    return;
+                }
+                parsed_has_map = true;
+                const Json& data = *data_ptr;
+                static constexpr std::array<const char*, 4> group_order{"vehicles", "planes", "rooms", "other"};
+                for (const char* group_name : group_order) {
+                    const std::string group(group_name);
+                    for (const auto& key : categoryKeysForGroup(group)) {
+                        const auto cat_it = data.find(key);
+                        if (cat_it == data.end() || !cat_it->is_array()) {
                             continue;
                         }
-                        const auto point = mapNormalizedPoint(pt[0].get<double>(), pt[1].get<double>(), local_rect);
-                        if (!point) continue;
-                        cmds.push_back({OverlayCommand::Type::Circle, point->first, point->second, 0, 0,
-                                        static_cast<double>(radius), "", style.color, line_width});
-                        has_any = true;
-                    }
-                    if (has_any) {
-                        legend.emplace_back(style.name, style.color);
+                        CachedCategory entry{group, key, {}};
+                        entry.points.reserve(cat_it->size());
+                        for (const auto& pt : *cat_it) {
+                            if (!pt.is_array() || pt.size() < 2 || !pt[0].is_number() || !pt[1].is_number()) {
+                                continue;
+                            }
+                            entry.points.emplace_back(pt[0].get<double>(), pt[1].get<double>());
+                        }
+                        if (!entry.points.empty()) {
+                            parsed_categories.push_back(std::move(entry));
+                        }
                     }
                 }
+            });
+            {
+                std::lock_guard lock(mutex_);
+                cache_valid_ = true;
+                cached_config_revision_ = config_rev;
+                cached_map_name_ = current_map;
+                cached_has_map_ = parsed_has_map;
+                cached_categories_ = parsed_categories;
             }
-        });
+            has_map_object = parsed_has_map;
+            categories = std::move(parsed_categories);
+        }
         if (!has_map_object) {
             clear();
             return;
+        }
+
+        std::vector<OverlayCommand> cmds;
+        std::vector<std::pair<std::string, cv::Scalar>> legend;
+        for (const auto& cat : categories) {
+            const auto enabled_it = groups.find(cat.group);
+            if (enabled_it == groups.end() || !enabled_it->second) {
+                continue;
+            }
+            const auto style = styleForCategory(cat.key);
+            bool has_any = false;
+            for (const auto& [nx, ny] : cat.points) {
+                const auto point = mapNormalizedPoint(nx, ny, local_rect);
+                if (!point) continue;
+                cmds.push_back({OverlayCommand::Type::Circle, point->first, point->second, 0, 0,
+                                static_cast<double>(radius), "", style.color, line_width});
+                has_any = true;
+            }
+            if (has_any) {
+                legend.emplace_back(style.name, style.color);
+            }
         }
 
         double legend_y = 42.0;

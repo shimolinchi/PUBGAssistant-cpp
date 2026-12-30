@@ -65,10 +65,10 @@ std::tuple<double, double, bool> ScopeMotionTracker::detectTopEdge(const cv::Mat
     mask_.convertTo(bright_, CV_32F, 1.0 / 255.0);
     cv::GaussianBlur(bright_, bright_ratio_, {1, 11}, 0.0);
 
-    std::vector<cv::Point2d> col_edges;
-    std::vector<double> col_scores;
-    col_edges.reserve(static_cast<size_t>(w));
-    col_scores.reserve(static_cast<size_t>(w));
+    col_edges_.clear();
+    col_scores_.clear();
+    col_edges_.reserve(static_cast<size_t>(w));
+    col_scores_.reserve(static_cast<size_t>(w));
 
     for (int x = 0; x < w; ++x) {
         int candidate = -1;
@@ -90,90 +90,91 @@ std::tuple<double, double, bool> ScopeMotionTracker::detectTopEdge(const cv::Mat
         if (y < 2 || y > h - 3) {
             continue;
         }
-        col_edges.emplace_back(static_cast<double>(x), static_cast<double>(y));
-        col_scores.push_back(candidate_grad);
+        col_edges_.emplace_back(static_cast<double>(x), static_cast<double>(y));
+        col_scores_.push_back(candidate_grad);
     }
 
-    if (static_cast<int>(col_edges.size()) < config_.min_points) {
+    if (static_cast<int>(col_edges_.size()) < config_.min_points) {
         return {0.0, 0.0, false};
     }
 
-    std::vector<double> ys;
-    ys.reserve(col_edges.size());
-    for (const auto& p : col_edges) {
-        ys.push_back(p.y);
+    ys_.clear();
+    ys_.reserve(col_edges_.size());
+    for (const auto& p : col_edges_) {
+        ys_.push_back(p.y);
     }
-    const double median_y = median(ys);
-    std::vector<double> abs_deviation;
-    abs_deviation.reserve(ys.size());
-    for (double y : ys) {
-        abs_deviation.push_back(std::abs(y - median_y));
+    const double median_y = medianInPlace(ys_);
+    abs_deviation_.clear();
+    abs_deviation_.reserve(ys_.size());
+    for (double y : ys_) {
+        abs_deviation_.push_back(std::abs(y - median_y));
     }
-    const double mad = std::max(1.0, median(abs_deviation));
+    const double mad = std::max(1.0, medianInPlace(abs_deviation_));
     const double keep_threshold = std::max(6.0, 3.5 * mad);
 
-    std::vector<cv::Point2d> inliers;
-    inliers.reserve(col_edges.size());
+    inliers_.clear();
+    inliers_.reserve(col_edges_.size());
     double inlier_score_sum = 0.0;
-    for (size_t i = 0; i < col_edges.size(); ++i) {
-        const auto& p = col_edges[i];
+    for (size_t i = 0; i < col_edges_.size(); ++i) {
+        const auto& p = col_edges_[i];
         if (std::abs(p.y - median_y) <= keep_threshold) {
-            inliers.push_back(p);
-            inlier_score_sum += col_scores[i];
+            inliers_.push_back(p);
+            inlier_score_sum += col_scores_[i];
         }
     }
-    if (static_cast<int>(inliers.size()) < config_.min_points) {
+    if (static_cast<int>(inliers_.size()) < config_.min_points) {
         return {0.0, 0.0, false};
     }
 
     double edge_y_local = 0.0;
-    double min_x = inliers.front().x;
-    double max_x = inliers.front().x;
-    for (const auto& p : inliers) {
+    double min_x = inliers_.front().x;
+    double max_x = inliers_.front().x;
+    for (const auto& p : inliers_) {
         min_x = std::min(min_x, p.x);
         max_x = std::max(max_x, p.x);
     }
     const double center_x = (static_cast<double>(w) - 1.0) / 2.0;
 
-    if (inliers.size() >= 12 && max_x - min_x >= 6.0 && min_x <= center_x && center_x <= max_x) {
-        cv::Mat a(static_cast<int>(inliers.size()), 3, CV_64F);
-        cv::Mat b(static_cast<int>(inliers.size()), 1, CV_64F);
-        for (int i = 0; i < static_cast<int>(inliers.size()); ++i) {
-            const double x = inliers[static_cast<size_t>(i)].x;
-            a.at<double>(i, 0) = x * x;
-            a.at<double>(i, 1) = x;
-            a.at<double>(i, 2) = 1.0;
-            b.at<double>(i, 0) = inliers[static_cast<size_t>(i)].y;
+    if (inliers_.size() >= 12 && max_x - min_x >= 6.0 && min_x <= center_x && center_x <= max_x) {
+        const int n = static_cast<int>(inliers_.size());
+        qr_a_.create(n, 3, CV_64F);
+        qr_b_.create(n, 1, CV_64F);
+        for (int i = 0; i < n; ++i) {
+            const double x = inliers_[static_cast<size_t>(i)].x;
+            double* a_row = qr_a_.ptr<double>(i);
+            a_row[0] = x * x;
+            a_row[1] = x;
+            a_row[2] = 1.0;
+            qr_b_.ptr<double>(i)[0] = inliers_[static_cast<size_t>(i)].y;
         }
-        cv::Mat coeff;
-        if (cv::solve(a, b, coeff, cv::DECOMP_QR)) {
-            edge_y_local = coeff.at<double>(0, 0) * center_x * center_x +
-                coeff.at<double>(1, 0) * center_x +
-                coeff.at<double>(2, 0);
+        if (cv::solve(qr_a_, qr_b_, qr_coeff_, cv::DECOMP_QR)) {
+            edge_y_local = qr_coeff_.at<double>(0, 0) * center_x * center_x +
+                qr_coeff_.at<double>(1, 0) * center_x +
+                qr_coeff_.at<double>(2, 0);
         } else {
-            std::vector<double> inlier_ys;
-            inlier_ys.reserve(inliers.size());
-            for (const auto& p : inliers) inlier_ys.push_back(p.y);
-            edge_y_local = median(inlier_ys);
+            inlier_ys_.clear();
+            inlier_ys_.reserve(inliers_.size());
+            for (const auto& p : inliers_) inlier_ys_.push_back(p.y);
+            edge_y_local = medianInPlace(inlier_ys_);
         }
     } else {
-        std::vector<double> inlier_ys;
-        inlier_ys.reserve(inliers.size());
-        for (const auto& p : inliers) inlier_ys.push_back(p.y);
-        edge_y_local = median(inlier_ys);
+        inlier_ys_.clear();
+        inlier_ys_.reserve(inliers_.size());
+        for (const auto& p : inliers_) inlier_ys_.push_back(p.y);
+        edge_y_local = medianInPlace(inlier_ys_);
     }
 
     if (!std::isfinite(edge_y_local) || edge_y_local < 0.0 || edge_y_local >= static_cast<double>(h)) {
         return {0.0, 0.0, false};
     }
 
-    const double inlier_ratio = static_cast<double>(inliers.size()) / std::max(1, w);
-    const double score = inliers.empty() ? 0.0 : inlier_score_sum / static_cast<double>(inliers.size());
+    const double inlier_ratio = static_cast<double>(inliers_.size()) / std::max(1, w);
+    const double score = inliers_.empty() ? 0.0 : inlier_score_sum / static_cast<double>(inliers_.size());
     const double confidence = std::clamp(inlier_ratio * 1.5 + score, 0.0, 1.0);
     return {static_cast<double>(rect.top) + edge_y_local, confidence, confidence >= 0.25};
 }
 
-double ScopeMotionTracker::median(std::vector<double> values) {
+double ScopeMotionTracker::medianInPlace(std::vector<double>& values) {
     if (values.empty()) {
         return 0.0;
     }

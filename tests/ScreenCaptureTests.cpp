@@ -73,6 +73,11 @@ int main() {
                 image.at<cv::Vec3b>(20, 48) == cv::Vec3b(0, 255, 0) &&
                 image.at<cv::Vec3b>(20, 80) == cv::Vec3b(255, 0, 0),
             "native capture colors/coordinates are wrong or interactive desktop is unavailable");
+        // Sub-ROI capture on a larger cached DIB must return exact dimensions & colors without reallocating GDI handles.
+        const auto sub_image = capture.grabBgr({x + 32, y + 8, 32, 24});
+        require(!sub_image.empty() && sub_image.cols == 32 && sub_image.rows == 24 &&
+                sub_image.at<cv::Vec3b>(12, 16) == cv::Vec3b(0, 255, 0),
+            "sub-ROI capture from monotonic DIB returned wrong dimensions or color");
         const DWORD before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
         std::vector<double> milliseconds;
         for (int i = 0; i < 200; ++i) {

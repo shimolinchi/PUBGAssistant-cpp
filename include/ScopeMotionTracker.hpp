@@ -3,7 +3,9 @@
 #include "RegionLayout.hpp"
 #include "FrameCapture.hpp"
 #include "RecoilModel.hpp"
+#include <opencv2/core/types.hpp>
 #include <tuple>
+#include <vector>
 
 namespace pubg {
 
@@ -22,7 +24,7 @@ public:
 
 private:
     std::tuple<double, double, bool> detectTopEdge(const cv::Mat& frame, const Rect& rect) const;
-    static double median(std::vector<double> values);
+    static double medianInPlace(std::vector<double>& values);
 
     IRegionLayoutSource& regions_;
     std::string region_name_;
@@ -36,6 +38,15 @@ private:
     mutable cv::Mat mask_;
     mutable cv::Mat bright_;
     mutable cv::Mat bright_ratio_;
+    mutable cv::Mat qr_a_;
+    mutable cv::Mat qr_b_;
+    mutable cv::Mat qr_coeff_;
+    mutable std::vector<cv::Point2d> col_edges_;
+    mutable std::vector<double> col_scores_;
+    mutable std::vector<double> ys_;
+    mutable std::vector<double> abs_deviation_;
+    mutable std::vector<cv::Point2d> inliers_;
+    mutable std::vector<double> inlier_ys_;
 };
 
 } // namespace pubg

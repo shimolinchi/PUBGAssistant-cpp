@@ -1,6 +1,7 @@
 #include "ScreenCapture.hpp"
 #include "ScopeExit.hpp"
 
+#include <algorithm>
 #include <opencv2/imgproc.hpp>
 
 namespace pubg {
@@ -15,6 +16,10 @@ ScreenCapture::~ScreenCapture() {
 
 #ifdef _WIN32
 void ScreenCapture::releaseSurface() const noexcept {
+    if (mem_dc_ && previous_bitmap_) {
+        SelectObject(mem_dc_, previous_bitmap_);
+        previous_bitmap_ = nullptr;
+    }
     if (bitmap_) {
         DeleteObject(bitmap_);
         bitmap_ = nullptr;
@@ -23,6 +28,7 @@ void ScreenCapture::releaseSurface() const noexcept {
         DeleteDC(mem_dc_);
         mem_dc_ = nullptr;
     }
+    dib_bits_ = nullptr;
     cached_width_ = 0;
     cached_height_ = 0;
 }
@@ -45,58 +51,55 @@ cv::Mat ScreenCapture::grabBgr(const Rect& rect) const {
             return {};
         }
     }
-    if (!bitmap_ || cached_width_ != rect.width || cached_height_ != rect.height) {
+    if (!bitmap_ || !dib_bits_ || cached_width_ < rect.width || cached_height_ < rect.height) {
+        const int alloc_w = std::max(cached_width_, rect.width);
+        const int alloc_h = std::max(cached_height_, rect.height);
+        if (mem_dc_ && previous_bitmap_) {
+            SelectObject(mem_dc_, previous_bitmap_);
+            previous_bitmap_ = nullptr;
+        }
         if (bitmap_) {
             DeleteObject(bitmap_);
             bitmap_ = nullptr;
         }
+        dib_bits_ = nullptr;
         cached_width_ = 0;
         cached_height_ = 0;
-        bitmap_ = CreateCompatibleBitmap(screen_dc, rect.width, rect.height);
-        if (!bitmap_) {
+
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = alloc_w;
+        bi.bmiHeader.biHeight = -alloc_h; // top-down DIB
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+
+        void* bits = nullptr;
+        bitmap_ = CreateDIBSection(screen_dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bitmap_ || !bits) {
+            releaseSurface();
             return {};
         }
-        cached_width_ = rect.width;
-        cached_height_ = rect.height;
+        HGDIOBJ prev = SelectObject(mem_dc_, bitmap_);
+        if (!prev || prev == HGDI_ERROR) {
+            releaseSurface();
+            return {};
+        }
+        previous_bitmap_ = prev;
+        dib_bits_ = bits;
+        cached_width_ = alloc_w;
+        cached_height_ = alloc_h;
     }
-
-    HGDIOBJ old = SelectObject(mem_dc_, bitmap_);
-    if (!old || old == HGDI_ERROR) {
-        releaseSurface();
-        return {};
-    }
-    ScopeExit restore_bitmap([&]() noexcept { SelectObject(mem_dc_, old); });
 
     if (!BitBlt(mem_dc_, 0, 0, rect.width, rect.height, screen_dc, rect.left, rect.top, SRCCOPY)) {
         return {};
     }
+    GdiFlush();
 
-    // GetDIBits requires the source bitmap not to be selected into a DC.
-    const HGDIOBJ restored = SelectObject(mem_dc_, old);
-    if (!restored || restored == HGDI_ERROR) {
-        restore_bitmap.dismiss();
-        releaseSurface();
-        return {};
-    }
-    restore_bitmap.dismiss();
-
-    BITMAPINFO bi{};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = rect.width;
-    bi.bmiHeader.biHeight = -rect.height;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-
-    bgra_.create(rect.height, rect.width, CV_8UC4);
-    const int rows = GetDIBits(mem_dc_, bitmap_, 0, rect.height, bgra_.data, &bi, DIB_RGB_COLORS);
-
-    if (rows != rect.height) {
-        return {};
-    }
-
+    const cv::Mat bgra_surface(cached_height_, cached_width_, CV_8UC4, dib_bits_);
+    const cv::Mat bgra_roi = bgra_surface(cv::Rect(0, 0, rect.width, rect.height));
     cv::Mat bgr;
-    cv::cvtColor(bgra_, bgr, cv::COLOR_BGRA2BGR);
+    cv::cvtColor(bgra_roi, bgr, cv::COLOR_BGRA2BGR);
     return bgr;
 #else
     (void)rect;
