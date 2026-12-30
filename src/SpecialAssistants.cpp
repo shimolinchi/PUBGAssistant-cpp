@@ -119,8 +119,9 @@ void SpecialAssistants::drawRocket(const DistanceMap& dists, const std::unordere
     const int width = regions_.screenWidth(), height = regions_.screenHeight();
     const double cx = width / 2., cy = height / 2.;
     cmds.push_back({OverlayCommand::Type::Line, cx, cy, cx, height * .9, 0, "", hexToBgr("#FFFFFF"), 1, 18, 255});
-    const double font = assistTextSize(config_, 18);
-    const int alpha = assistTextAlpha(config_);
+    const auto style = readAssistDisplayStyle(config_, 18);
+    const double font = style.text_size;
+    const int alpha = style.text_alpha;
     for (const auto& [color, distance] : dists) {
         const auto mark = rocketRulerMark(width, height, distance, ballistics_.rocketRatio(distance));
         if (!mark)
@@ -147,8 +148,9 @@ void SpecialAssistants::drawScopedRuler(ScopedWeapon weapon, CrosshairTracker& t
         cmds.push_back({OverlayCommand::Type::Line, cx - 7, cy - 7, cx + 7, cy + 7, 0, "", black, 2});
         cmds.push_back({OverlayCommand::Type::Line, cx - 7, cy + 7, cx + 7, cy - 7, 0, "", black, 2});
     }
-    const double font = assistTextSize(config_, 16);
-    const int alpha = assistTextAlpha(config_);
+    const auto style = readAssistDisplayStyle(config_, 16);
+    const double font = style.text_size;
+    const int alpha = style.text_alpha;
     const double length = crossbow ? 28 : 22;
     for (const auto& [color, distance] : dists) {
         const auto mark =
@@ -181,24 +183,24 @@ void SpecialAssistants::drawCenterNotice(const std::string& text, const std::str
 void SpecialAssistants::drawMortar(const DistanceMap& dists, const ElevationMap& elevs,
                                    const std::unordered_map<std::string, std::string>& hex,
                                    std::vector<OverlayCommand>& cmds) {
-    const auto layout = assistHudLayout(regions_, displayValue(config_, "distance_panel_scale", 1.0));
-    drawDistancePanelRow(dists, elevs, hex, cmds, layout.mortar_y, true);
+    drawDistancePanelRow(dists, elevs, hex, cmds, 0.0, true);
 }
 
 void SpecialAssistants::drawLargeMapDistances(const DistanceMap& dists, const ElevationMap& elevs,
                                               const std::unordered_map<std::string, std::string>& hex,
                                               std::vector<OverlayCommand>& cmds) {
-    const auto layout = assistHudLayout(regions_, displayValue(config_, "distance_panel_scale", 1.0));
-    drawDistancePanelRow(dists, elevs, hex, cmds, layout.large_y, true);
+    drawDistancePanelRow(dists, elevs, hex, cmds, 1.0, true);
 }
 
 void SpecialAssistants::drawDistancePanelRow(const DistanceMap& dists, const ElevationMap& elevs,
                                              const std::unordered_map<std::string, std::string>& hex,
-                                             std::vector<OverlayCommand>& cmds, double y, bool apply_elevation) const {
-    const auto layout = assistHudLayout(regions_, displayValue(config_, "distance_panel_scale", 1.0));
+                                             std::vector<OverlayCommand>& cmds, double row_selector, bool apply_elevation) const {
+    const auto style = readAssistDisplayStyle(config_, 14);
+    const auto layout = assistHudLayout(regions_, style.panel_scale);
+    const double y = row_selector > 0.5 ? layout.large_y : layout.mortar_y;
     static constexpr std::array<const char*, 4> color_order{"Yellow", "Orange", "Blue", "Green"};
-    const int active_font_size = assistTextSize(config_, 14);
-    const int active_text_alpha = assistTextAlpha(config_);
+    const int active_font_size = style.text_size;
+    const int active_text_alpha = style.text_alpha;
     int i = 0;
     for (const char* color_name : color_order) {
         const std::string color(color_name);

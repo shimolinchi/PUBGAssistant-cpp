@@ -296,26 +296,35 @@ cv::Scalar StatusHud::statusColor(const std::string& name) const {
 
 void StatusHud::render() {
     const auto render_revision = render_publication_.issue();
-    struct DisplayNumbers {
-        double font_size = 13.0;
-        double line_gap = 25.0;
-        double offset_x = 0.0;
-        double offset_y = 0.0;
-        double text_alpha = 1.0;
-    };
-    const DisplayNumbers disp = config_.read([](const Json& root) {
-        DisplayNumbers values;
-        const auto ui = root.find("ui_state");
-        if (ui == root.end() || !ui->is_object()) return values;
-        const auto d = ui->find("display");
-        if (d == ui->end() || !d->is_object()) return values;
-        values.font_size = displayNumber(*d, "status_font_size", 13.0);
-        values.line_gap = displayNumber(*d, "status_line_gap", 25.0);
-        values.offset_x = displayNumber(*d, "status_offset_x", 0.0);
-        values.offset_y = displayNumber(*d, "status_offset_y", 0.0);
-        values.text_alpha = displayNumber(*d, "status_text_alpha", 1.0);
-        return values;
-    });
+    const std::uint64_t config_rev = config_.revision();
+    CachedDisplayNumbers disp;
+    bool cache_hit = false;
+    {
+        std::lock_guard cache_lock(display_cache_mutex_);
+        if (display_cache_valid_ && cached_display_revision_ == config_rev) {
+            disp = cached_display_;
+            cache_hit = true;
+        }
+    }
+    if (!cache_hit) {
+        disp = config_.read([](const Json& root) {
+            CachedDisplayNumbers values;
+            const auto ui = root.find("ui_state");
+            if (ui == root.end() || !ui->is_object()) return values;
+            const auto d = ui->find("display");
+            if (d == ui->end() || !d->is_object()) return values;
+            values.font_size = displayNumber(*d, "status_font_size", 13.0);
+            values.line_gap = displayNumber(*d, "status_line_gap", 25.0);
+            values.offset_x = displayNumber(*d, "status_offset_x", 0.0);
+            values.offset_y = displayNumber(*d, "status_offset_y", 0.0);
+            values.text_alpha = displayNumber(*d, "status_text_alpha", 1.0);
+            return values;
+        });
+        std::lock_guard cache_lock(display_cache_mutex_);
+        display_cache_valid_ = true;
+        cached_display_revision_ = config_rev;
+        cached_display_ = disp;
+    }
     std::string temporary_message;
     std::string temporary_message_color_hex;
     {
@@ -324,6 +333,7 @@ void StatusHud::render() {
         temporary_message_color_hex = temporary_message_color_hex_;
     }
     std::vector<OverlayCommand> cmds;
+    cmds.reserve(16);
     {
         std::lock_guard lock(mutex_);
         const AiAimTargetOverlayState target_state{
@@ -381,8 +391,11 @@ void StatusHud::render() {
 
         y = top_y + layout.weapons_y;
         const auto white = statusColor("white");
-        const auto w1 = equipment_.count(1) ? equipment_.at(1) : WeaponSlotInfo{};
-        const auto w2 = equipment_.count(2) ? equipment_.at(2) : WeaponSlotInfo{};
+        static const WeaponSlotInfo kEmptySlot{};
+        const auto it1 = equipment_.find(1);
+        const auto it2 = equipment_.find(2);
+        const auto& w1 = it1 != equipment_.end() ? it1->second : kEmptySlot;
+        const auto& w2 = it2 != equipment_.end() ? it2->second : kEmptySlot;
         cmds.push_back({OverlayCommand::Type::Text, base_x, y, 0, 0, 0, "武器1: " + formatWeapon(w1), white, 1, font, text_alpha});
         y += line_gap;
         cmds.push_back({OverlayCommand::Type::Text, base_x, y, 0, 0, 0, "武器2: " + formatWeapon(w2), white, 1, font, text_alpha});

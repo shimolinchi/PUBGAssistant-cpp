@@ -104,6 +104,18 @@ private:
     std::string marker_color_ = "Yellow";
     std::unordered_map<std::string, std::string> marker_hex_;
     std::map<int, WeaponSlotInfo> equipment_;
+
+    struct CachedDisplayNumbers {
+        double font_size = 13.0;
+        double line_gap = 25.0;
+        double offset_x = 0.0;
+        double offset_y = 0.0;
+        double text_alpha = 1.0;
+    };
+    std::mutex display_cache_mutex_;
+    bool display_cache_valid_ = false;
+    std::uint64_t cached_display_revision_ = 0;
+    CachedDisplayNumbers cached_display_{};
 };
 
 } // namespace pubg

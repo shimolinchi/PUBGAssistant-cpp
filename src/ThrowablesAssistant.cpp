@@ -293,6 +293,8 @@ void ThrowablesAssistant::render() {
         ThrowableSettings settings;
         double total_time = 5.0;
         double arc_radius_ratio = 0.097;
+        double text_size = 16.0;
+        int text_alpha = 255;
     };
     const auto render_cfg = config_.read([](const Json& root) {
         ThrowRenderConfig out;
@@ -303,6 +305,15 @@ void ThrowablesAssistant::render() {
             out.arc_radius_ratio = it->value("arc_radius_ratio", 0.097);
         } else {
             out.settings = parseThrowableSettings(Json::object());
+        }
+        const auto ui = root.find("ui_state");
+        if (ui != root.end() && ui->is_object()) {
+            const auto d = ui->find("display");
+            if (d != ui->end() && d->is_object()) {
+                out.text_size = std::round(std::clamp(displayNumber(*d, "assist_text_size", 16.0), 12.0, 28.0));
+                out.text_alpha = static_cast<int>(
+                    std::round(std::clamp(displayNumber(*d, "assist_text_alpha", 1.0), 0.0, 1.0) * 255.0));
+            }
         }
         return out;
     });
@@ -316,8 +327,8 @@ void ThrowablesAssistant::render() {
                     1, 18, 255});
     constexpr double arc_span = 50.0 * std::numbers::pi / 180.0;
     static constexpr std::array<const char*, 4> color_order{"Yellow", "Orange", "Blue", "Green"};
-    const double text_size = static_cast<double>(assistTextSize(config_, 16));
-    const int text_alpha = assistTextAlpha(config_);
+    const double text_size = render_cfg.text_size;
+    const int text_alpha = render_cfg.text_alpha;
     int drawn = 0;
     for (const char* color_name : color_order) {
         const std::string color(color_name);

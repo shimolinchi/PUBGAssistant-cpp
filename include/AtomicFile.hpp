@@ -32,7 +32,14 @@ public:
     AtomicFile& operator=(const AtomicFile&) = delete;
 
     bool stage(std::string_view bytes, std::string& error) {
-        std::filesystem::create_directories(destination_.parent_path());
+        if (const auto parent = destination_.parent_path(); !parent.empty()) {
+            std::error_code dir_error;
+            std::filesystem::create_directories(parent, dir_error);
+            if (dir_error) {
+                error = "Cannot create settings directory: " + dir_error.message();
+                return false;
+            }
+        }
 #ifdef _WIN32
         HANDLE file = CreateFileW(temporary_.c_str(), GENERIC_WRITE, 0, nullptr,
             CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);

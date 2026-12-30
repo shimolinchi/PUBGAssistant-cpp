@@ -44,4 +44,28 @@ namespace pubg {
     return static_cast<int>(std::round(std::clamp(displayValue(config, "assist_text_alpha", 1.0), 0.0, 1.0) * 255.0));
 }
 
+struct AssistDisplayStyle {
+    double panel_scale = 1.0;
+    int text_size = 16;
+    int text_alpha = 255;
+};
+
+[[nodiscard]] inline AssistDisplayStyle readAssistDisplayStyle(const Config& config, int fallback_text_size) {
+    return config.read([fallback_text_size](const Json& root) {
+        AssistDisplayStyle out{1.0, std::clamp(fallback_text_size, 12, 28), 255};
+        const auto ui = root.find("ui_state");
+        if (ui == root.end() || !ui->is_object())
+            return out;
+        const auto d = ui->find("display");
+        if (d == ui->end() || !d->is_object())
+            return out;
+        out.panel_scale = displayNumber(*d, "distance_panel_scale", 1.0);
+        out.text_size = static_cast<int>(std::round(std::clamp(
+            displayNumber(*d, "assist_text_size", static_cast<double>(fallback_text_size)), 12.0, 28.0)));
+        out.text_alpha = static_cast<int>(std::round(
+            std::clamp(displayNumber(*d, "assist_text_alpha", 1.0), 0.0, 1.0) * 255.0));
+        return out;
+    });
+}
+
 } // namespace pubg
