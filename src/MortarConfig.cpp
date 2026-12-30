@@ -3,7 +3,9 @@
 #include <stdexcept>
 namespace pubg {
 MortarSettings parseMortarSettings(const nlohmann::json& document) {
-    const auto config = document.value("mortar_config", nlohmann::json::object());
+    static const nlohmann::json kEmpty = nlohmann::json::object();
+    const auto config_it = document.is_object() ? document.find("mortar_config") : document.end();
+    const nlohmann::json& config = (config_it != document.end() && config_it->is_object()) ? *config_it : kEmpty;
     MortarSettings result;
     if (config.contains("auto_aim_distances") && config["auto_aim_distances"].is_array()) {
         for (const auto& value : config["auto_aim_distances"]) if (value.is_number())

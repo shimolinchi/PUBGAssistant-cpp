@@ -52,6 +52,13 @@ RegionLayout decodeLayout(const RegionProfileSnapshot& profile, const RegionGeom
     }
     return layout;
 }
+bool sameLayoutSemantics(const RegionLayout& a, const RegionLayout& b) {
+    return a.regions == b.regions &&
+           a.scales == b.scales &&
+           a.target_sizes == b.target_sizes &&
+           a.invalid_regions == b.invalid_regions &&
+           a.error == b.error;
+}
 }
 
 RegionManager::RegionManager(Config& config, DisplayInfo display, RegionLayoutGenerator generator)
@@ -72,26 +79,28 @@ RegionGeometry RegionManager::geometry() const noexcept {
     return {{screen_left_, screen_top_, screen_w_, screen_h_}, device_pixel_ratio_, device_pixel_ratio_};
 }
 void RegionManager::setLayoutGenerator(RegionLayoutGenerator generator) {
-    std::lock_guard lock(layout_mutex_);
+    std::unique_lock lock(layout_mutex_);
     generator_ = std::move(generator);
     layout_.reset();
+    checked_config_revision_ = 0;
 }
 void RegionManager::configureAutomaticLayout(RegionLayoutGenerator generator,
     std::function<bool(bool, std::string&)> save_mode, bool enabled) {
-    std::lock_guard lock(layout_mutex_);
+    std::unique_lock lock(layout_mutex_);
     automatic_generator_ = std::move(generator);
     save_automatic_mode_ = std::move(save_mode);
     automatic_enabled_ = enabled;
     layout_.reset();
+    checked_config_revision_ = 0;
 }
 bool RegionManager::automaticLayoutAvailable() const {
-    std::lock_guard lock(layout_mutex_); return static_cast<bool>(automatic_generator_);
+    std::shared_lock lock(layout_mutex_); return static_cast<bool>(automatic_generator_);
 }
 bool RegionManager::automaticLayoutEnabled() const {
-    std::lock_guard lock(layout_mutex_); return automatic_enabled_;
+    std::shared_lock lock(layout_mutex_); return automatic_enabled_;
 }
 bool RegionManager::setAutomaticLayoutEnabled(bool enabled, std::string& error) {
-    std::lock_guard lock(layout_mutex_);
+    std::unique_lock lock(layout_mutex_);
     error.clear();
     if (enabled == automatic_enabled_) return true;
     if (!automatic_generator_) { error = "Automatic layout is not configured"; return false; }
@@ -103,12 +112,18 @@ bool RegionManager::setAutomaticLayoutEnabled(bool enabled, std::string& error) 
         if (save_automatic_mode_ && !save_automatic_mode_(enabled, error)) return false;
         automatic_enabled_ = enabled;
         layout_.reset();
+        checked_config_revision_ = 0;
         return true;
     } catch (const std::exception& failure) { error = failure.what(); return false; }
 }
 std::shared_ptr<const RegionLayout> RegionManager::layoutSnapshot() const {
-    std::lock_guard lock(layout_mutex_);
-    if (layout_ && layout_->config_revision == config_.revision()) return layout_;
+    const std::uint64_t current_cfg_rev = config_.revision();
+    {
+        std::shared_lock lock(layout_mutex_);
+        if (layout_ && checked_config_revision_ == current_cfg_rev) return layout_;
+    }
+    std::unique_lock lock(layout_mutex_);
+    if (layout_ && checked_config_revision_ == config_.revision()) return layout_;
     const auto profile = config_.regionProfileSnapshot();
     auto saved = decodeLayout(profile, geometry());
     auto next = saved;
@@ -128,10 +143,15 @@ std::shared_ptr<const RegionLayout> RegionManager::layoutSnapshot() const {
             if (!validateLayout(next, geometry(), next.error)) next.regions.clear();
         } catch (const std::exception& error) { next = saved; next.error = error.what(); }
     }
+    if (layout_ && sameLayoutSemantics(*layout_, next)) {
+        checked_config_revision_ = profile.revision;
+        return layout_;
+    }
     next.config_revision = profile.revision;
     next.revision = ++layout_revision_;
     if (!next.error.empty()) std::cerr << "[regions] " << next.error << '\n';
     layout_ = std::make_shared<const RegionLayout>(std::move(next));
+    checked_config_revision_ = profile.revision;
     return layout_;
 }
 
@@ -151,11 +171,17 @@ bool RegionManager::calibrate(const RegionCalibrator& algorithm, std::string& er
     }
     try {
         const auto current = layoutSnapshot();
+        std::uint64_t expected_config_rev = 0;
+        {
+            std::shared_lock lock(layout_mutex_);
+            if (layout_ != current) { error = "Layout changed; retry calibration"; return false; }
+            expected_config_rev = checked_config_revision_;
+        }
         if (!current->error.empty()) { error = current->error; return false; }
         auto proposal = algorithm(*current, geometry());
         if (!validateLayout(proposal, geometry(), error)) return false;
         const auto profile = config_.regionProfileSnapshot();
-        if (profile.revision != current->config_revision) { error = "Layout changed; retry calibration"; return false; }
+        if (profile.revision != expected_config_rev) { error = "Layout changed; retry calibration"; return false; }
         Json document = profile.document;
         for (const auto& [name, rect] : proposal.regions) {
             const auto old = current->regions.find(name);
@@ -175,8 +201,9 @@ bool RegionManager::calibrate(const RegionCalibrator& algorithm, std::string& er
             if (size.width > 0) value["width"] = size.width;
             if (size.height > 0) value["height"] = size.height;
         }
-        std::lock_guard mode_lock(layout_mutex_);
-        if (automatic_enabled_ || !layout_ || layout_->revision != current->revision) {
+        std::unique_lock mode_lock(layout_mutex_);
+        if (automatic_enabled_ || !layout_ || layout_->revision != current->revision ||
+            checked_config_revision_ != expected_config_rev) {
             error = "Layout mode changed; retry manual calibration"; return false;
         }
         return config_.commitRegionProfile(document, profile, error);

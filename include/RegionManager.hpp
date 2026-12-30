@@ -3,6 +3,7 @@
 #include "Config.hpp"
 #include "OverlayWindow.hpp"
 #include "RegionLayout.hpp"
+#include <shared_mutex>
 
 namespace pubg {
 
@@ -58,9 +59,10 @@ private:
     RegionLayoutGenerator automatic_generator_;
     std::function<bool(bool, std::string&)> save_automatic_mode_;
     bool automatic_enabled_ = false;
-    mutable std::mutex layout_mutex_;
+    mutable std::shared_mutex layout_mutex_;
     mutable std::shared_ptr<const RegionLayout> layout_;
     mutable std::uint64_t layout_revision_ = 0;
+    mutable std::uint64_t checked_config_revision_ = 0;
     int screen_left_ = 0;
     int screen_top_ = 0;
     int screen_w_ = 1920;

@@ -84,6 +84,9 @@ int main(int argc, char** argv) {
             "generator replacement lost manual precedence");
         for(int i=0;i<10000;++i) require(manager.layoutSnapshot()==generated,"unchanged layout was rebuilt");
         require(generations==1,"generator ran in per-frame hot path");
+        config.write([](pubg::Json& data) { data["ui_state"]["current_marker_color"] = "Blue"; });
+        require(manager.layoutSnapshot()==generated,
+            "unrelated ui_state edit invalidated active layout snapshot identity");
         std::string error;
         require(manager.calibrate([](auto layout, const auto&) {
             layout.regions["weapon_region"]={1960,-200,300,90};

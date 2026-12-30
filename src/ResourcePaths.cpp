@@ -10,10 +10,14 @@ namespace pubg {
 
 static std::filesystem::path currentExecutableDir() {
 #ifdef _WIN32
-    std::wstring buffer(32768, L'\0');
-    const DWORD len = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
-    buffer.resize(len);
-    if (!buffer.empty()) {
+    std::wstring buffer(MAX_PATH, L'\0');
+    DWORD len = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (len >= buffer.size()) {
+        buffer.assign(32768, L'\0');
+        len = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    }
+    if (len > 0 && len < buffer.size()) {
+        buffer.resize(len);
         return std::filesystem::path(buffer).parent_path();
     }
 #endif
@@ -24,13 +28,17 @@ ResourcePaths::ResourcePaths(std::filesystem::path executable_path) {
     if (executable_path.empty()) {
         executable_path = currentExecutableDir();
     }
-    root_ = std::filesystem::absolute(executable_path);
+    std::error_code ec;
+    root_ = std::filesystem::absolute(executable_path, ec);
+    if (ec) {
+        root_ = std::move(executable_path);
+    }
 
     // Debugging from the project root should work without copying files first.
-    if (!std::filesystem::exists(root_ / "config" / "config.json")) {
-        auto probe = std::filesystem::current_path();
-        if (std::filesystem::exists(probe / "config" / "config.json")) {
-            root_ = probe;
+    if (!std::filesystem::exists(root_ / "config" / "config.json", ec)) {
+        auto probe = std::filesystem::current_path(ec);
+        if (!ec && std::filesystem::exists(probe / "config" / "config.json", ec)) {
+            root_ = std::move(probe);
         }
     }
 }
