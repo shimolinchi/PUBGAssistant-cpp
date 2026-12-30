@@ -312,6 +312,7 @@ void ScaleCalibrationWindow::buildUi() {
             current_template_path_.clear();
             template_outline_ = {};
             template_image_ = {};
+            setPreviewPixmap(template_preview_, {}, QStringLiteral("请选择模板"));
         } else {
             current_template_path_ = template_paths_[static_cast<size_t>(index)];
             loadTemplatePreview();
@@ -488,6 +489,8 @@ void ScaleCalibrationWindow::reloadTemplates() {
     if (template_paths_.empty()) {
         current_template_path_.clear();
         template_outline_ = {};
+        template_image_ = {};
+        setPreviewPixmap(template_preview_, {}, QStringLiteral("请选择模板"));
         return;
     }
     current_template_path_ = template_paths_.front();
@@ -514,7 +517,6 @@ void ScaleCalibrationWindow::updatePreview() {
     const std::string key = currentRegionKey();
     const int width = std::clamp(width_edit_->text().toInt(), 1, 2000);
     const int height = std::clamp(height_edit_->text().toInt(), 1, 2000);
-    setPreviewPixmap(template_preview_, template_outline_, QStringLiteral("请选择模板"));
     cv::Mat resized;
     std::optional<double> score;
     try {
@@ -541,6 +543,7 @@ void ScaleCalibrationWindow::loadTemplatePreview() {
         ? cv::Mat{}
         : TemplateMatcher::imreadUnicode(current_template_path_, cv::IMREAD_UNCHANGED);
     template_outline_ = matToPixmap(previewForRegion(template_image_, currentRegionKey()));
+    setPreviewPixmap(template_preview_, template_outline_, QStringLiteral("请选择模板"));
 }
 
 void ScaleCalibrationWindow::stopRefresh() {

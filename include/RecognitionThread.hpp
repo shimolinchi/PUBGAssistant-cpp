@@ -75,9 +75,10 @@ public:
     void stop() noexcept {
         setEnabled(false, [] {}, [] {});
     }
-    bool waitFor(std::chrono::milliseconds duration) {
+    template <typename Rep, typename Period>
+    bool waitFor(std::chrono::duration<Rep, Period> duration) {
         if (stop_.load(std::memory_order_acquire)) return false;
-        if (duration <= std::chrono::milliseconds::zero()) return !stop_.load(std::memory_order_acquire);
+        if (duration <= std::chrono::duration<Rep, Period>::zero()) return !stop_.load(std::memory_order_acquire);
         std::unique_lock lock(sleep_mutex_);
         return !sleep_cv_.wait_for(lock, duration, [this] {
             return stop_.load(std::memory_order_acquire);

@@ -65,6 +65,9 @@ ElevationRadar::Match ElevationRadar::matchMarkerInMask(const cv::Mat& mask) con
 
 void ElevationRadar::run() {
     std::unique_ptr<IFrameCapture> capture;
+    std::shared_ptr<const RegionLayout> last_layout;
+    std::vector<MarkerColor> colors;
+    std::uint64_t last_colors_revision = 0;
     cv::Mat hsv;
     cv::Mat mask;
     while (!worker_.stopRequested()) {
@@ -73,7 +76,11 @@ void ElevationRadar::run() {
         const auto layout = regions_.layoutSnapshot();
         const auto rect = layout->region("elevation_region");
         if (!rect) { clearObservation(); return; }
-        matcher_.setScale(elevationTemplateScale(regions_));
+        if (layout != last_layout) {
+            clearObservation();
+            last_layout = layout;
+            matcher_.setScale(elevationTemplateScale(regions_));
+        }
         if (!capture) capture = capture_factory_();
         if (!capture) throw std::runtime_error("Elevation capture factory returned null");
         cv::Mat bgr = capture->grabBgr(*rect);
@@ -82,11 +89,14 @@ void ElevationRadar::run() {
 
         ElevationMap next;
         std::vector<OverlayCommand> cmds;
-        std::uint64_t colors_revision;
-        std::vector<MarkerColor> colors;
+        std::uint64_t colors_revision = 0;
         {
             std::lock_guard lock(mutex_);
-            colors = colors_; colors_revision = colors_revision_;
+            colors_revision = colors_revision_;
+            if (colors_revision != last_colors_revision || colors.empty()) {
+                colors = colors_;
+                last_colors_revision = colors_revision;
+            }
         }
         for (const auto& c : colors) {
             cv::inRange(hsv, c.lower_hsv, c.upper_hsv, mask);

@@ -340,7 +340,7 @@ void RecoilControl::workerLoop() {
 #endif
     const double trace_end = nowSeconds() + 240;
     std::string last_trace;
-    while (running_) {
+    while (running_ && !worker_.stopRequested()) {
         const double loop_start = nowSeconds();
         const bool left = playerDown(VK_LBUTTON);
         const bool right = playerDown(VK_RBUTTON);
@@ -413,6 +413,7 @@ void RecoilControl::workerLoop() {
                 }
                 sg_action_.stop();
             }
+            bool need_sr_breath = false;
             {
                 std::lock_guard lock(mutex_);
                 delay_seconds = breath_.active() ? breath_.interval() : settings_.delay;
@@ -454,8 +455,14 @@ void RecoilControl::workerLoop() {
                             std::chrono::milliseconds{100});
                     }
                 }
+                need_sr_breath = enabled_ && weapon_type_ == "sr" && !current_weapon_.empty();
+                if (!need_sr_breath) {
+                    breath_.stop();
+                }
             }
-            applySrBreathControl(capture);
+            if (need_sr_breath) {
+                applySrBreathControl(capture);
+            }
         }, [&] {
             {
                 std::lock_guard lock(mutex_);
@@ -468,8 +475,10 @@ void RecoilControl::workerLoop() {
         last_left = input_allowed && left; last_right = input_allowed && right;
         const double elapsed = nowSeconds() - loop_start;
         const double sleep_seconds = std::max(0.001, delay_seconds - elapsed);
-        std::this_thread::sleep_for(
-            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::duration<double>(sleep_seconds)));
+        if (!worker_.waitFor(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::duration<double>(sleep_seconds)))) {
+            break;
+        }
     }
 #endif
 }

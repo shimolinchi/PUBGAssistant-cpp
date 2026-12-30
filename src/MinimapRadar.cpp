@@ -88,6 +88,7 @@ void MinimapRadar::draw(const std::vector<TargetPoint>& points, const Rect& phys
         return;
     }
     std::vector<OverlayCommand> cmds;
+    cmds.reserve(4 + points.size() * 3);
     const double cx = rect.left + rect.width / 2.0;
     const double cy = rect.top + rect.height / 2.0;
     cmds.push_back({OverlayCommand::Type::Line, cx - 6, cy, cx + 6, cy, 0, "", {0, 0, 0}, 4});
@@ -108,6 +109,7 @@ void MinimapRadar::draw(const std::vector<TargetPoint>& points, const Rect& phys
 void MinimapRadar::run() {
     std::unique_ptr<IFrameCapture> capture;
     std::shared_ptr<const RegionLayout> last_layout;
+    std::vector<MarkerColor> colors;
     std::uint64_t last_colors_revision = 0;
     std::uint64_t cached_config_rev = 0;
     double cached_threshold = 0.62;
@@ -121,7 +123,7 @@ void MinimapRadar::run() {
         if (!rect) { clearObservation(); return; }
         if (layout != last_layout) {
             clearObservation(); last_layout = layout;
-            matcher_.setScale(std::min(rect->width, rect->height) / kBaseMinimapSide);
+            matcher_.setScale(std::clamp(std::min(rect->width, rect->height) / kBaseMinimapSide, 0.35, 3.0));
         }
         if (!capture) capture = capture_factory_();
         if (!capture) throw std::runtime_error("Map capture factory returned null");
@@ -129,11 +131,13 @@ void MinimapRadar::run() {
         if (bgr.empty()) throw std::runtime_error("Minimap capture unavailable");
         cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
 
-        std::vector<MarkerColor> colors;
-        std::uint64_t colors_revision;
+        std::uint64_t colors_revision = 0;
         {
             std::lock_guard lock(mutex_);
-            colors = colors_; colors_revision = colors_revision_;
+            colors_revision = colors_revision_;
+            if (colors_revision != last_colors_revision || colors.empty()) {
+                colors = colors_;
+            }
         }
 
         if (colors_revision != last_colors_revision) { stable_targets_.clear(); stable_seen_times_.clear(); last_colors_revision = colors_revision; }

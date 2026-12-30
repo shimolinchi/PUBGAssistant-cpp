@@ -42,16 +42,38 @@ double sampleSortedCurve(const std::vector<std::pair<double, double>>& points, d
     if (points.empty()) return 0.0;
     if (points.size() == 1 || x <= points.front().first) return points.front().second;
     if (x >= points.back().first) return points.back().second;
-    for (size_t i = 1; i < points.size(); ++i) {
-        if (x <= points[i].first) {
-            const auto [x0, y0] = points[i - 1];
-            const auto [x1, y1] = points[i];
-            if (std::abs(x1 - x0) < 1e-9) return y1;
-            const double t = (x - x0) / (x1 - x0);
-            return y0 + (y1 - y0) * t;
-        }
-    }
-    return points.back().second;
+    const auto upper = std::lower_bound(
+        points.begin() + 1, points.end(), x,
+        [](const std::pair<double, double>& pt, double target) { return pt.first < target; });
+    if (upper == points.end()) return points.back().second;
+    const auto [x0, y0] = *(upper - 1);
+    const auto [x1, y1] = *upper;
+    if (std::abs(x1 - x0) < 1e-9) return y1;
+    const double t = (x - x0) / (x1 - x0);
+    return y0 + (y1 - y0) * t;
+}
+
+const Json* findRecoilSettings(const Json& data) {
+    const auto it = data.find("recoil_settings");
+    return (it != data.end() && it->is_object()) ? &(*it) : nullptr;
+}
+
+std::string lookupWeaponType(const Json* rc, const std::string& weapon) {
+    if (!rc || weapon.empty()) return "ar";
+    const auto weapons_it = rc->find("weapons");
+    if (weapons_it == rc->end() || !weapons_it->is_object()) return "ar";
+    const auto w_it = weapons_it->find(weapon);
+    if (w_it == weapons_it->end() || !w_it->is_object()) return "ar";
+    return w_it->value("type", std::string("ar"));
+}
+
+double lookupCurveStep(const Json* rc) {
+    return rc ? rc->value("recoil_curve_step", 0.4) : 0.4;
+}
+
+double xAxisMaxFor(const QString& curve_type, const std::string& weapon_type) {
+    if (curve_type != QStringLiteral("weapon")) return 4.0;
+    return weapon_type == "lmg" ? 8.0 : 4.0;
 }
 
 } // namespace
@@ -198,12 +220,21 @@ void RecoilDebuggerWindow::reloadOptions() {
         const QSignalBlocker b_stock(stock_combo_);
 
         weapon_combo_->clear();
-        const auto weapons = config_.read([](const Json& data) {
-            return data.value("recoil_settings", Json::object()).value("weapons", Json::object());
+        const auto weapon_names = config_.read([](const Json& data) {
+            std::vector<std::string> names;
+            const Json* rc = findRecoilSettings(data);
+            if (!rc) return names;
+            const auto weapons_it = rc->find("weapons");
+            if (weapons_it == rc->end() || !weapons_it->is_object()) return names;
+            names.reserve(weapons_it->size());
+            for (auto it = weapons_it->begin(); it != weapons_it->end(); ++it) {
+                if (it.value().is_object() && it.value().value("type", std::string("ar")) == "sr") continue;
+                names.push_back(it.key());
+            }
+            return names;
         });
-        for (auto it = weapons.begin(); it != weapons.end(); ++it) {
-            if (it.value().value("type", "ar") == "sr") continue;
-            weapon_combo_->addItem(QString::fromStdString(it.key()));
+        for (const auto& name : weapon_names) {
+            weapon_combo_->addItem(QString::fromStdString(name));
         }
 
         scope_combo_->clear();
@@ -243,38 +274,14 @@ void RecoilDebuggerWindow::reloadOptions() {
     reloadCurves();
 }
 
-std::vector<double> RecoilDebuggerWindow::xAxisFor(size_t count) const {
+std::vector<double> RecoilDebuggerWindow::xAxisFor(size_t count, double step) const {
     std::vector<double> xs;
-    const double step = recoilCurveStep();
+    xs.reserve(count);
     for (size_t i = 0; i < count; ++i) xs.push_back(static_cast<double>(i) * step);
     return xs;
 }
 
-double RecoilDebuggerWindow::recoilCurveStep() const {
-    return config_.read([](const Json& data) {
-        return data.value("recoil_settings", Json::object()).value("recoil_curve_step", 0.4);
-    });
-}
-
-std::string RecoilDebuggerWindow::currentWeaponType(const Json& rc) const {
-    const auto weapon = weapon_combo_->currentText().toStdString();
-    const auto weapons = rc.value("weapons", Json::object());
-    if (weapons.contains(weapon)) {
-        return weapons[weapon].value("type", "ar");
-    }
-    return "ar";
-}
-
-double RecoilDebuggerWindow::currentXAxisMax(const Json& rc) const {
-    return currentWeaponType(rc) == "lmg" ? 8.0 : 4.0;
-}
-
-double RecoilDebuggerWindow::activeXAxisMax(const Json& rc) const {
-    const QString type = currentCurveTypeKey(curve_type_combo_);
-    return type == QStringLiteral("weapon") ? currentXAxisMax(rc) : 4.0;
-}
-
-std::vector<double> RecoilDebuggerWindow::fixedGridCurveForSave(const Json& rc) const {
+std::vector<double> RecoilDebuggerWindow::fixedGridCurveForSave(double step, double max_x) const {
     if (curve_y_.empty()) {
         return {1.0};
     }
@@ -285,8 +292,6 @@ std::vector<double> RecoilDebuggerWindow::fixedGridCurveForSave(const Json& rc) 
         return curve_y_;
     }
 
-    const double step = recoilCurveStep();
-    const double max_x = activeXAxisMax(rc);
     if (step <= 0.0 || max_x <= 0.0) {
         return curve_y_;
     }
@@ -343,52 +348,66 @@ void RecoilDebuggerWindow::reloadCurves() {
     curve_y_.clear();
     active_json_key_.clear();
     active_curve_name_.clear();
-    const auto rc = config_.read([](const Json& data) {
-        return data.value("recoil_settings", Json::object());
-    });
     const QString type = currentCurveTypeKey(curve_type_combo_);
-    const std::string weapon_type = currentWeaponType(rc);
-    Json curve;
-    bool has_curve = false;
+    const std::string weapon = weapon_combo_->currentText().toStdString();
     if (type == QStringLiteral("weapon")) {
-        auto weapon = weapon_combo_->currentText().toStdString();
         active_json_key_ = "weapons";
         active_curve_name_ = weapon;
-        const auto weapons = rc.value("weapons", Json::object());
-        if (weapons.contains(weapon) && weapons[weapon].contains("recoil_curve")) {
-            curve = weapons[weapon]["recoil_curve"];
-            has_curve = true;
-        }
+    } else if (type == QStringLiteral("scope")) {
+        active_json_key_ = "scope_multipliers";
+        active_curve_name_ = currentKey(scope_combo_);
+    } else if (type == QStringLiteral("grip")) {
+        active_json_key_ = "grip_multipliers";
+        active_curve_name_ = currentKey(grip_combo_);
+    } else if (type == QStringLiteral("muzzle")) {
+        active_json_key_ = "muzzle_multipliers";
+        active_curve_name_ = currentKey(muzzle_combo_);
     } else {
-        std::string group;
-        std::string key;
-        if (type == QStringLiteral("scope")) { group = "scope_multipliers"; key = currentKey(scope_combo_); }
-        else if (type == QStringLiteral("grip")) { group = "grip_multipliers"; key = currentKey(grip_combo_); }
-        else if (type == QStringLiteral("muzzle")) { group = "muzzle_multipliers"; key = currentKey(muzzle_combo_); }
-        else { group = "stock_multipliers"; key = currentKey(stock_combo_); }
-        active_json_key_ = group;
-        active_curve_name_ = key;
-        const auto group_obj = rc.value(group, Json::object());
-        if (group_obj.contains(key)) {
-            curve = group_obj[key];
-            has_curve = true;
-        }
+        active_json_key_ = "stock_multipliers";
+        active_curve_name_ = currentKey(stock_combo_);
     }
-    if (has_curve) {
-        if (curve.is_array()) {
-            for (const auto& v : curve) {
+
+    double step = 0.4;
+    std::string weapon_type = "ar";
+    config_.read([&](const Json& data) {
+        const Json* rc = findRecoilSettings(data);
+        step = lookupCurveStep(rc);
+        weapon_type = lookupWeaponType(rc, weapon);
+        if (!rc || active_curve_name_.empty()) return;
+        const Json* curve_ptr = nullptr;
+        if (type == QStringLiteral("weapon")) {
+            const auto weapons_it = rc->find("weapons");
+            if (weapons_it != rc->end() && weapons_it->is_object()) {
+                const auto w_it = weapons_it->find(active_curve_name_);
+                if (w_it != weapons_it->end() && w_it->is_object()) {
+                    const auto c_it = w_it->find("recoil_curve");
+                    if (c_it != w_it->end()) curve_ptr = &(*c_it);
+                }
+            }
+        } else {
+            const auto g_it = rc->find(active_json_key_);
+            if (g_it != rc->end() && g_it->is_object()) {
+                const auto k_it = g_it->find(active_curve_name_);
+                if (k_it != g_it->end()) curve_ptr = &(*k_it);
+            }
+        }
+        if (!curve_ptr) return;
+        if (curve_ptr->is_array()) {
+            curve_y_.reserve(curve_ptr->size());
+            for (const auto& v : *curve_ptr) {
                 if (v.is_number()) {
                     const double val = v.get<double>();
                     if (std::isfinite(val)) curve_y_.push_back(val);
                 }
             }
-        } else if (curve.is_number()) {
-            const double val = curve.get<double>();
+        } else if (curve_ptr->is_number()) {
+            const double val = curve_ptr->get<double>();
             if (std::isfinite(val)) curve_y_.push_back(val);
         }
-    }
+    });
+
     if (curve_y_.empty()) curve_y_.push_back(1.0);
-    curve_x_ = xAxisFor(curve_y_.size());
+    curve_x_ = xAxisFor(curve_y_.size(), step);
     if (type == QStringLiteral("weapon") && weapon_type == "dmr") {
         if (curve_y_.size() > 1) curve_y_ = {curve_y_.front()};
         showDmrSlider();
@@ -399,7 +418,7 @@ void RecoilDebuggerWindow::reloadCurves() {
         dmr_value_label_->setText(QStringLiteral("%1 px").arg(curve_y_.front(), 0, 'f', 1));
     } else {
         showCurveEditor();
-        curve_editor_->setFixedXRange(0.0, type == QStringLiteral("weapon") ? currentXAxisMax(rc) : 4.0);
+        curve_editor_->setFixedXRange(0.0, xAxisMaxFor(type, weapon_type));
         curve_editor_->setFixedYRange(0.0, paddedYMaxFromZero(curve_y_));
         curve_editor_->clearSelection();
         curve_editor_->clearUndoHistory();
@@ -409,11 +428,15 @@ void RecoilDebuggerWindow::reloadCurves() {
 
 void RecoilDebuggerWindow::addCurrentPoint() {
     if (right_panel_ != curve_editor_) return;
-    const auto rc = config_.read([](const Json& data) {
-        return data.value("recoil_settings", Json::object());
+    const QString type = currentCurveTypeKey(curve_type_combo_);
+    const std::string weapon = weapon_combo_->currentText().toStdString();
+    double step = 0.4;
+    double max_x = 4.0;
+    config_.read([&](const Json& data) {
+        const Json* rc = findRecoilSettings(data);
+        step = lookupCurveStep(rc);
+        max_x = xAxisMaxFor(type, lookupWeaponType(rc, weapon));
     });
-    const double max_x = activeXAxisMax(rc);
-    const double step = recoilCurveStep();
     if (curve_y_.empty()) {
         curve_x_.push_back(0.0);
         curve_y_.push_back(1.0);
@@ -431,15 +454,25 @@ void RecoilDebuggerWindow::addCurrentPoint() {
 }
 
 void RecoilDebuggerWindow::saveAndApply() {
-    const auto rc_snapshot = config_.read([](const Json& data) {
-        return data.value("recoil_settings", Json::object());
+    if (active_json_key_.empty() || active_curve_name_.empty()) {
+        status_label_->setText(QStringLiteral("当前没有可保存的有效曲线对象。"));
+        return;
+    }
+    const QString type = currentCurveTypeKey(curve_type_combo_);
+    const std::string weapon = weapon_combo_->currentText().toStdString();
+    double step = 0.4;
+    double max_x = 4.0;
+    config_.read([&](const Json& data) {
+        const Json* rc = findRecoilSettings(data);
+        step = lookupCurveStep(rc);
+        max_x = xAxisMaxFor(type, lookupWeaponType(rc, weapon));
     });
-    const std::vector<double> saved_curve = fixedGridCurveForSave(rc_snapshot);
+    const std::vector<double> saved_curve = fixedGridCurveForSave(step, max_x);
     config_.write([&](Json& data) {
         auto& rc = data["recoil_settings"];
         if (active_json_key_ == "weapons") {
             rc["weapons"][active_curve_name_]["recoil_curve"] = saved_curve;
-        } else if (!active_json_key_.empty()) {
+        } else {
             rc[active_json_key_][active_curve_name_] = saved_curve;
         }
     });
