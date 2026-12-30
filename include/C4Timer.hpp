@@ -24,8 +24,14 @@ class C4Timer {
             throw std::invalid_argument("Invalid C4 parameters");
         settings_ = value;
     }
-    void observeWeapon(bool has_c4) noexcept {
+    bool observeWeapon(bool has_c4) noexcept {
+        if (has_c4_ == has_c4)
+            return false;
         has_c4_ = has_c4;
+        return true;
+    }
+    [[nodiscard]] bool canBegin() const noexcept {
+        return !active() && has_c4_;
     }
     [[nodiscard]] bool active() const noexcept {
         return phase_ != C4Phase::Idle;
@@ -41,12 +47,13 @@ class C4Timer {
         started_ = now;
         return true;
     }
-    void rightButton(bool pressed, double now) noexcept {
-        if (phase_ != C4Phase::Installing || !std::isfinite(now))
-            return;
-        if (pressed && !right_down_)
+    bool rightButton(bool pressed, double now) noexcept {
+        if (phase_ != C4Phase::Installing || !std::isfinite(now) || pressed == right_down_)
+            return false;
+        if (pressed)
             right_since_ = now;
         right_down_ = pressed;
+        return true;
     }
     void reset() noexcept {
         phase_ = C4Phase::Idle;

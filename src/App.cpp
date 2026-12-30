@@ -246,10 +246,27 @@ void App::registerHotkeys() {
             joinMortarAutoAimHoldWorker();
             return;
         }
+        bool can_arm = false;
+        {
+            std::lock_guard lock(state_mutex_);
+            if (!shutting_down_.load(std::memory_order_acquire) && display_enabled_) {
+                const auto it = assistant_enabled_.find("mortar");
+                const bool mortar_allowed = it != assistant_enabled_.end() && it->second;
+                can_arm = mortar_allowed && mortar_mounted_;
+                if (!can_arm && mortar_allowed) {
+                    std::lock_guard worker_lock(mortar_mount_mutex_);
+                    can_arm = mortar_mount_worker_.joinable();
+                }
+            }
+        }
+        if (!can_arm) {
+            return;
+        }
         const auto session = ++mortar_auto_aim_hold_session_;
         joinMortarAutoAimHoldWorker();
         const int hold_ms = config_.read([](const Json& data) {
-            return data.value("mortar_config", Json::object()).value("direction_auto_aim_hold_ms", 180);
+            const auto it = data.find("mortar_config");
+            return (it != data.end() && it->is_object()) ? it->value("direction_auto_aim_hold_ms", 180) : 180;
         });
         {
             std::lock_guard worker_lock(mortar_auto_aim_hold_mutex_);
@@ -343,8 +360,10 @@ void App::registerHotkeys() {
             show_map_points = canShowMapPointsNow();
         }
         if (pressed) {
-            const auto [x, y] = InputController::cursorPosition();
-            large_map_->onMouseClick(x, y, true);
+            if (large_map_ && large_map_->isAwaitingClick()) {
+                const auto [x, y] = InputController::cursorPosition();
+                large_map_->onMouseClick(x, y, true);
+            }
             c4_->onMouseLeftPress();
         } else if (weapon_detection) {
             if (pending_weapon) {
@@ -634,12 +653,13 @@ HotkeyManager::HotkeyCombo App::hotkeyCombo(const std::string& name, const std::
 
 void App::migrateLegacyDefaultHotkeys() {
     bool changed = false;
-    config_.write([&](Json& data) {
+    Json migrated_hotkeys = config_.read([&](const Json& data) {
+        Json hotkeys = (data.contains("hotkeys") && data["hotkeys"].is_object())
+            ? data["hotkeys"]
+            : Json::object();
         if (!data.contains("hotkeys") || !data["hotkeys"].is_object()) {
-            data["hotkeys"] = Json::object();
             changed = true;
         }
-        auto& hotkeys = data["hotkeys"];
 
         HotkeyStringMap current_hotkeys;
         for (auto it = hotkeys.begin(); it != hotkeys.end(); ++it) {
@@ -704,9 +724,12 @@ void App::migrateLegacyDefaultHotkeys() {
             hotkeys["toggle_window"] = "<home>";
             changed = true;
         }
+        return hotkeys;
     });
     if (changed) {
-        config_.save();
+        config_.write([&](Json& data) {
+            data["hotkeys"] = std::move(migrated_hotkeys);
+        });
     }
 }
 
@@ -1100,10 +1123,20 @@ void App::setAssistantEnabled(const std::string& key, bool enabled) {
             disabling_mortar = true;
         }
     }
-    config_.write([&](Json& data) {
-        data["ui_state"]["assistants"][key] = enabled;
+    const bool already_matches = config_.read([&](const Json& data) {
+        const auto ui = data.find("ui_state");
+        if (ui == data.end() || !ui->is_object()) return false;
+        const auto assistants = ui->find("assistants");
+        if (assistants == ui->end() || !assistants->is_object()) return false;
+        const auto slot = assistants->find(key);
+        return slot != assistants->end() && slot->is_boolean() && slot->get<bool>() == enabled;
     });
-    config_.save();
+    if (!already_matches) {
+        config_.write([&](Json& data) {
+            data["ui_state"]["assistants"][key] = enabled;
+        });
+        config_.save();
+    }
     if (recoil_feature && recoil_) {
         recoil_->setFeatureEnabled(key, enabled);
     }

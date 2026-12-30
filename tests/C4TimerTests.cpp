@@ -44,8 +44,10 @@ using pubg::test::waitUntil;
 void algorithms() {
     pubg::C4Timer timer;
     require(!timer.begin(0), "unrecognized C4 started installation");
-    timer.observeWeapon(true);
-    require(timer.begin(0) && !timer.begin(1), "C4 installation reentered");
+    require(!timer.observeWeapon(false), "unchanged non-C4 weapon reported state change");
+    require(timer.observeWeapon(true) && !timer.observeWeapon(true), "C4 weapon change detection wrong");
+    require(timer.canBegin(), "recognized idle C4 was not ready to begin");
+    require(timer.begin(0) && !timer.canBegin() && !timer.begin(1), "C4 installation reentered");
     require(timer.tick(3.999, {}).phase == pubg::C4Phase::Installing, "C4 installed early");
     auto view = timer.tick(4, 140);
     require(view.countdown == 14 && view.speed == 36 && view.start_prompt, "C4 countdown/speed formula changed");
@@ -66,10 +68,11 @@ void algorithms() {
     require(!timer.active() && !timer.begin(101), "old weapon observation allowed new installation");
     timer.observeWeapon(true);
     timer.begin(0);
-    timer.rightButton(true, 1);
-    timer.rightButton(true, 1.2);
+    require(timer.rightButton(true, 1), "initial right press during installation ignored");
+    require(!timer.rightButton(true, 1.2), "duplicate right press reported state change");
     require(timer.tick(1.349, {}).phase == pubg::C4Phase::Installing, "right-button cancel occurred too early");
     require(timer.tick(1.35, {}).phase == pubg::C4Phase::Idle, "repeated right press reset cancellation deadline");
+    require(!timer.rightButton(true, 1.5), "right press while idle reported state change");
     timer.begin(0);
     timer.rightButton(true, 1);
     timer.rightButton(false, 1.2);

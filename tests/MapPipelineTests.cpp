@@ -126,11 +126,15 @@ int main() {
         }
         {
             pubg::LargeMapRadar map(config, regions, factory); map.setMarkerColors(colors);
+            require(!map.isAwaitingClick(), "idle LargeMapRadar reported awaiting click");
             const pubg::ScopeExit unblock([&]() noexcept {
                 { std::lock_guard lock(frames.mutex); frames.release = true; } frames.condition.notify_all();
             });
             { std::lock_guard lock(frames.mutex); frames.block = true; }
-            map.toggleMode(); map.onMouseClick(desktop_left + 200, desktop_top, true);
+            map.toggleMode();
+            require(map.isAwaitingClick(), "waiting LargeMapRadar did not report awaiting click");
+            map.onMouseClick(desktop_left + 200, desktop_top, true);
+            require(!map.isAwaitingClick(), "calculating LargeMapRadar remained awaiting click");
             { std::unique_lock lock(frames.mutex); require(frames.condition.wait_for(lock, 2s, [&] { return frames.entered; }), "large-map job never reached capture"); }
             map.cancel(); map.toggleMode();
             { std::lock_guard lock(frames.mutex); frames.release = true; } frames.condition.notify_all();

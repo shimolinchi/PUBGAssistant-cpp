@@ -16,8 +16,10 @@ std::string oneDecimal(double value) {
 namespace {
 C4Settings readSettings(const Config& config) {
     return config.read([](const Json& data) {
-        const auto cfg = data.value("c4_config", Json::object());
-        return C4Settings{cfg.value("target_speed", 60.0), cfg.value("jump_distance_threshold", 20.0)};
+        const auto it = data.find("c4_config");
+        if (it == data.end() || !it->is_object())
+            return C4Settings{};
+        return C4Settings{it->value("target_speed", 60.0), it->value("jump_distance_threshold", 20.0)};
     });
 }
 C4Services defaults(MinimapRadar& minimap) {
@@ -110,15 +112,19 @@ void C4Assistant::setMarkerHex(std::unordered_map<std::string, std::string> hex)
 void C4Assistant::onWeaponDetected(const std::string& weapon, double score) {
     {
         std::lock_guard lock(mutex_);
-        if (stopped_)
+        if (stopped_ || !timer_.observeWeapon(weapon == "C4" && std::isfinite(score) && score >= .5))
             return;
-        timer_.observeWeapon(weapon == "C4" && std::isfinite(score) && score >= .5);
         ++generation_;
         (void)publication_.issue();
     }
     wake_cv_.notify_all();
 }
 void C4Assistant::onMouseLeftPress() {
+    {
+        std::lock_guard lock(mutex_);
+        if (!enabled_ || stopped_ || !timer_.canBegin())
+            return;
+    }
     if (!services_.allowed())
         return;
     const auto now = services_.now();
@@ -135,16 +141,23 @@ void C4Assistant::onMouseLeftPress() {
         wake_cv_.notify_all();
 }
 void C4Assistant::onMouseRightClick(bool pressed) {
-    const auto now = services_.now();
     {
         std::lock_guard lock(mutex_);
-        if (stopped_)
+        if (stopped_ || timer_.phase() != C4Phase::Installing)
             return;
-        timer_.rightButton(pressed, now);
-        ++generation_;
-        (void)publication_.issue();
     }
-    wake_cv_.notify_all();
+    const auto now = services_.now();
+    bool changed = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (!stopped_ && timer_.rightButton(pressed, now)) {
+            ++generation_;
+            (void)publication_.issue();
+            changed = true;
+        }
+    }
+    if (changed)
+        wake_cv_.notify_all();
 }
 bool C4Assistant::updateFrame(std::uint64_t* idle_generation) {
     const auto revision = config_.revision();
@@ -159,7 +172,7 @@ bool C4Assistant::updateFrame(std::uint64_t* idle_generation) {
     C4Timer timer;
     std::uint64_t generation;
     std::string color;
-    std::unordered_map<std::string, std::string> hex;
+    cv::Scalar marker_bgr = hexToBgr("#FFFFFF");
     {
         std::lock_guard lock(mutex_);
         if (!enabled_ || stopped_)
@@ -167,7 +180,8 @@ bool C4Assistant::updateFrame(std::uint64_t* idle_generation) {
         timer = timer_;
         generation = generation_;
         color = selected_color_;
-        hex = hex_;
+        if (const auto it = hex_.find(color); it != hex_.end())
+            marker_bgr = hexToBgr(it->second);
     }
     if (timer.phase() == C4Phase::Installing && !services_.allowed())
         timer.reset();
@@ -189,7 +203,7 @@ bool C4Assistant::updateFrame(std::uint64_t* idle_generation) {
         cmds = {{OverlayCommand::Type::Text, cx - 135, y, 0, 0, 0, "C4安装中，长按鼠标右键取消", hexToBgr("#F39C12"), 1,
                  15}};
     } else if (view.phase == C4Phase::Installed)
-        cmds = commands(view.countdown, view.speed, view.start_prompt, view.jump_prompt, color, hex);
+        cmds = commands(view.countdown, view.speed, view.start_prompt, view.jump_prompt, marker_bgr);
     bool published_idle = false;
     publication_.publishIfLatest(ticket, [&] {
         std::lock_guard lock(mutex_);
@@ -256,9 +270,7 @@ void C4Assistant::updateLoop() {
     }
 }
 std::vector<OverlayCommand> C4Assistant::commands(double countdown, double recommended_speed, bool start_prompt,
-                                                  bool jump_prompt, const std::string& selected_color,
-                                                  const std::unordered_map<std::string, std::string>& hex) {
-    auto bgr = hexToBgr(hex.count(selected_color) ? hex.at(selected_color) : "#FFFFFF");
+                                                  bool jump_prompt, const cv::Scalar& bgr) {
     const double cx = regions_.screenWidth() / 2.0;
     const double y = regions_.screenHeight() * 0.62;
     std::vector<OverlayCommand> cmds;

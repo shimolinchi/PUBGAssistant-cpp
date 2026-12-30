@@ -34,6 +34,9 @@ public:
 
     // 鼠标点击回调。等待模式下记录玩家在大地图上的位置，并启动单帧计算。
     void onMouseClick(int x, int y, bool pressed);
+    [[nodiscard]] bool isAwaitingClick() const noexcept {
+        return awaiting_click_.load(std::memory_order_acquire);
+    }
 
     // 最近一次测得的各颜色标点距离。
     [[nodiscard]] DistanceMap measuredDistance() const;
@@ -49,6 +52,11 @@ private:
 
     // 在 HUD 上显示等待点击、计算中或结果卡片。
     void renderHud(const std::string& prompt = {}, std::uint64_t expected_epoch = 0);
+    void refreshAwaitingClickLocked() noexcept {
+        awaiting_click_.store(
+            waiting_click_ || manual_waiting_first_ || manual_waiting_second_,
+            std::memory_order_release);
+    }
 
     Config& config_;
     RegionManager& regions_;
@@ -58,6 +66,7 @@ private:
     std::condition_variable cv_;
     std::atomic_bool display_{false};
     std::atomic_bool stop_{false};
+    std::atomic_bool awaiting_click_{false};
     bool waiting_click_ = false;
     bool calculating_ = false;
     bool manual_waiting_first_ = false;

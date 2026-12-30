@@ -31,8 +31,7 @@ class C4Assistant {
   private:
     void updateLoop();
     bool updateFrame(std::uint64_t* idle_generation = nullptr);
-    std::vector<OverlayCommand> commands(double, double, bool, bool, const std::string&,
-                                         const std::unordered_map<std::string, std::string>&);
+    std::vector<OverlayCommand> commands(double, double, bool, bool, const cv::Scalar&);
     Config& config_;
     RegionManager& regions_;
     C4Services services_;

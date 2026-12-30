@@ -135,9 +135,9 @@ RegionManager::DisplayInfo resolveGameDisplay(Config& config, const ResourcePath
         }
     }
 
-    config.write([&](Json& data) {
-        data["display_config"]["screens"] = current_snapshot;
-        data["display_config"]["selected_screen"] = Json{
+    Json next_display = Json{
+        {"screens", current_snapshot},
+        {"selected_screen", Json{
             {"index", selected_index},
             {"name", display.name},
             {"left", display.left},
@@ -149,8 +149,13 @@ RegionManager::DisplayInfo resolveGameDisplay(Config& config, const ResourcePath
             {"qt_width", display.qt_width},
             {"qt_height", display.qt_height},
             {"device_pixel_ratio", display.device_pixel_ratio},
-        };
-    });
+        }},
+    };
+    if (!saved.is_object() || saved != next_display) {
+        config.write([&](Json& data) {
+            data["display_config"] = std::move(next_display);
+        });
+    }
     return display;
 }
 
