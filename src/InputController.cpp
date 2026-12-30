@@ -181,9 +181,35 @@ std::optional<bool> InputController::cursorVisibility() noexcept {
 
 int InputController::parseVirtualKey(const std::string& key) {
     std::string k;
+    k.reserve(key.size());
     for (char c : key) {
         if (c != '<' && c != '>' && !std::isspace(static_cast<unsigned char>(c))) {
             k.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+    }
+    if (k.empty()) return 0;
+    if (k.size() == 1) {
+        if (k[0] >= 'a' && k[0] <= 'z') return static_cast<int>('A' + (k[0] - 'a'));
+        if (k[0] >= '0' && k[0] <= '9') return static_cast<int>(k[0]);
+    #ifdef _WIN32
+        const SHORT vk = VkKeyScanA(k[0]);
+        return vk == -1 ? 0 : (vk & 0xff);
+    #else
+        return 0;
+    #endif
+    }
+    if (k[0] == 'f' && k.size() <= 3) {
+        int fn = 0;
+        bool all_digits = true;
+        for (std::size_t i = 1; i < k.size(); ++i) {
+            if (k[i] < '0' || k[i] > '9') {
+                all_digits = false;
+                break;
+            }
+            fn = fn * 10 + (k[i] - '0');
+        }
+        if (all_digits && fn >= 1 && fn <= 24) {
+            return VK_F1 + (fn - 1);
         }
     }
     if (k == "esc" || k == "escape") return 0x1B;
@@ -209,27 +235,6 @@ int InputController::parseVirtualKey(const std::string& key) {
     if (k == "mouse_left" || k == "lbutton") return VK_LBUTTON;
     if (k == "mouse_right" || k == "rbutton") return VK_RBUTTON;
     if (k == "mouse_middle" || k == "mbutton") return VK_MBUTTON;
-    if (k == "f1") return VK_F1;
-    if (k == "f2") return VK_F2;
-    if (k == "f3") return VK_F3;
-    if (k == "f4") return VK_F4;
-    if (k == "f5") return VK_F5;
-    if (k == "f6") return VK_F6;
-    if (k == "f7") return VK_F7;
-    if (k == "f8") return VK_F8;
-    if (k == "f9") return VK_F9;
-    if (k == "f10") return VK_F10;
-    if (k == "f11") return VK_F11;
-    if (k == "f12") return VK_F12;
-    if (k.size() == 1) {
-    #ifdef _WIN32
-        SHORT vk = VkKeyScanA(k[0]);
-        return vk == -1 ? 0 : (vk & 0xff);
-    #else
-        if (k[0] >= 'a' && k[0] <= 'z') return static_cast<int>(std::toupper(static_cast<unsigned char>(k[0])));
-        if (k[0] >= '0' && k[0] <= '9') return static_cast<int>(k[0]);
-    #endif
-    }
     return 0;
 }
 

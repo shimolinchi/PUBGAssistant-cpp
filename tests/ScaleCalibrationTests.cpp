@@ -26,6 +26,13 @@ int main() {
         require(!algorithm.score({},reference,request.region),"empty preview accepted");
         const auto repeated=algorithm.calibrate(request);
         require(repeated && repeated->size==result->size && repeated->score==result->score,"search is not repeatable");
+        cv::Mat weapon_ref(24,48,CV_8UC3,cv::Scalar(0));
+        cv::rectangle(weapon_ref,{8,6},{38,18},cv::Scalar(255,255,255),2);
+        cv::line(weapon_ref,{12,12},{34,12},cv::Scalar(255,255,255),2);
+        cv::Mat weapon_src; cv::resize(weapon_ref,weapon_src,{96,48},0,0,cv::INTER_NEAREST);
+        const auto weapon_res=algorithm.calibrate({weapon_src,weapon_ref,"weapon_region",{48,24},{48,24}});
+        require(weapon_res && weapon_res->size==pubg::RegionSize{48,24} && weapon_res->score>0.99,
+            "weapon_region edge scale calibration failed");
         std::cout<<"Independent template-calibration strategy, known scale, score and invalid inputs passed\n";
         return 0;
     } catch(const std::exception& error) {std::cerr<<error.what()<<'\n';return 1;}

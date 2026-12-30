@@ -11,6 +11,10 @@
 namespace {
 std::vector<INPUT> sent;
 bool fail_send = false;
+bool block_vk_key_scan = false;
+SHORT WINAPI fakeVkKeyScanA(CHAR ch) {
+    return block_vk_key_scan ? static_cast<SHORT>(-1) : ::VkKeyScanA(ch);
+}
 UINT WINAPI fakeSend(UINT count, LPINPUT inputs, int size) {
     if (size != sizeof(INPUT)) throw std::runtime_error("incorrect native INPUT size");
     if (fail_send) { SetLastError(ERROR_ACCESS_DENIED); return 0; }
@@ -21,10 +25,12 @@ void require(bool ok, const char* message) { if (!ok) throw std::runtime_error(m
 }
 // Inspect actual Win32 event construction, without sending any system input.
 #define SendInput fakeSend
+#define VkKeyScanA fakeVkKeyScanA
 #ifndef PUBG_INPUT_SOURCE
 #define PUBG_INPUT_SOURCE "../src/InputController.cpp"
 #endif
 #include PUBG_INPUT_SOURCE
+#undef VkKeyScanA
 #undef SendInput
 
 int main() {
@@ -54,6 +60,15 @@ int main() {
                 InputController::parseVirtualKey("<ctrl>") == VK_CONTROL &&
                 InputController::parseVirtualKey("nonsense") == 0, "key parsing/aliases changed");
 #ifndef PUBG_LEGACY_INPUT
+        block_vk_key_scan = true;
+        require(InputController::parseVirtualKey("f") == 'F' &&
+                InputController::parseVirtualKey("Q") == 'Q' &&
+                InputController::parseVirtualKey("5") == '5' &&
+                InputController::parseVirtualKey("<f13>") == VK_F13 &&
+                InputController::parseVirtualKey("F24") == VK_F24 &&
+                InputController::parseVirtualKey("F25") == 0,
+                "alphanumeric or extended function-key parsing depended on active keyboard layout");
+        block_vk_key_scan = false;
         unsigned long error = 0;
         fail_send = true;
         require(!InputController::trySetVirtualKey(VK_F8, true, &error) && error == ERROR_ACCESS_DENIED,

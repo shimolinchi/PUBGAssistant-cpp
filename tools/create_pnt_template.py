@@ -94,7 +94,11 @@ def trim_to_mask(rgba: np.ndarray, mask: np.ndarray, padding: int = 1) -> np.nda
 
 
 def create_template(input_path: Path, mode_config: dict) -> Tuple[Path, int, Tuple[int, int]]:
-    image = cv2.imdecode(np.fromfile(str(input_path), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    try:
+        raw_bytes = input_path.read_bytes()
+    except OSError as exc:
+        raise RuntimeError(f"无法读取图片：{input_path}") from exc
+    image = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
     if image is None or image.size == 0:
         raise RuntimeError(f"无法读取图片：{input_path}")
 
@@ -114,7 +118,7 @@ def create_template(input_path: Path, mode_config: dict) -> Tuple[Path, int, Tup
     ok, encoded = cv2.imencode(".png", rgba)
     if not ok:
         raise RuntimeError("PNG 编码失败")
-    encoded.tofile(str(out_path))
+    out_path.write_bytes(encoded.tobytes())
     return out_path, int(cv2.countNonZero(rgba[:, :, 3])), (rgba.shape[1], rgba.shape[0])
 
 
