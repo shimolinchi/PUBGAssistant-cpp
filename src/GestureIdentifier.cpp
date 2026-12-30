@@ -12,7 +12,8 @@ GestureIdentifier::GestureIdentifier(const std::filesystem::path& templates_root
     : regions_(regions), fps_(fps), threshold_(threshold),
       capture_factory_(capture_factory ? std::move(capture_factory) : [] { return std::make_unique<ScreenCapture>(); }) {
     templates_ = TemplateMatcher::loadGrayTemplates(templates_root / "gestures");
-    loadTargetSize(*regions_.layoutSnapshot());
+    target_size_layout_ = regions_.layoutSnapshot();
+    loadTargetSize(*target_size_layout_);
 }
 
 void GestureIdentifier::loadTargetSize(const RegionLayout& layout) {
@@ -54,7 +55,10 @@ GestureIdentifier::Callback GestureIdentifier::callbackCopy() const {
 
 std::pair<std::string, double> GestureIdentifier::identifyOnce(IFrameCapture& capture) {
     const auto layout = regions_.layoutSnapshot();
-    loadTargetSize(*layout);
+    if (layout != target_size_layout_) {
+        loadTargetSize(*layout);
+        target_size_layout_ = layout;
+    }
     const auto rect = layout->region("stance_region");
     if (!rect || templates_.empty() || target_w_ <= 0 || target_h_ <= 0) {
         return {"", 0.0};

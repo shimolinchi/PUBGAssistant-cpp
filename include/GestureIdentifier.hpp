@@ -45,6 +45,7 @@ private:
     double threshold_ = 0.65;
     int target_w_ = 0;
     int target_h_ = 0;
+    std::shared_ptr<const RegionLayout> target_size_layout_;
     std::unordered_map<std::string, std::vector<cv::Mat>> templates_;
 
     mutable std::mutex mutex_;

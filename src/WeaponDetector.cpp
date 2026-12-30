@@ -19,7 +19,8 @@ WeaponDetector::WeaponDetector(const std::filesystem::path& templates_root, IReg
     trial_dir_ = templates_root.parent_path() / "icon_methods";
     templates_ = TemplateMatcher::loadWeaponTemplates(templates_root / "weapons");
     icon_model_ = WeaponIconModel::load(templates_root.parent_path() / "models" / "weapon_icons.xml.gz");
-    loadTargetSize(*regions_.layoutSnapshot());
+    target_size_layout_ = regions_.layoutSnapshot();
+    loadTargetSize(*target_size_layout_);
 }
 
 WeaponDetector::~WeaponDetector() {
@@ -73,7 +74,10 @@ WeaponDetector::Match WeaponDetector::identifyOnce(IFrameCapture& capture, IconM
     // Calibration is saved while this detector is alive. Read it on the
     // capture thread so the next frame uses the committed dimensions.
     const auto layout = regions_.layoutSnapshot();
-    loadTargetSize(*layout);
+    if (layout != target_size_layout_) {
+        loadTargetSize(*layout);
+        target_size_layout_ = layout;
+    }
     const auto rect = layout->region("weapon_region");
     if (!rect || (method == IconMethod::Template && templates_.empty()) || target_w_ <= 0 || target_h_ <= 0) {
         return {"", 0.0};
@@ -110,8 +114,14 @@ WeaponDetector::Match WeaponDetector::identifyOnce(IFrameCapture& capture, IconM
 
     std::string best;
     double best_score = 0.0;
+    const std::string* cached_name = nullptr;
+    bool cached_allowed = false;
     for (const auto& tpl : templates_) {
-        if (!allowed(tpl.name)) {
+        if (!cached_name || *cached_name != tpl.name) {
+            cached_name = &tpl.name;
+            cached_allowed = allowed(tpl.name);
+        }
+        if (!cached_allowed) {
             continue;
         }
         if (tpl.edges.rows > current.rows || tpl.edges.cols > current.cols) {

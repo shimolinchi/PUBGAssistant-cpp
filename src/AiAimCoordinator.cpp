@@ -64,11 +64,11 @@ bool sameActivation(const ActivationState& a, const ActivationState& b) noexcept
            a.blocking_ui_open == b.blocking_ui_open;
 }
 
-std::string backendStatusDetail(const AimSnapshot& snapshot) {
-    if (snapshot.detector_backend == "DirectML") {
+std::string backendStatusDetail(std::string_view detector_backend) {
+    if (detector_backend == "DirectML") {
         return "DML";
     }
-    if (snapshot.detector_backend == "CPU") {
+    if (detector_backend == "CPU") {
         return "CPU";
     }
     return "加载";
@@ -201,7 +201,7 @@ void AiAimCoordinator::setEnabled(bool enabled) {
             combat.revision,
             module,
             waiting_for_weapon ? AiAimRuntimeState::Paused : AiAimRuntimeState::Ready,
-            waiting_for_weapon ? "等待武器" : backendStatusDetail(module->snapshot()));
+            waiting_for_weapon ? "等待武器" : backendStatusDetail(module->detectorBackend()));
     } else {
         publishTransitionStatus(generation, true, AiAimRuntimeState::Loading, "加载");
     }
@@ -251,13 +251,12 @@ void AiAimCoordinator::updateCombatContext(
         }
     }
     if (module) {
-        const std::string ready_detail = backendStatusDetail(module->snapshot());
         publishModuleStatus(
             generation,
             combat_revision,
             module,
             waiting_for_weapon ? AiAimRuntimeState::Paused : AiAimRuntimeState::Ready,
-            waiting_for_weapon ? "等待武器" : ready_detail);
+            waiting_for_weapon ? "等待武器" : backendStatusDetail(module->detectorBackend()));
     }
 }
 
@@ -348,7 +347,7 @@ bool AiAimCoordinator::updateConfiguration(
     } else if (module) {
         publishModuleStatus(generation, combat.revision, module,
             combat.weapon.empty() ? AiAimRuntimeState::Paused : AiAimRuntimeState::Ready,
-            combat.weapon.empty() ? "等待武器" : backendStatusDetail(module->snapshot()));
+            combat.weapon.empty() ? "等待武器" : backendStatusDetail(module->detectorBackend()));
     } else {
         publishTransitionStatus(generation, true, AiAimRuntimeState::Loading, "加载");
     }
@@ -618,13 +617,12 @@ void AiAimCoordinator::controlLoop(std::stop_token stop) noexcept {
                 continue;
             }
             finishBuildAttempt(build_attempt);
-            const std::string backend_status = backendStatusDetail(created->snapshot());
             publishModuleStatus(
                 generation,
                 combat.revision,
                 created,
                 combat.weapon.empty() ? AiAimRuntimeState::Paused : AiAimRuntimeState::Ready,
-                combat.weapon.empty() ? "等待武器" : backend_status);
+                combat.weapon.empty() ? "等待武器" : backendStatusDetail(created->detectorBackend()));
         } catch (...) {
             std::string detail;
             try { throw; }

@@ -34,6 +34,7 @@ public:
     void updateActivation(ActivationState state);
     [[nodiscard]] bool submitDetections(DetectionFrame frame);
     void resetTracking();
+    [[nodiscard]] std::string_view detectorBackend() const noexcept;
     [[nodiscard]] AimSnapshot snapshot() const;
 
 private:

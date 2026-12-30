@@ -6,10 +6,20 @@
 #include <cmath>
 #include <stdexcept>
 namespace pubg {
+namespace {
+class ThreadLocalScreenCapture final : public IFrameCapture {
+public:
+    cv::Mat grabBgr(const Rect& rect) const override {
+        thread_local ScreenCapture capture;
+        return capture.grabBgr(rect);
+    }
+};
+} // namespace
+
 MortarMountDetector::MortarMountDetector(Config& config, IRegionLayoutSource& regions)
     : MortarMountDetector(config.paths().templatesDir(), regions) {}
 MortarMountDetector::MortarMountDetector(const std::filesystem::path& root, IRegionLayoutSource& regions, FrameCaptureFactory factory)
-    : regions_(regions), capture_factory_(factory ? std::move(factory) : [] { return std::make_unique<ScreenCapture>(); }) {
+    : regions_(regions), capture_factory_(factory ? std::move(factory) : [] { return std::make_unique<ThreadLocalScreenCapture>(); }) {
     for (const auto* directory : {"others/motar_sign", "others/mortar_sign", "others"}) {
         templates_ = TemplateMatcher::loadFlatGrayTemplates(root / directory, 30, 30);
         if (!templates_.empty()) break;
@@ -27,8 +37,12 @@ bool MortarMountDetector::detectMounted() {
         const auto bgr = capture->grabBgr(*rect);
         if (bgr.empty()) throw std::runtime_error("Mortar mount capture unavailable");
         thread_local cv::Mat resized, gray, result;
-        cv::resize(bgr, resized, {35, 35});
-        cv::cvtColor(resized, gray, cv::COLOR_BGR2GRAY);
+        const cv::Mat* source = &bgr;
+        if (bgr.cols != 35 || bgr.rows != 35) {
+            cv::resize(bgr, resized, {35, 35});
+            source = &resized;
+        }
+        cv::cvtColor(*source, gray, cv::COLOR_BGR2GRAY);
         for (const auto& tpl : templates_) {
             cv::matchTemplate(gray, tpl, result, cv::TM_CCOEFF_NORMED);
             double score = 0; cv::minMaxLoc(result, nullptr, &score);

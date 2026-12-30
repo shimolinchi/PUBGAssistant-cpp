@@ -52,6 +52,10 @@ public:
         stop();
     }
 
+    [[nodiscard]] std::string_view detectorBackend() const noexcept {
+        return detector_backend_;
+    }
+
     bool start() {
         if (active_worker_ == this) {
             return false;
@@ -836,6 +840,7 @@ bool AimModule::submitDetections(DetectionFrame frame) {
     return impl_->submitDetections(std::move(frame));
 }
 void AimModule::resetTracking() { impl_->resetTracking(); }
+std::string_view AimModule::detectorBackend() const noexcept { return impl_->detectorBackend(); }
 AimSnapshot AimModule::snapshot() const { return impl_->snapshot(); }
 
 } // namespace pubg::ai_aim

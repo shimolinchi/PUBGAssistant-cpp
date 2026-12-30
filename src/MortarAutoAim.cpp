@@ -28,14 +28,19 @@ MortarAimServices defaults(Config& config, RegionManager& regions, MinimapRadar&
     MortarAimServices services;
     auto ballistics = std::make_shared<Ballistics>(config);
     services.distance = [&minimap, &large_map, &elevation, ballistics](const std::string& color) -> std::optional<double> {
-        const auto elevations = elevation.measuredElevations();
-        for (const auto& distances : {minimap.measuredDistance(), large_map.measuredDistance()}) {
+        auto resolveFrom = [&](const DistanceMap& distances, const ElevationMap& elevations) -> std::optional<double> {
             const auto found = distances.find(color);
-            if (found == distances.end() || !std::isfinite(found->second) || found->second <= 0) continue;
+            if (found == distances.end() || !std::isfinite(found->second) || found->second <= 0) return {};
             const auto height = elevations.find(color);
-            return height != elevations.end() && height->second > 0 ? ballistics->mortarTrueDistance(found->second, height->second) : found->second;
+            return height != elevations.end() && height->second > 0
+                ? ballistics->mortarTrueDistance(found->second, height->second)
+                : found->second;
+        };
+        const auto elevations = elevation.measuredElevations();
+        if (const auto from_minimap = resolveFrom(minimap.measuredDistance(), elevations)) {
+            return from_minimap;
         }
-        return {};
+        return resolveFrom(large_map.measuredDistance(), elevations);
     };
     services.heading = [&regions](IFrameCapture& capture, const MarkerColor& color) -> std::optional<MortarHeading> {
         const auto layout = regions.layoutSnapshot();

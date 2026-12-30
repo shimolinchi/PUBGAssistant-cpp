@@ -67,6 +67,7 @@ private:
     double threshold_ = 0.55;
     int target_w_ = 160;
     int target_h_ = 50;
+    std::shared_ptr<const RegionLayout> target_size_layout_;
 
     // 已加载的手持武器模板，以及当前允许参与匹配的主武器/特殊武器候选。
     std::optional<WeaponIconModel> icon_model_;
