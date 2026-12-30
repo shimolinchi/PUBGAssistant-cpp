@@ -75,15 +75,20 @@ void RegionCalibrationOverlay::mouseReleaseEvent(QMouseEvent* event) {
     }
     std::string error;
     bool saved = false;
-    if (mode_ == Mode::Scale) {
-        const QPoint first = toPhysical(start_);
-        const QPoint last = toPhysical(current_);
-        saved = regions_.setRealScale(target_name_.toStdString(),
-            std::hypot(last.x() - first.x(), last.y() - first.y()), &error);
-    } else {
-        const Rect box = regionCalibrationRectangle({start_.x(), start_.y()},
-            {current_.x(), current_.y()}, force_square_, regions_.geometry());
-        saved = regions_.setRealRegion(target_name_.toStdString(), box, &error);
+    try {
+        if (mode_ == Mode::Scale) {
+            const QPoint first = toPhysical(start_);
+            const QPoint last = toPhysical(current_);
+            saved = regions_.setRealScale(target_name_.toStdString(),
+                std::hypot(last.x() - first.x(), last.y() - first.y()), &error);
+        } else {
+            const Rect box = regionCalibrationRectangle({start_.x(), start_.y()},
+                {current_.x(), current_.y()}, force_square_, regions_.geometry());
+            saved = regions_.setRealRegion(target_name_.toStdString(), box, &error);
+        }
+    } catch (const std::exception& exception) {
+        error = exception.what();
+        saved = false;
     }
     if (!saved) {
         QMessageBox::warning(this, QStringLiteral("校准保存失败"), QString::fromStdString(error));

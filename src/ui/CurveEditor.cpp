@@ -548,8 +548,14 @@ void CurveEditor::mouseMoveEvent(QMouseEvent* event) {
         const double curve_dy = lock_y ? 0.0 : -screen_dy / plotRect().height() * (curve_max_y - curve_min_y);
         (*c.ys)[pi] = std::clamp((*c.ys)[pi] + curve_dy, curve_min_y, curve_max_y);
     }
+    std::vector<std::vector<double>*> sorted_axes;
+    sorted_axes.reserve(curves_.size());
     for (auto& c : curves_) {
-        sortSharedAxis(c.xs);
+        if (!c.xs) continue;
+        if (std::find(sorted_axes.begin(), sorted_axes.end(), c.xs) == sorted_axes.end()) {
+            sortSharedAxis(c.xs);
+            sorted_axes.push_back(c.xs);
+        }
     }
     drag_start_pos_ = event->position();
     drag_anchor_x_ = target_x;

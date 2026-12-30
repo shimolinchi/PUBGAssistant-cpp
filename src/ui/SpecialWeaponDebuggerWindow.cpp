@@ -8,7 +8,9 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
+#include <map>
 
 #include "ui/Theme.hpp"
 
@@ -226,8 +228,17 @@ void SpecialWeaponDebuggerWindow::bindCurve(const std::string& config_key, const
     const auto cfg = config_.read([&](const Json& data) {
         return data.value(config_key, Json::object());
     });
-    if (cfg.contains(x_key)) for (const auto& v : cfg[x_key]) xs_.push_back(v.get<double>());
-    if (cfg.contains(y_key)) for (const auto& v : cfg[y_key]) ys_.push_back(v.get<double>());
+    auto appendNumericArray = [&](const std::string& key, std::vector<double>& out) {
+        auto it = cfg.find(key);
+        if (it == cfg.end() || !it->is_array()) return;
+        for (const auto& v : *it) {
+            if (!v.is_number()) continue;
+            const double val = v.get<double>();
+            if (std::isfinite(val)) out.push_back(val);
+        }
+    };
+    appendNumericArray(x_key, xs_);
+    appendNumericArray(y_key, ys_);
     const double max_x = xs_.empty() ? 100.0 : std::max(100.0, *std::max_element(xs_.begin(), xs_.end()));
     const auto [min_y, max_y] = paddedYRange(ys_);
     curve_editor_->setAxisLabels(QStringLiteral("下坠比例"));
@@ -263,9 +274,18 @@ void SpecialWeaponDebuggerWindow::bindThrowables(int mode_index) {
     const auto cfg = config_.read([&](const Json& data) {
         return data.value(active_config_, Json::object());
     });
-    if (cfg.contains(active_x_)) for (const auto& v : cfg[active_x_]) xs_.push_back(v.get<double>());
-    if (cfg.contains(active_y_)) for (const auto& v : cfg[active_y_]) ys_.push_back(v.get<double>());
-    if (cfg.contains(active_y2_)) for (const auto& v : cfg[active_y2_]) ys2_.push_back(v.get<double>());
+    auto appendNumericArray = [&](const std::string& key, std::vector<double>& out) {
+        auto it = cfg.find(key);
+        if (it == cfg.end() || !it->is_array()) return;
+        for (const auto& v : *it) {
+            if (!v.is_number()) continue;
+            const double val = v.get<double>();
+            if (std::isfinite(val)) out.push_back(val);
+        }
+    };
+    appendNumericArray(active_x_, xs_);
+    appendNumericArray(active_y_, ys_);
+    appendNumericArray(active_y2_, ys2_);
     const auto [min_x, max_x] = throwableXRange(config_, mode_index);
     const auto [min_y, max_y] = paddedYRange(ys_);
     const auto [right_min_y, right_max_y] = paddedYRange(ys2_);
@@ -371,12 +391,35 @@ void SpecialWeaponDebuggerWindow::addPoint() {
 
 void SpecialWeaponDebuggerWindow::saveAndApply() {
     const bool editing_params = !param_edits_.empty();
+    std::map<std::string, double> parsed_params;
     if (editing_params) {
         for (const auto& [key, edit] : param_edits_) {
             bool ok = false;
             const double val = edit->text().trimmed().toDouble(&ok);
             if (!ok || !std::isfinite(val)) {
                 status_label_->setText(QStringLiteral("参数输入无效，请输入合法数值后再保存。"));
+                return;
+            }
+            parsed_params[key] = val;
+        }
+        if (active_config_ == "c4_config") {
+            if (parsed_params["target_speed"] < 0.0 || parsed_params["jump_distance_threshold"] < 0.0) {
+                status_label_->setText(QStringLiteral("C4 参数不能为负数，请检查后再保存。"));
+                return;
+            }
+        } else if (active_config_ == "mortar_config") {
+            if (parsed_params["direction_auto_aim_step_delay_ms"] < 1.0 ||
+                parsed_params["direction_auto_aim_max_step_px"] <= 0.0) {
+                status_label_->setText(QStringLiteral("迫击炮 PID 间隔需 ≥ 1 ms，单步上限需 > 0 px。"));
+                return;
+            }
+        } else if (active_config_ == "throwables_config") {
+            if (parsed_params["run_jump_run_seconds"] < 0.0 ||
+                parsed_params["jump_delay_after_release"] < 0.0 ||
+                parsed_params["normal_min_dist"] > parsed_params["normal_max_dist"] ||
+                parsed_params["jump_min_dist"] > parsed_params["jump_max_dist"] ||
+                parsed_params["run_jump_min_dist"] > parsed_params["run_jump_max_dist"]) {
+                status_label_->setText(QStringLiteral("投掷物时间参数需 ≥ 0，且各模式最小距离不能大于最大距离。"));
                 return;
             }
         }
@@ -409,8 +452,12 @@ void SpecialWeaponDebuggerWindow::saveAndApply() {
     }
     config_.write([&](Json& data) {
         if (editing_params) {
-            for (const auto& [key, edit] : param_edits_) {
-                data[active_config_][key] = edit->text().trimmed().toDouble();
+            for (const auto& [key, val] : parsed_params) {
+                if (key == "direction_auto_aim_step_delay_ms") {
+                    data[active_config_][key] = std::max(1, static_cast<int>(std::lround(val)));
+                } else {
+                    data[active_config_][key] = val;
+                }
             }
         } else {
             data[active_config_][active_x_] = xs_;

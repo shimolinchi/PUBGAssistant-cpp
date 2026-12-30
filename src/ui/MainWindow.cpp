@@ -2,6 +2,8 @@
 
 #include "PrimaryHotkeys.hpp"
 #include "InputController.hpp"
+#include "TemplateMatcher.hpp"
+#include "TextEncoding.hpp"
 #include "ui/AiAimSettingsWindow.hpp"
 
 #include <QGridLayout>
@@ -212,18 +214,8 @@ QIcon appIconFromPath(const std::filesystem::path& icon_path) {
 }
 
 cv::Mat loadPreviewImage(const QString& image_path) {
-    const std::filesystem::path path = std::filesystem::path(image_path.toStdWString());
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        return {};
-    }
-    std::vector<unsigned char> bytes(
-        (std::istreambuf_iterator<char>(file)),
-        std::istreambuf_iterator<char>());
-    if (bytes.empty()) {
-        return {};
-    }
-    return cv::imdecode(bytes, cv::IMREAD_UNCHANGED);
+    return TemplateMatcher::imreadUnicode(
+        std::filesystem::path(image_path.toStdWString()), cv::IMREAD_UNCHANGED);
 }
 
 QString functionKeyFromNativeScanCode(quint32 scan_code) {
@@ -834,7 +826,9 @@ void MainWindow::buildLaunchTab(QWidget* tab) {
     rate->setToolTip(QStringLiteral("最近一秒完成的武器图标识别次数，包含未识别帧。"));
     auto* timer = new QTimer(rate);
     connect(timer, &QTimer::timeout, rate, [this, rate] {
-        rate->setText(QString::number(weapon_detector_.recognitionHz(), 'f', 1) + " Hz");
+        if (!rate->isVisible()) return;
+        const QString next = QString::number(weapon_detector_.recognitionHz(), 'f', 1) + QStringLiteral(" Hz");
+        if (rate->text() != next) rate->setText(next);
     });
     timer->start(500);
     const std::pair<IconMethod, QString> methods[] = {
@@ -1124,12 +1118,10 @@ void MainWindow::openRegionCalibrationWindow() {
                     if (!std::filesystem::exists(dir) || !std::filesystem::is_directory(dir)) continue;
                     for (const auto& entry : std::filesystem::directory_iterator(dir)) {
                         if (!entry.is_regular_file()) continue;
-                        auto ext = entry.path().extension().string();
-                        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) {
-                            return static_cast<char>(std::tolower(ch));
-                        });
-                        if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp") {
-                            return QString::fromStdWString(entry.path().wstring());
+                        const auto& p = entry.path();
+                        if (hasExtensionIgnoreCase(p, L".png") || hasExtensionIgnoreCase(p, L".jpg") ||
+                            hasExtensionIgnoreCase(p, L".jpeg") || hasExtensionIgnoreCase(p, L".bmp")) {
+                            return QString::fromStdWString(p.wstring());
                         }
                     }
                 }
@@ -1146,20 +1138,19 @@ void MainWindow::openRegionCalibrationWindow() {
             return;
         }
         cv::Mat image_mat = loadPreviewImage(image_path);
+        QImage image;
         if (!image_mat.empty()) {
             if (image_mat.channels() == 4) {
                 cv::cvtColor(image_mat, image_mat, cv::COLOR_BGRA2RGBA);
+                image = QImage(image_mat.data, image_mat.cols, image_mat.rows,
+                               static_cast<int>(image_mat.step), QImage::Format_RGBA8888).copy();
             } else if (image_mat.channels() == 3) {
-                cv::cvtColor(image_mat, image_mat, cv::COLOR_BGR2RGB);
+                image = QImage(image_mat.data, image_mat.cols, image_mat.rows,
+                               static_cast<int>(image_mat.step), QImage::Format_BGR888).copy();
             } else if (image_mat.channels() == 1) {
-                cv::cvtColor(image_mat, image_mat, cv::COLOR_GRAY2RGB);
+                image = QImage(image_mat.data, image_mat.cols, image_mat.rows,
+                               static_cast<int>(image_mat.step), QImage::Format_Grayscale8).copy();
             }
-        }
-        QImage image;
-        if (!image_mat.empty()) {
-            const QImage::Format format = image_mat.channels() == 4 ? QImage::Format_RGBA8888 : QImage::Format_RGB888;
-            image = QImage(image_mat.data, image_mat.cols, image_mat.rows,
-                           static_cast<int>(image_mat.step), format).copy();
         }
         if (image.isNull()) {
             preview->setPixmap({});
@@ -1399,12 +1390,23 @@ void MainWindow::selectMap(int index) {
     QStringList full{QStringLiteral("艾伦格 (Erangel)"), QStringLiteral("米拉玛 (Miramar)"), QStringLiteral("泰戈 (Taego)"), QStringLiteral("荣都 (Rondo)"), QStringLiteral("帝斯顿 (Deston)"), QStringLiteral("维寒迪 (Vikendi)")};
     for (int i = 0; i < map_buttons_.size(); ++i) map_buttons_[i]->setActive(i == index);
     if (index >= 0 && index < full.size()) {
-        map_points_.setMap(full[index].toStdString());
-        config_.write([&](Json& data) {
-            data["ui_state"]["map_index"] = index;
-            data["ui_state"]["map_name"] = full[index].toStdString();
+        const std::string map_name = full[index].toStdString();
+        map_points_.setMap(map_name);
+        const bool already_matches = config_.read([&](const Json& data) {
+            auto ui_it = data.find("ui_state");
+            if (ui_it == data.end() || !ui_it->is_object()) return false;
+            auto idx_it = ui_it->find("map_index");
+            auto name_it = ui_it->find("map_name");
+            return idx_it != ui_it->end() && idx_it->is_number_integer() && idx_it->get<int>() == index &&
+                   name_it != ui_it->end() && name_it->is_string() && name_it->get_ref<const std::string&>() == map_name;
         });
-        config_.save();
+        if (!already_matches) {
+            config_.write([&](Json& data) {
+                data["ui_state"]["map_index"] = index;
+                data["ui_state"]["map_name"] = map_name;
+            });
+            config_.save();
+        }
     }
 }
 
@@ -1412,12 +1414,23 @@ void MainWindow::selectMarkerSize(int index) {
     QStringList keys{"small", "medium", "large"};
     for (int i = 0; i < size_buttons_.size(); ++i) size_buttons_[i]->setActive(i == index);
     if (index >= 0 && index < keys.size()) {
-        map_points_.setMarkerSize(keys[index].toStdString());
-        config_.write([&](Json& data) {
-            data["ui_state"]["marker_size_index"] = index;
-            data["ui_state"]["marker_size"] = keys[index].toStdString();
+        const std::string size_key = keys[index].toStdString();
+        map_points_.setMarkerSize(size_key);
+        const bool already_matches = config_.read([&](const Json& data) {
+            auto ui_it = data.find("ui_state");
+            if (ui_it == data.end() || !ui_it->is_object()) return false;
+            auto idx_it = ui_it->find("marker_size_index");
+            auto size_it = ui_it->find("marker_size");
+            return idx_it != ui_it->end() && idx_it->is_number_integer() && idx_it->get<int>() == index &&
+                   size_it != ui_it->end() && size_it->is_string() && size_it->get_ref<const std::string&>() == size_key;
         });
-        config_.save();
+        if (!already_matches) {
+            config_.write([&](Json& data) {
+                data["ui_state"]["marker_size_index"] = index;
+                data["ui_state"]["marker_size"] = size_key;
+            });
+            config_.save();
+        }
     }
 }
 
@@ -1425,11 +1438,25 @@ void MainWindow::selectPntColorMode(const QString& mode) {
     for (auto it = pnt_mode_buttons_.begin(); it != pnt_mode_buttons_.end(); ++it) {
         it.value()->setActive(it.key() == mode);
     }
-    config_.write([&](Json& data) {
-        data["pnt_color_mode"] = mode.toStdString();
-        data["ui_state"]["pnt_color_mode"] = mode.toStdString();
+    const std::string mode_str = mode.toStdString();
+    const bool already_matches = config_.read([&](const Json& data) {
+        auto root_it = data.find("pnt_color_mode");
+        auto ui_it = data.find("ui_state");
+        if (root_it == data.end() || !root_it->is_string() || root_it->get_ref<const std::string&>() != mode_str) {
+            return false;
+        }
+        if (ui_it == data.end() || !ui_it->is_object()) return false;
+        auto ui_mode_it = ui_it->find("pnt_color_mode");
+        return ui_mode_it != ui_it->end() && ui_mode_it->is_string() &&
+               ui_mode_it->get_ref<const std::string&>() == mode_str;
     });
-    config_.save();
+    if (!already_matches) {
+        config_.write([&](Json& data) {
+            data["pnt_color_mode"] = mode_str;
+            data["ui_state"]["pnt_color_mode"] = mode_str;
+        });
+        config_.save();
+    }
     if (callbacks_.sync_marker_colors) callbacks_.sync_marker_colors();
 }
 void MainWindow::toggleDebugOverlay() {

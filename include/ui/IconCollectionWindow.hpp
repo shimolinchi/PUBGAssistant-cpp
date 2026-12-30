@@ -10,6 +10,7 @@ class QComboBox;
 class QLabel;
 class QPushButton;
 class QSpinBox;
+class QTimer;
 
 namespace pubg::ui {
 
@@ -33,6 +34,7 @@ private:
     QPushButton* toggle_;
     QPushButton* destination_;
     QLabel* state_;
+    QTimer* refresh_ = nullptr;
     QString session_;
     std::atomic_int count_{0};
     std::atomic_bool waiting_{false};

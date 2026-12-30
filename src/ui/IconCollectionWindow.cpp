@@ -53,14 +53,15 @@ IconCollectionWindow::IconCollectionWindow(IRegionLayoutSource& regions, const Q
     state_->setWordWrap(true);
     form->addRow(state_);
     connect(toggle_, &QPushButton::clicked, this, &IconCollectionWindow::toggle);
-    auto* refresh = new QTimer(this);
-    connect(refresh, &QTimer::timeout, this, [this] { if (worker_.joinable()) showState(); });
-    refresh->start(250);
+    refresh_ = new QTimer(this);
+    refresh_->setInterval(250);
+    connect(refresh_, &QTimer::timeout, this, [this] { if (worker_.joinable()) showState(); });
 }
 
 IconCollectionWindow::~IconCollectionWindow() { stop(); }
 
 void IconCollectionWindow::stop() {
+    if (refresh_) refresh_->stop();
     if (!worker_.joinable()) return;
     ++generation_;
     worker_.request_stop();
@@ -109,6 +110,7 @@ void IconCollectionWindow::toggle() {
         try {
             auto capture = capture_();
             if (!capture) throw std::runtime_error("Capture unavailable");
+            std::vector<uchar> png;
             while (!stopToken.stop_requested()) {
                 const auto next = std::chrono::steady_clock::now() + interval;
                 waiting_ = !foreground_ || !foreground_();
@@ -121,7 +123,7 @@ void IconCollectionWindow::toggle() {
                         if (bgr.type() != CV_8UC3 || bgr.cols != rect->width || bgr.rows != rect->height) {
                             error = tr("截图失败或尺寸与武器图标区域不符"); break;
                         }
-                        std::vector<uchar> png;
+                        png.clear();
                         if (!cv::imencode(".png", bgr, png)) { error = tr("PNG 编码失败"); break; }
                         QSaveFile file(dir.filePath(QString("%1.png").arg(count_.load() + 1, 7, 10, QChar('0'))));
                         const auto size = static_cast<qint64>(png.size());
@@ -145,6 +147,7 @@ void IconCollectionWindow::toggle() {
     labels_->setEnabled(false);
     frequency_->setEnabled(false);
     destination_->setEnabled(false);
+    if (refresh_) refresh_->start();
     showState();
 }
 } // namespace pubg::ui
