@@ -13,12 +13,22 @@ Config::Config(ResourcePaths paths) : paths_(std::move(paths)) {}
 
 bool Config::load() {
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    std::lock_guard disk_lock(persistence_mutex_);
+    persisted_base_valid_ = false;
+    persisted_map_valid_ = false;
+    persisted_recoil_valid_ = false;
+    persisted_special_valid_ = false;
     revision_.fetch_add(1, std::memory_order_release);
     if (!loadJsonFile(paths_.configFile(), data_) || !data_.is_object()) {
         data_ = Json::object();
         return false;
     }
-    return mergeSplitConfig();
+    if (!mergeSplitConfig()) {
+        return false;
+    }
+    persisted_base_document_ = baseConfigWithoutSplitSections();
+    persisted_base_valid_ = true;
+    return true;
 }
 
 bool Config::loadRegionProfile(int width, int height) {
@@ -61,14 +71,34 @@ bool Config::loadSelectedRegionProfile(int normalized_w, int normalized_h) {
 bool Config::save() {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     std::lock_guard disk_lock(persistence_mutex_);
-    const bool ok_main = saveJsonFile(paths_.configFile(), baseConfigWithoutSplitSections());
+    auto saveSectionIfDirty = [&](const std::filesystem::path& path,
+                                  Json current,
+                                  Json& persisted,
+                                  bool& persisted_valid) {
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(path, ec);
+        if (!ec && exists && persisted_valid && current == persisted) {
+            return true;
+        }
+        if (!saveJsonFile(path, current)) {
+            persisted_valid = false;
+            return false;
+        }
+        persisted = std::move(current);
+        persisted_valid = true;
+        return true;
+    };
+    const bool ok_main = saveSectionIfDirty(
+        paths_.configFile(), baseConfigWithoutSplitSections(), persisted_base_document_, persisted_base_valid_);
     const bool ok_map = data_.contains("map_data")
-        ? saveJsonFile(paths_.mapDataFile(), data_["map_data"])
+        ? saveSectionIfDirty(paths_.mapDataFile(), data_["map_data"], persisted_map_document_, persisted_map_valid_)
         : true;
     const bool ok_recoil = data_.contains("recoil_settings")
-        ? saveJsonFile(paths_.recoilSettingsFile(), data_["recoil_settings"])
+        ? saveSectionIfDirty(
+              paths_.recoilSettingsFile(), data_["recoil_settings"], persisted_recoil_document_, persisted_recoil_valid_)
         : true;
-    const bool ok_special = saveJsonFile(paths_.specialAssistantsFile(), specialAssistantsConfig());
+    const bool ok_special = saveSectionIfDirty(
+        paths_.specialAssistantsFile(), specialAssistantsConfig(), persisted_special_document_, persisted_special_valid_);
     bool ok_region = true;
     if (hasActiveRegionProfile()) {
         Json profile = regionProfileConfig();
@@ -158,7 +188,7 @@ bool Config::regionProfileUnchangedOnDisk(const Json& expected, bool existed, st
 bool Config::loadJsonFile(const std::filesystem::path& path, Json& out) const {
     std::ifstream in(path);
     if (!in) {
-        std::cerr << "[config] cannot open " << path << "\n";
+        std::cerr << "[config] cannot open " << utf8Path(path) << "\n";
         out = Json::object();
         return false;
     }
@@ -166,7 +196,7 @@ bool Config::loadJsonFile(const std::filesystem::path& path, Json& out) const {
         out = Json::parse(in);
         return !in.bad();
     } catch (const std::exception& e) {
-        std::cerr << "[config] parse failed in " << path << ": " << e.what() << "\n";
+        std::cerr << "[config] parse failed in " << utf8Path(path) << ": " << e.what() << "\n";
         out = Json::object();
         return false;
     }
@@ -186,9 +216,9 @@ bool Config::saveJsonFile(const std::filesystem::path& path, const Json& data) c
         detail::AtomicFile file(path);
         std::string error;
         if (file.stage(data.dump(4), error) && file.commit(true, error)) return true;
-        std::cerr << "[config] cannot save " << path << ": " << error << "\n";
+        std::cerr << "[config] cannot save " << utf8Path(path) << ": " << error << "\n";
     } catch (const std::exception& error) {
-        std::cerr << "[config] cannot save " << path << ": " << error.what() << "\n";
+        std::cerr << "[config] cannot save " << utf8Path(path) << ": " << error.what() << "\n";
     }
     return false;
 }
@@ -204,17 +234,24 @@ bool Config::mergeSplitConfig() {
     };
     if (!loadSection(paths_.mapDataFile())) return false;
     if (split.is_object()) {
+        persisted_map_document_ = split;
+        persisted_map_valid_ = true;
         data_["map_data"] = std::move(split);
     }
     if (!loadSection(paths_.recoilSettingsFile())) return false;
     if (split.is_object()) {
+        persisted_recoil_document_ = split;
+        persisted_recoil_valid_ = true;
         data_["recoil_settings"] = std::move(split);
     }
     if (!loadSection(paths_.specialAssistantsFile())) return false;
-    if (split.is_object()) {
+    const bool had_special_file = split.is_object();
+    if (had_special_file) {
         for (auto it = split.begin(); it != split.end(); ++it) {
             data_[it.key()] = it.value();
         }
+        persisted_special_document_ = specialAssistantsConfig();
+        persisted_special_valid_ = (persisted_special_document_ == split);
     }
     std::error_code ai_aim_error;
     if (std::filesystem::exists(paths_.aiAimSettingsFile(), ai_aim_error) && !ai_aim_error) {
@@ -230,26 +267,25 @@ bool Config::mergeSplitConfig() {
 }
 
 Json Config::baseConfigWithoutSplitSections() const {
-    Json base = data_;
-    base.erase("map_data");
-    base.erase("recoil_settings");
-    base.erase("real_regions");
-    base.erase("real_scales");
-    base.erase("region_scaling_settings");
     std::error_code ai_aim_error;
-    if (std::filesystem::exists(paths_.aiAimSettingsFile(), ai_aim_error) && !ai_aim_error) {
-        base.erase("ai_aim");
+    const bool has_split_ai_aim =
+        std::filesystem::exists(paths_.aiAimSettingsFile(), ai_aim_error) && !ai_aim_error;
+    Json base = Json::object();
+    if (!data_.is_object()) {
+        return base;
     }
-    static constexpr std::array<const char*, 6> special_keys = {
-        "throwables_config",
-        "rocket_config",
-        "vss_config",
-        "crossbow_config",
-        "c4_config",
-        "mortar_config",
-    };
-    for (const auto* key : special_keys) {
-        base.erase(key);
+    for (auto it = data_.begin(); it != data_.end(); ++it) {
+        const std::string& key = it.key();
+        if (key == "map_data" || key == "recoil_settings" ||
+            key == "real_regions" || key == "real_scales" ||
+            key == "region_scaling_settings" ||
+            key == "throwables_config" || key == "rocket_config" ||
+            key == "vss_config" || key == "crossbow_config" ||
+            key == "c4_config" || key == "mortar_config" ||
+            (has_split_ai_aim && key == "ai_aim")) {
+            continue;
+        }
+        base[key] = it.value();
     }
     return base;
 }

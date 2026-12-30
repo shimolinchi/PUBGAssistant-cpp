@@ -112,6 +112,14 @@ private:
     // Disk-baseline metadata is also protected by persistence_mutex_ for shared-lock saves.
     mutable Json region_profile_document_ = Json::object();
     mutable bool region_profile_exists_ = false;
+    mutable Json persisted_base_document_ = Json::object();
+    mutable bool persisted_base_valid_ = false;
+    mutable Json persisted_map_document_ = Json::object();
+    mutable bool persisted_map_valid_ = false;
+    mutable Json persisted_recoil_document_ = Json::object();
+    mutable bool persisted_recoil_valid_ = false;
+    mutable Json persisted_special_document_ = Json::object();
+    mutable bool persisted_special_valid_ = false;
     std::atomic_uint64_t revision_{0};
     int active_region_w_ = 0;
     int active_region_h_ = 0;

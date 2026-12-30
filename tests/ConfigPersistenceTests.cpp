@@ -78,6 +78,28 @@ int main(int argc, char** argv) {
             "saving calibration discarded unknown profile metadata");
         { std::ofstream output(profile); output << "broken calibration"; }
         require(!config.loadRegionProfile(1920, 1080), "corrupt calibration was treated as missing");
+
+        // Selective dirty-section persistence: changing ui_state in config.json must not rewrite
+        // unchanged split files (recoil_settings.json / map_data.json / special_assistants.json).
+        { std::ofstream output(root / "config/map_data.json"); output << "{\"Erangel\":[1,2,3]}"; }
+        { std::ofstream output(root / "config/recoil_settings.json"); output << "{\"recoil_delay\":12}"; }
+        { std::ofstream output(root / "config/special_assistants.json"); output << "{\"c4_config\":{\"target_speed\":60}}"; }
+        require(config.load(), "split-section fixture failed to load");
+#ifdef _WIN32
+        HANDLE locked_recoil = CreateFileW((root / "config/recoil_settings.json").c_str(), GENERIC_READ,
+            FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(locked_recoil != INVALID_HANDLE_VALUE, "cannot lock unchanged recoil_settings.json");
+        {
+            const pubg::ScopeExit close_recoil([&]() noexcept { CloseHandle(locked_recoil); });
+            config.write([](pubg::Json& data) { data["ui_state"]["switches"]["recoil"] = true; });
+            require(config.save(), "ui_state save unnecessarily rewrote unchanged recoil_settings.json");
+        }
+#endif
+        config.write([](pubg::Json& data) { data["recoil_settings"]["recoil_delay"] = 8; });
+        require(config.save(), "dirty recoil_settings failed to save");
+        require(pubg::Json::parse(read(root / "config/recoil_settings.json")).at("recoil_delay") == 8,
+            "dirty recoil_settings was not persisted");
+
         { std::ofstream output(root / "config/recoil_settings.json"); output << "broken recoil settings"; }
         require(!config.load(), "corrupt recoil settings silently became defaults");
         std::cout << "Atomic ordinary settings, retry, precision and concurrent saves passed\n";
