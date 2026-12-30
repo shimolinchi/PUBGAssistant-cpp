@@ -764,6 +764,17 @@ void App::loadUiState() {
 }
 
 void App::saveSwitchState(const std::string& key, bool enabled) {
+    const bool already_matches = config_.read([&](const Json& data) {
+        const auto ui = data.find("ui_state");
+        if (ui == data.end() || !ui->is_object()) return false;
+        const auto switches = ui->find("switches");
+        if (switches == ui->end() || !switches->is_object()) return false;
+        const auto slot = switches->find(key);
+        return slot != switches->end() && slot->is_boolean() && slot->get<bool>() == enabled;
+    });
+    if (already_matches) {
+        return;
+    }
     config_.write([&](Json& data) {
         data["ui_state"]["switches"][key] = enabled;
     });
@@ -1734,6 +1745,7 @@ void App::startAiStateMonitor() {
     }
     ai_state_worker_ = std::jthread([this](std::stop_token stop) {
         AiAimRuntimeErrorTracker error_tracker;
+        bool had_active_sample = false;
         while (!stop.stop_requested()) {
             const bool game_foreground = input_.physical.isGameForeground();
             const auto cursor_visibility = InputController::cursorVisibility();
@@ -1765,6 +1777,7 @@ void App::startAiStateMonitor() {
                         observed_session,
                         ai_aim_session_revision_);
                     if (sample_accepted) {
+                        had_active_sample = true;
                         if (status_hud_) {
                             status_hud_->setAiSnapshot(snapshot,
                                 ai_aim_settings_.display.target_boxes,
@@ -1801,14 +1814,22 @@ void App::startAiStateMonitor() {
             } else {
                 error_tracker.reset();
                 bool cleared = false;
+                bool reset_hud_snapshot = false;
+                bool boxes = false;
+                int max_age = 80;
                 {
                     std::lock_guard lock(state_mutex_);
                     cleared = !ai_aim_runtime_error_.empty();
                     ai_aim_runtime_error_.clear();
-                    if (status_hud_) {
-                        status_hud_->setAiSnapshot({}, ai_aim_settings_.display.target_boxes,
-                            ai_aim_settings_.algorithm.tracking.max_frame_age_ms);
+                    if (had_active_sample) {
+                        had_active_sample = false;
+                        reset_hud_snapshot = true;
+                        boxes = ai_aim_settings_.display.target_boxes;
+                        max_age = ai_aim_settings_.algorithm.tracking.max_frame_age_ms;
                     }
+                }
+                if (reset_hud_snapshot && status_hud_) {
+                    status_hud_->setAiSnapshot({}, boxes, max_age);
                 }
                 if (cleared) {
                     updateStatusHud();

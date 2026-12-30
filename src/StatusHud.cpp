@@ -265,19 +265,23 @@ std::string StatusHud::displayWeaponName(const std::string& name) const {
 }
 
 std::string StatusHud::formatWeapon(const WeaponSlotInfo& info) const {
-    std::vector<std::string> parts;
-    parts.push_back(displayWeaponName(info.name));
-    if (!info.scope.empty()) parts.push_back(mapped(kScopeNames, info.scope));
-    if (!info.grip.empty()) parts.push_back(mapped(kGripNames, info.grip));
-    if (!info.muzzle.empty()) parts.push_back(mapped(kMuzzleNames, info.muzzle));
-    if (!info.stock.empty()) parts.push_back(mapped(kStockNames, info.stock));
-
-    std::ostringstream out;
-    for (size_t i = 0; i < parts.size(); ++i) {
-        if (i) out << " | ";
-        out << parts[i];
-    }
-    return out.str();
+    std::string out = displayWeaponName(info.name);
+    out.reserve(out.size() + 48);
+    auto appendPart = [&](const std::unordered_map<std::string, std::string>& map, const std::string& value) {
+        if (!value.empty()) {
+            out += " | ";
+            if (const auto it = map.find(value); it != map.end()) {
+                out += it->second;
+            } else {
+                out += value;
+            }
+        }
+    };
+    appendPart(kScopeNames, info.scope);
+    appendPart(kGripNames, info.grip);
+    appendPart(kMuzzleNames, info.muzzle);
+    appendPart(kStockNames, info.stock);
+    return out;
 }
 
 cv::Scalar StatusHud::statusColor(const std::string& name) const {
@@ -292,6 +296,26 @@ cv::Scalar StatusHud::statusColor(const std::string& name) const {
 
 void StatusHud::render() {
     const auto render_revision = render_publication_.issue();
+    struct DisplayNumbers {
+        double font_size = 13.0;
+        double line_gap = 25.0;
+        double offset_x = 0.0;
+        double offset_y = 0.0;
+        double text_alpha = 1.0;
+    };
+    const DisplayNumbers disp = config_.read([](const Json& root) {
+        DisplayNumbers values;
+        const auto ui = root.find("ui_state");
+        if (ui == root.end() || !ui->is_object()) return values;
+        const auto d = ui->find("display");
+        if (d == ui->end() || !d->is_object()) return values;
+        values.font_size = displayNumber(*d, "status_font_size", 13.0);
+        values.line_gap = displayNumber(*d, "status_line_gap", 25.0);
+        values.offset_x = displayNumber(*d, "status_offset_x", 0.0);
+        values.offset_y = displayNumber(*d, "status_offset_y", 0.0);
+        values.text_alpha = displayNumber(*d, "status_text_alpha", 1.0);
+        return values;
+    });
     std::string temporary_message;
     std::string temporary_message_color_hex;
     {
@@ -302,7 +326,6 @@ void StatusHud::render() {
     std::vector<OverlayCommand> cmds;
     {
         std::lock_guard lock(mutex_);
-        const Json display_cfg = displaySettings(config_);
         const AiAimTargetOverlayState target_state{
             display_enabled_, ai_aim_enabled_, ai_boxes_enabled_,
             regions_.screenLeft(), regions_.screenTop(),
@@ -313,15 +336,14 @@ void StatusHud::render() {
                 0, "", cv::Scalar(0, outline.green, outline.red),
                 outline.width, 18, outline.alpha});
         }
-        const auto layout = statusHudLayout(displayNumber(display_cfg, "status_font_size", 13.0),
-                                            displayNumber(display_cfg, "status_line_gap", 25.0));
+        const auto layout = statusHudLayout(disp.font_size, disp.line_gap);
         const auto position = statusHudPosition(regions_.screenWidth(), regions_.screenHeight(),
-            displayNumber(display_cfg, "status_offset_x", 0.0), displayNumber(display_cfg, "status_offset_y", 0.0), layout);
+            disp.offset_x, disp.offset_y, layout);
         const double base_x = position.x;
         const double top_y = position.y;
         const double font = layout.font_size;
         const double line_gap = layout.line_gap;
-        const int text_alpha = static_cast<int>(std::round(std::clamp(displayNumber(display_cfg, "status_text_alpha", 1.0), 0.0, 1.0) * 255.0));
+        const int text_alpha = static_cast<int>(std::round(std::clamp(disp.text_alpha, 0.0, 1.0) * 255.0));
         double y = top_y + 5.0;
 
         if (marker_indicator_visible_) {

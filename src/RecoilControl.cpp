@@ -49,11 +49,12 @@ void RecoilControl::shutdown() {
     {
         std::lock_guard lock(mutex_);
         firing_ = false; fire_start_ = 0;
-        breath_.stop(); sg_action_.stop();
+        breath_.stop(); sg_action_.cancel();
 #if PUBG_ENABLE_INPUT_CONTROL
         releaseFireKey(settings_.fire_key);
 #endif
     }
+    sg_action_.stop();
     recoil_motion_channel_->closeAndFence();
     breath_motion_channel_->closeAndFence();
     worker_.stop();
@@ -126,7 +127,7 @@ void RecoilControl::setEnabled(bool enabled) {
     if (!enabled) {
         {
             std::lock_guard lock(mutex_);
-            sg_action_.stop();
+            sg_action_.cancel();
             firing_ = false;
             fire_start_ = 0.0;
 #if PUBG_ENABLE_INPUT_CONTROL
@@ -134,6 +135,7 @@ void RecoilControl::setEnabled(bool enabled) {
 #endif
             breath_.stop();
         }
+        sg_action_.stop();
         recoil_motion_channel_->closeAndFence();
         breath_motion_channel_->closeAndFence();
         return;
@@ -160,6 +162,7 @@ void RecoilControl::setFeatureEnabled(const std::string& key, bool enabled) {
     bool update_recoil_channel = false;
     bool update_breath_channel = false;
     bool recoil_channel_enabled = false;
+    bool stop_sg_action = false;
     {
         std::lock_guard lock(mutex_);
         if (key == "auto_recoil") {
@@ -180,10 +183,16 @@ void RecoilControl::setFeatureEnabled(const std::string& key, bool enabled) {
             }
         } else if (key == "sg_peek") {
             sg_quick_peek_enabled_ = enabled;
-            if (!enabled) sg_action_.stop();
+            if (!enabled) {
+                sg_action_.cancel();
+                stop_sg_action = true;
+            }
         }
         recoil_channel_enabled = enabled_ && (auto_recoil_enabled_ || dmr_tap_enabled_);
         update_breath_channel = update_breath_channel || (key == "sr_breath");
+    }
+    if (stop_sg_action) {
+        sg_action_.stop();
     }
     if (update_recoil_channel) {
         if (recoil_channel_enabled) {
@@ -202,28 +211,37 @@ void RecoilControl::setFeatureEnabled(const std::string& key, bool enabled) {
 }
 
 void RecoilControl::updateCurrentWeapon(const std::string& weapon) {
-    std::lock_guard lock(mutex_);
-    if (weapon == current_weapon_) {
-        return;
+    {
+        std::lock_guard lock(mutex_);
+        if (weapon == current_weapon_) {
+            return;
+        }
+        applyCurrentWeaponConfigLocked(weapon);
     }
-    applyCurrentWeaponConfigLocked(weapon);
+    sg_action_.stop();
 }
 
 void RecoilControl::updateObservation(const RecoilObservation& observation) {
-    std::lock_guard lock(mutex_);
-    if (observation.revision <= host_revision_) return;
-    const bool changed_weapon = current_weapon_ != observation.weapon;
-    if (changed_weapon) {
-        applyCurrentWeaponConfigLocked(observation.weapon);
-        applyAttachmentsLocked({});
+    bool changed_weapon = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (observation.revision <= host_revision_) return;
+        changed_weapon = current_weapon_ != observation.weapon;
+        if (changed_weapon) {
+            applyCurrentWeaponConfigLocked(observation.weapon);
+            applyAttachmentsLocked({});
+        }
+        if (observation.attachments) applyAttachmentsLocked(*observation.attachments);
+        if (!observation.stance.empty()) stance_ = observation.stance;
+        host_revision_ = observation.revision;
     }
-    if (observation.attachments) applyAttachmentsLocked(*observation.attachments);
-    if (!observation.stance.empty()) stance_ = observation.stance;
-    host_revision_ = observation.revision;
+    if (changed_weapon) {
+        sg_action_.stop();
+    }
 }
 
 void RecoilControl::applyCurrentWeaponConfigLocked(const std::string& weapon) {
-    sg_action_.stop();
+    sg_action_.cancel();
     const bool was_sg = weapon_type_ == "sg";
     current_weapon_ = weapon;
     firing_ = false;
@@ -387,10 +405,13 @@ void RecoilControl::workerLoop() {
             // Defer it until the physical mouse button is up so an editor save cannot
             // turn a held automatic burst into a single shot.
             if (!left && reload_requested_.exchange(false)) {
-                std::lock_guard lock(mutex_);
-                const std::string weapon = current_weapon_;
-                loadConfig();
-                applyCurrentWeaponConfigLocked(weapon);
+                {
+                    std::lock_guard lock(mutex_);
+                    const std::string weapon = current_weapon_;
+                    loadConfig();
+                    applyCurrentWeaponConfigLocked(weapon);
+                }
+                sg_action_.stop();
             }
             {
                 std::lock_guard lock(mutex_);
