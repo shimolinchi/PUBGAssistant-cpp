@@ -26,7 +26,12 @@ public:
 
 private:
 #ifdef _WIN32
-    HDC screen_dc_ = nullptr;
+    void releaseSurface() const noexcept;
+    mutable HDC mem_dc_ = nullptr;
+    mutable HBITMAP bitmap_ = nullptr;
+    mutable int cached_width_ = 0;
+    mutable int cached_height_ = 0;
+    mutable cv::Mat bgra_;
 #endif
 };
 

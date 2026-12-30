@@ -1,17 +1,19 @@
 param([Parameter(Mandatory=$true)][string]$SourceDir,
       [Parameter(Mandatory=$true)][string]$StageDir,
-      [Parameter(Mandatory=$true)][string]$BackupDir)
+      [Parameter(Mandatory=$true)][string]$BackupDir,
+      [switch]$SkipProcessDetection)
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path -LiteralPath $SourceDir).Path
-$release = Join-Path $root 'release'
-$stage = (Resolve-Path -LiteralPath $StageDir).Path
-$backup = [IO.Path]::GetFullPath($BackupDir)
+$root = (Resolve-Path -LiteralPath $SourceDir).Path.TrimEnd('\','/')
+$release = [IO.Path]::GetFullPath((Join-Path $root 'release')).TrimEnd('\','/')
+$stage = (Resolve-Path -LiteralPath $StageDir).Path.TrimEnd('\','/')
+$backup = [IO.Path]::GetFullPath($BackupDir).TrimEnd('\','/')
 if (!$stage.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -or
     !$backup.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -or
-    (Test-Path -LiteralPath $backup) -or $stage -eq $release) { throw 'Invalid staging or backup location.' }
+    (Test-Path -LiteralPath $backup) -or $stage.Equals($release, [StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid staging or backup location.' }
 function Check-Closed {
+    if ($SkipProcessDetection) { return }
     Get-Process PUBGAssistant-cpp -ErrorAction SilentlyContinue | ForEach-Object {
-        if (!$_.Path -or [IO.Path]::GetDirectoryName($_.Path) -eq $release) { throw 'Close the release application before publishing.' }
+        if (!$_.Path -or [IO.Path]::GetDirectoryName($_.Path).TrimEnd('\','/') -eq $release) { throw 'Close the release application before publishing.' }
     }
 }
 Check-Closed

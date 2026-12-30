@@ -57,9 +57,12 @@ private:
     std::atomic<DWORD> owner_thread_id_{0};
     std::atomic_bool destroying_{false};
     std::atomic_bool render_pending_{false};
+    RECT window_dirty_{0, 0, 0, 0};
+    bool initial_frame_rendered_ = false;
 #endif
     std::mutex mutex_;
     std::vector<OverlayCommand> commands_;
+    bool has_submitted_commands_ = false;
     int width_ = 0;
     int height_ = 0;
     int left_ = 0;

@@ -9,11 +9,42 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <mutex>
 #include <stdexcept>
 
 namespace pubg {
 using Microsoft::WRL::ComPtr;
+
+namespace {
+float halfToFloat(std::uint16_t h) noexcept {
+    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+    const std::uint32_t exp = (h >> 10) & 0x1Fu;
+    const std::uint32_t mant = h & 0x03FFu;
+    std::uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            std::uint32_t m = mant;
+            std::uint32_t e = 127 - 14;
+            while ((m & 0x0400u) == 0) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03FFu;
+            bits = sign | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+} // namespace
 
 cv::Mat iconSrgbFromScRgb(const cv::Mat& rgbaHalf, float sdrWhiteScale) {
     CV_Assert(rgbaHalf.type() == CV_16FC4 && sdrWhiteScale > 0);
@@ -25,18 +56,21 @@ cv::Mat iconSrgbFromScRgb(const cv::Mat& rgbaHalf, float sdrWhiteScale) {
         }
         return lut;
     }();
-    cv::Mat linear, bgr(rgbaHalf.size(), CV_8UC3);
-    rgbaHalf.convertTo(linear, CV_32F, 1.0 / sdrWhiteScale);
-    for (int y = 0; y < linear.rows; ++y) {
-        const auto* src = linear.ptr<cv::Vec4f>(y);
+    const float invWhite = 1.0f / sdrWhiteScale;
+    cv::Mat bgr(rgbaHalf.size(), CV_8UC3);
+    for (int y = 0; y < rgbaHalf.rows; ++y) {
+        const auto* src = reinterpret_cast<const std::uint16_t*>(rgbaHalf.ptr(y));
         auto* out = bgr.ptr<cv::Vec3b>(y);
-        for (int x = 0; x < linear.cols; ++x) {
-            const auto& rgb = src[x];
+        for (int x = 0; x < rgbaHalf.cols; ++x) {
+            const float r = halfToFloat(src[x * 4 + 0]) * invWhite;
+            const float g = halfToFloat(src[x * 4 + 1]) * invWhite;
+            const float b = halfToFloat(src[x * 4 + 2]) * invWhite;
+            const float rgb[3] = {r, g, b};
             // Preserve SDR midtones and hue. Roll off only the brightest tenth and HDR highlights.
-            const float peak = std::max({rgb[0], rgb[1], rgb[2]});
+            const float peak = std::max({r, g, b});
             const float gain = peak > 0.9f ? (1.f - 0.01f / (peak - 0.8f)) / peak : 1.f;
             for (int c = 0; c < 3; ++c) {
-                const float v = rgb[2-c] * gain;
+                const float v = rgb[2 - c] * gain;
                 out[x][c] = srgb[cvRound((std::isfinite(v) ? std::clamp(v, 0.f, 1.f) : 0.f) * 8192)];
             }
         }
@@ -67,7 +101,7 @@ float sdrWhiteScale(const WCHAR* deviceName) {
             }
         }
     }
-    throw std::runtime_error("Cannot read HDR display SDR white level");
+    return 1.0f;
 }
 
 struct Desktop {
@@ -123,21 +157,39 @@ struct Desktop {
         refresh = now + std::chrono::seconds(1);
     }
 
-    cv::Mat grab(const Rect& rect) {
+    cv::Mat grab(const Rect& rect, const ScreenCapture& sdrFallback) {
         if (!duplication) {
             ComPtr<IDXGIAdapter> adapter;
             check(output->GetParent(IID_PPV_ARGS(&adapter)), "GetParent");
             if (!device) check(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context), "D3D11CreateDevice");
             const DXGI_FORMAT format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-            check(output->DuplicateOutput1(device.Get(), 0, 1, &format, &duplication), "DuplicateOutput1");
+            const HRESULT dupHr = output->DuplicateOutput1(device.Get(), 0, 1, &format, &duplication);
+            if (dupHr == E_INVALIDARG || dupHr == DXGI_ERROR_INVALID_CALL || dupHr == E_ACCESSDENIED ||
+                dupHr == DXGI_ERROR_UNSUPPORTED) {
+                // Another consumer in this process (such as AI Aim DxgiFrameSource) already holds
+                // the single per-output DXGI duplication session, or session is momentarily locked.
+                return sdrFallback.grabBgr(rect);
+            }
+            check(dupHr, "DuplicateOutput1");
         }
         DXGI_OUTDUPL_FRAME_INFO info{};
         ComPtr<IDXGIResource> resource;
-        const auto result = duplication->AcquireNextFrame(last.empty() || previous != rect ? 500 : 5, &info, &resource);
-        if (result == DXGI_ERROR_WAIT_TIMEOUT) return previous == rect ? last.clone() : cv::Mat{};
+        const auto result = duplication->AcquireNextFrame(last.empty() || previous != rect ? 120 : 5, &info, &resource);
+        if (result == DXGI_ERROR_WAIT_TIMEOUT) {
+            if (!last.empty() && previous == rect) return last.clone();
+            return sdrFallback.grabBgr(rect);
+        }
+        if (result == DXGI_ERROR_ACCESS_LOST || result == DXGI_ERROR_INVALID_CALL) {
+            duplication.Reset();
+            staging.Reset();
+            return sdrFallback.grabBgr(rect);
+        }
         check(result, "AcquireNextFrame");
         ScopeExit release([&] { duplication->ReleaseFrame(); });
+        if (info.LastPresentTime.QuadPart == 0 && !last.empty() && previous == rect) {
+            return last.clone();
+        }
         ComPtr<ID3D11Texture2D> texture;
         check(resource.As(&texture), "Desktop texture");
         D3D11_TEXTURE2D_DESC t{}; texture->GetDesc(&t);
@@ -189,14 +241,22 @@ class IconCapture final : public IFrameCapture {
 public:
     cv::Mat grabBgr(const Rect& rect) const override {
         if (!rect.valid()) return {};
-        RECT bounds{rect.left, rect.top, rect.left+rect.width, rect.top+rect.height};
+        const std::int64_t right = static_cast<std::int64_t>(rect.left) + rect.width;
+        const std::int64_t bottom = static_cast<std::int64_t>(rect.top) + rect.height;
+        if (right > INT_MAX || bottom > INT_MAX) return {};
+        RECT bounds{rect.left, rect.top, static_cast<LONG>(right), static_cast<LONG>(bottom)};
         auto target = MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL);
         if (!target) return {};
-        std::lock_guard lock(desktop_->mutex);
-        try {
-            desktop_->select(target);
-            return desktop_->hdr ? desktop_->grab(rect) : sdr_.grabBgr(rect);
-        } catch (...) { desktop_->reset(); throw; }
+        {
+            std::lock_guard lock(desktop_->mutex);
+            try {
+                desktop_->select(target);
+                if (desktop_->hdr) {
+                    return desktop_->grab(rect, sdr_);
+                }
+            } catch (...) { desktop_->reset(); throw; }
+        }
+        return sdr_.grabBgr(rect);
     }
 };
 }

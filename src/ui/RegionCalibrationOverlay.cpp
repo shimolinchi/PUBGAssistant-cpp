@@ -21,8 +21,8 @@ RegionCalibrationOverlay::RegionCalibrationOverlay(RegionManager& regions, QStri
     setGeometry(target);
     if (QScreen* screen = QGuiApplication::screenAt(target.center())) {
         setScreen(screen);
-    } else if (QScreen* screen = QGuiApplication::primaryScreen()) {
-        setScreen(screen);
+    } else if (QScreen* primary = QGuiApplication::primaryScreen()) {
+        setScreen(primary);
     }
 }
 

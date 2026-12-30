@@ -9,7 +9,8 @@ get_filename_component(PACKAGE_DIR "${PACKAGE_DIR}" ABSOLUTE)
 if(NOT PACKAGE_DIR STREQUAL "${SOURCE_DIR}/release")
     message(FATAL_ERROR "The runtime destination must be the project's release directory")
 endif()
-find_program(POWERSHELL_EXECUTABLE NAMES pwsh powershell REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/find_powershell.cmake")
+pubg_find_powershell(POWERSHELL_EXECUTABLE)
 string(TIMESTAMP package_time "%Y%m%d-%H%M%S")
 string(RANDOM LENGTH 8 package_nonce)
 set(package_work "${SOURCE_DIR}/temp/refactor/release-backups/package-${package_time}-${package_nonce}")
@@ -18,7 +19,7 @@ set(config_arguments)
 if(DEFINED USER_CONFIG_DIR)
     list(APPEND config_arguments -UserConfigDir "${USER_CONFIG_DIR}")
 endif()
-execute_process(COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -File
+execute_process(COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -ExecutionPolicy Bypass -File
     "${CMAKE_CURRENT_LIST_DIR}/prepare_runtime_config.ps1"
     -SourceDir "${SOURCE_DIR}" -PackageDir "${final_package_dir}"
     -SnapshotDir "${package_work}/settings" ${config_arguments}
@@ -28,7 +29,9 @@ file(MAKE_DIRECTORY "${PACKAGE_DIR}")
 file(MAKE_DIRECTORY "${PACKAGE_DIR}/platforms")
 
 file(COPY "${BUILD_DIR}/PUBGAssistant-cpp.exe" DESTINATION "${PACKAGE_DIR}")
-file(COPY "${SOURCE_DIR}/assets" DESTINATION "${PACKAGE_DIR}")
+file(COPY "${SOURCE_DIR}/assets" DESTINATION "${PACKAGE_DIR}"
+     PATTERN "__pycache__" EXCLUDE
+     PATTERN "*.pyc" EXCLUDE)
 file(COPY "${package_work}/settings/config" DESTINATION "${PACKAGE_DIR}")
 set(DEFAULT_CONFIG_DIR "${SOURCE_DIR}/assets/config")
 if(NOT EXISTS "${DEFAULT_CONFIG_DIR}/config.json")
@@ -54,7 +57,9 @@ if(EXISTS "${SOURCE_DIR}/README.pdf")
     file(COPY "${SOURCE_DIR}/README.pdf" DESTINATION "${PACKAGE_DIR}")
 endif()
 
-set(VCPKG_RELEASE_DIR "${BUILD_DIR}/vcpkg_installed/x64-windows")
+if(NOT DEFINED VCPKG_RELEASE_DIR OR "${VCPKG_RELEASE_DIR}" STREQUAL "")
+    set(VCPKG_RELEASE_DIR "${BUILD_DIR}/vcpkg_installed/x64-windows")
+endif()
 set(VCPKG_RELEASE_BIN_DIR "${VCPKG_RELEASE_DIR}/bin")
 set(VCPKG_RELEASE_QT_PLATFORM_DIR "${VCPKG_RELEASE_DIR}/Qt6/plugins/platforms")
 
@@ -79,7 +84,7 @@ foreach(dll_name IN LISTS required_dlls)
     elseif(EXISTS "${BUILD_DIR}/${dll_name}")
         file(COPY "${BUILD_DIR}/${dll_name}" DESTINATION "${PACKAGE_DIR}")
     else()
-        message(WARNING "Runtime DLL not found: ${VCPKG_RELEASE_BIN_DIR}/${dll_name}")
+        message(FATAL_ERROR "Runtime DLL not found: ${VCPKG_RELEASE_BIN_DIR}/${dll_name}")
     endif()
 endforeach()
 
@@ -88,7 +93,7 @@ if(EXISTS "${VCPKG_RELEASE_QT_PLATFORM_DIR}/qwindows.dll")
 elseif(EXISTS "${BUILD_DIR}/platforms/qwindows.dll")
     file(COPY "${BUILD_DIR}/platforms/qwindows.dll" DESTINATION "${PACKAGE_DIR}/platforms")
 else()
-    message(WARNING "Qt platform plugin not found: ${VCPKG_RELEASE_QT_PLATFORM_DIR}/qwindows.dll")
+    message(FATAL_ERROR "Qt platform plugin not found: ${VCPKG_RELEASE_QT_PLATFORM_DIR}/qwindows.dll")
 endif()
 
 file(GLOB vc_redist_dirs
@@ -145,12 +150,12 @@ The .build directory is only an internal CMake/vcpkg build workspace and is not 
 ")
 
 # Refuse to publish a stale snapshot if the user saved settings during packaging.
-execute_process(COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -File
+execute_process(COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -ExecutionPolicy Bypass -File
     "${CMAKE_CURRENT_LIST_DIR}/prepare_runtime_config.ps1"
     -SourceDir "${SOURCE_DIR}" -PackageDir "${final_package_dir}"
     -SnapshotDir "${package_work}/settings" -Verify
     COMMAND_ERROR_IS_FATAL ANY)
-execute_process(COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -File
+execute_process(COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -ExecutionPolicy Bypass -File
     "${CMAKE_CURRENT_LIST_DIR}/publish_runtime.ps1"
     -SourceDir "${SOURCE_DIR}" -StageDir "${PACKAGE_DIR}"
     -BackupDir "${package_work}/previous-release"

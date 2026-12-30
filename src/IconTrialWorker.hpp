@@ -1,6 +1,7 @@
 #pragma once
 #include "IconTrialMethod.hpp"
 #include <QProcess>
+#include <chrono>
 #include <functional>
 #include <opencv2/core/mat.hpp>
 namespace pubg {
@@ -15,5 +16,6 @@ private:
     QByteArray line(int timeout, const std::function<bool()>& cancelled);
     QProcess process_;
     IconMethod active_ = IconMethod::Template;
+    std::chrono::steady_clock::time_point retry_not_before_{};
 };
 }

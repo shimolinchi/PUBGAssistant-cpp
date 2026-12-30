@@ -33,12 +33,12 @@ public:
         std::shared_ptr<IMotionSink> motion_sink,
         std::shared_ptr<ITriggerSink> trigger_sink)
         : frame_deadline_(frame_source != nullptr),
-          config_(std::move(config)),
           frame_source_(std::move(frame_source)),
           detector_(std::move(detector)),
           motion_sink_(std::move(motion_sink)),
           trigger_sink_(std::move(trigger_sink)) {
-        config_.sanitize();
+        config.sanitize();
+        config_ = std::make_shared<const AimConfig>(std::move(config));
         if (!motion_sink_) {
             throw std::invalid_argument("AimModule requires a motion sink");
         }
@@ -153,11 +153,12 @@ public:
 
     void updateConfig(AimConfig config) {
         config.sanitize();
+        auto next_config = std::make_shared<const AimConfig>(std::move(config));
         std::unique_lock output_lock(output_gate_);
         OutputFence fence(*this);
         {
             std::scoped_lock state_lock(state_mutex_);
-            config_ = std::move(config);
+            config_ = std::move(next_config);
             ++config_revision_;
             ++safety_epoch_;
             reset_requested_ = true;
@@ -170,6 +171,25 @@ public:
     }
 
     void updateCombatContext(CombatContext context) {
+        bool weapon_or_scope_changed = false;
+        {
+            std::scoped_lock state_lock(state_mutex_);
+            weapon_or_scope_changed =
+                context.weapon.empty() ||
+                combat_.weapon != context.weapon ||
+                combat_.scope != context.scope ||
+                combat_.scope_zoom != context.scope_zoom;
+            if (!weapon_or_scope_changed) {
+                // In-combat action transitions (LMB fire/tap, RMB ADS, lean, stance) on the same
+                // active weapon/scope must not fence or discard in-flight GPU inference frames or
+                // wipe target velocity/PID history.
+                combat_ = std::move(context);
+            }
+        }
+        if (!weapon_or_scope_changed) {
+            wakeWorker();
+            return;
+        }
         std::unique_lock output_lock(output_gate_);
         OutputFence fence(*this);
         {
@@ -183,6 +203,21 @@ public:
     }
 
     void updateActivation(ActivationState state) {
+        const bool next_allowed = activationAllowsProcessing(state);
+        if (next_allowed) {
+            bool remained_allowed = false;
+            {
+                std::scoped_lock state_lock(state_mutex_);
+                if (activationAllowsProcessing(activation_)) {
+                    activation_ = state;
+                    remained_allowed = true;
+                }
+            }
+            if (remained_allowed) {
+                wakeWorker();
+                return;
+            }
+        }
         std::unique_lock output_lock(output_gate_);
         OutputFence fence(*this);
         {
@@ -222,7 +257,7 @@ public:
             if (!activationAllowsProcessing(activation_)) {
                 return false;
             }
-            max_frame_age_ms = config_.tracking.max_frame_age_ms;
+            max_frame_age_ms = config_->tracking.max_frame_age_ms;
             frame_epoch = safety_epoch_;
         }
         if (frame.timestamp > now ||
@@ -295,7 +330,7 @@ private:
     };
 
     struct StateCopy {
-        AimConfig config;
+        std::shared_ptr<const AimConfig> config;
         CombatContext combat;
         ActivationState activation;
         std::uint64_t config_revision = 0;
@@ -401,13 +436,15 @@ private:
 
     CaptureResult captureAndInfer(
         std::stop_token stop,
+        Frame& frame,
         const StateCopy& expected_state,
         std::uint64_t last_sequence,
         Clock::time_point last_timestamp,
         Clock::time_point& next_capture,
         double& capture_ms,
         double& inference_ms) {
-        Frame frame;
+        frame.sequence = 0;
+        frame.timestamp = {};
         const auto capture_begin = Clock::now();
         const CaptureStatus status = frame_source_->capture(frame, stop);
         const auto capture_end = Clock::now();
@@ -422,7 +459,7 @@ private:
         // external producers retain their own delivery policy; never catch up
         // missed slots after a slow capture or inference.
         next_capture = capture_begin + std::chrono::ceil<Clock::duration>(
-            std::chrono::duration<double>(1.0 / expected_state.config.target_fps));
+            std::chrono::duration<double>(1.0 / expected_state.config->target_fps));
         if (frame.timestamp == Clock::time_point{}) {
             frame.timestamp = capture_end;
         }
@@ -436,7 +473,7 @@ private:
         if (!validateFrameTiming(
                 frame.sequence,
                 frame.timestamp,
-                expected_state.config.tracking,
+                expected_state.config->tracking,
                 last_sequence,
                 last_timestamp,
                 timing_error)) {
@@ -477,9 +514,9 @@ private:
         if (state.config_revision != applied_config_revision) {
             if (detector_) {
                 (void)detector_->updateDecoderConfig(
-                    state.config.detector, state.config.compatibility);
+                    state.config->detector, state.config->compatibility);
             }
-            engine.updateConfig(state.config);
+            engine.updateConfig(*state.config);
             applied_config_revision = state.config_revision;
         } else if (state.reset_requested) {
             engine.reset();
@@ -548,6 +585,7 @@ private:
         std::uint64_t last_processed_sequence = 0;
         Clock::time_point last_processed_timestamp{};
         Clock::time_point next_capture{};
+        Frame reusable_frame;
         int failure_streak = 0;
 
         while (running_.load(std::memory_order_acquire) && !stop.stop_requested()) {
@@ -568,6 +606,7 @@ private:
                     if (!waitForFrameSlot(stop, next_capture, before_capture)) continue;
                     CaptureResult captured = captureAndInfer(
                         stop,
+                        reusable_frame,
                         before_capture,
                         last_processed_sequence,
                         last_processed_timestamp,
@@ -614,7 +653,7 @@ private:
                 if (!validateFrameTiming(
                         frame->sequence,
                         frame->timestamp,
-                        state.config.tracking,
+                        state.config->tracking,
                         last_processed_sequence,
                         last_processed_timestamp,
                         timing_error)) {
@@ -711,7 +750,7 @@ private:
 
     AimConfig initialConfig() const {
         std::scoped_lock state_lock(state_mutex_);
-        return config_;
+        return *config_;
     }
 
     mutable std::mutex lifecycle_mutex_;
@@ -724,7 +763,7 @@ private:
     std::jthread worker_;
     std::atomic<bool> running_{false};
 
-    AimConfig config_;
+    std::shared_ptr<const AimConfig> config_;
     CombatContext combat_{};
     ActivationState activation_{};
     AimSnapshot snapshot_{};

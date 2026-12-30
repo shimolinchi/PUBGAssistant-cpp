@@ -50,10 +50,10 @@ std::optional<WeaponIconModel> WeaponIconModel::load(const std::filesystem::path
 
 std::pair<std::string, double> WeaponIconModel::classify(const cv::Mat& bgr) const {
     if (bgr.empty() || bgr.type() != CV_8UC3) return {};
-    cv::Mat gray, small, smooth;
+    thread_local cv::Mat gray, small_u8, small, smooth, padded, col_patches, conv_out, features, activation, logits;
     cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-    cv::resize(gray, small, {width, height}, 0, 0, cv::INTER_AREA);
-    small.convertTo(small, CV_32F);
+    cv::resize(gray, small_u8, {width, height}, 0, 0, cv::INTER_AREA);
+    small_u8.convertTo(small, CV_32F);
     cv::GaussianBlur(small, smooth, {9, 9}, 0);
     small -= smooth;
     cv::Scalar mean, deviation;
@@ -62,24 +62,42 @@ std::pair<std::string, double> WeaponIconModel::classify(const cv::Mat& bgr) con
     cv::max(small, -4, small);
     cv::min(small, 4, small);
 
-    // A single convolution bank followed by ReLU and non-overlapping 4x4 max pooling.
-    cv::Mat features(1, channels * pooled_area, CV_32F), filtered;
+    // Single im2col + AVX2 GEMM replaces 24 separate cv::filter2D calls and zero-paddings,
+    // computing identical 5x5 correlation + bias + ReLU + 4x4 max pooling across all 24 channels.
+    cv::copyMakeBorder(small, padded, 2, 2, 2, 2, cv::BORDER_CONSTANT, 0.0);
+    col_patches.create(height * width, 25, CV_32F);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            float* patch = col_patches.ptr<float>(y * width + x);
+            for (int ky = 0; ky < 5; ++ky) {
+                const float* row = padded.ptr<float>(y + ky) + x;
+                std::copy_n(row, 5, patch + ky * 5);
+            }
+        }
+    }
+    // conv_out: (height * width) x channels = col_patches * kernels_^T
+    cv::gemm(col_patches, kernels_, 1.0, cv::Mat(), 0.0, conv_out, cv::GEMM_2_T);
+
+    features.create(1, channels * pooled_area, CV_32F);
     float* dst = features.ptr<float>();
+    const float* bias_ptr = offsets_.ptr<float>(0);
+    constexpr int pooled_cols = width / pool;
+    constexpr int pooled_rows = height / pool;
     for (int channel = 0; channel < channels; ++channel) {
-        cv::filter2D(small, filtered, CV_32F, kernels_.row(channel).reshape(1, 5),
-                     {-1, -1}, offsets_.at<float>(0, channel), cv::BORDER_CONSTANT);
-        for (int y = 0; y < height; y += pool) {
-            for (int x = 0; x < width; x += pool) {
-                float peak = 0;
+        const float bias = bias_ptr[channel];
+        for (int py = 0; py < pooled_rows; ++py) {
+            for (int px = 0; px < pooled_cols; ++px) {
+                float peak = 0.0f;
                 for (int dy = 0; dy < pool; ++dy) {
-                    const float* row = filtered.ptr<float>(y + dy) + x;
-                    peak = std::max(peak, *std::max_element(row, row + pool));
+                    const int row_base = (py * pool + dy) * width + px * pool;
+                    for (int dx = 0; dx < pool; ++dx) {
+                        peak = std::max(peak, conv_out.ptr<float>(row_base + dx)[channel] + bias);
+                    }
                 }
                 *dst++ = peak;
             }
         }
     }
-    cv::Mat activation, logits;
     cv::gemm(features, hidden_weights_, 1, hidden_bias_, 1, activation, cv::GEMM_2_T);
     cv::max(activation, 0, activation);
     cv::gemm(activation, output_weights_, 1, output_bias_, 1, logits, cv::GEMM_2_T);

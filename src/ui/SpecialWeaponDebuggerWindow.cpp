@@ -324,6 +324,33 @@ void SpecialWeaponDebuggerWindow::addPoint() {
         xs_.push_back(is_throwable ? throw_min_x : 50.0);
         ys_.push_back(0.5);
         if (is_throwable) ys2_.push_back(1.0);
+    } else if (is_throwable && xs_.back() + 1e-3 >= throw_max_x) {
+        // Never clamp a duplicate endpoint (Interpolator rejects non-increasing xs);
+        // split the widest gap inside [throw_min_x, throw_max_x] instead.
+        size_t best_gap_idx = 0;
+        double best_gap = -1.0;
+        for (size_t i = 0; i + 1 < xs_.size(); ++i) {
+            const double gap = xs_[i + 1] - xs_[i];
+            if (gap > best_gap) {
+                best_gap = gap;
+                best_gap_idx = i;
+            }
+        }
+        if (xs_.size() == 1) {
+            if (xs_[0] > throw_min_x + 1e-3) {
+                xs_.insert(xs_.begin(), std::max(throw_min_x, xs_[0] - 2.0));
+                ys_.insert(ys_.begin(), ys_.empty() ? 0.5 : ys_.front());
+                ys2_.insert(ys2_.begin(), ys2_.empty() ? 1.0 : ys2_.front());
+            }
+        } else if (best_gap > 1e-3) {
+            const size_t ins = best_gap_idx + 1;
+            const double mid_x = 0.5 * (xs_[best_gap_idx] + xs_[ins]);
+            const double mid_y = (ins < ys_.size()) ? 0.5 * (ys_[best_gap_idx] + ys_[ins]) : (ys_.empty() ? 0.5 : ys_.back());
+            const double mid_y2 = (ins < ys2_.size()) ? 0.5 * (ys2_[best_gap_idx] + ys2_[ins]) : (ys2_.empty() ? 1.0 : ys2_.back());
+            xs_.insert(xs_.begin() + static_cast<std::ptrdiff_t>(ins), mid_x);
+            if (ins <= ys_.size()) ys_.insert(ys_.begin() + static_cast<std::ptrdiff_t>(ins), mid_y);
+            if (ins <= ys2_.size()) ys2_.insert(ys2_.begin() + static_cast<std::ptrdiff_t>(ins), mid_y2);
+        }
     } else {
         xs_.push_back(is_throwable ? std::clamp(xs_.back() + 2.0, throw_min_x, throw_max_x) : xs_.back() + 5.0);
         ys_.push_back(ys_.empty() ? 0.5 : ys_.back());
@@ -344,10 +371,46 @@ void SpecialWeaponDebuggerWindow::addPoint() {
 
 void SpecialWeaponDebuggerWindow::saveAndApply() {
     const bool editing_params = !param_edits_.empty();
+    if (editing_params) {
+        for (const auto& [key, edit] : param_edits_) {
+            bool ok = false;
+            const double val = edit->text().trimmed().toDouble(&ok);
+            if (!ok || !std::isfinite(val)) {
+                status_label_->setText(QStringLiteral("参数输入无效，请输入合法数值后再保存。"));
+                return;
+            }
+        }
+    } else if (!xs_.empty()) {
+        // Sort and deduplicate xs_ so Interpolator::sample never sees xs[i] <= xs[i-1].
+        const bool has_y2 = !active_y2_.empty();
+        const size_t n = has_y2 ? std::min({xs_.size(), ys_.size(), ys2_.size()}) : std::min(xs_.size(), ys_.size());
+        struct Row { double x; double y1; double y2; };
+        std::vector<Row> rows;
+        rows.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(xs_[i]) || !std::isfinite(ys_[i]) || (has_y2 && !std::isfinite(ys2_[i]))) continue;
+            rows.push_back({xs_[i], ys_[i], has_y2 ? ys2_[i] : 0.0});
+        }
+        std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.x < b.x; });
+        std::vector<double> clean_x, clean_y, clean_y2;
+        for (const auto& r : rows) {
+            if (!clean_x.empty() && r.x <= clean_x.back() + 1e-6) {
+                clean_y.back() = r.y1;
+                if (has_y2) clean_y2.back() = r.y2;
+            } else {
+                clean_x.push_back(r.x);
+                clean_y.push_back(r.y1);
+                if (has_y2) clean_y2.push_back(r.y2);
+            }
+        }
+        xs_ = std::move(clean_x);
+        ys_ = std::move(clean_y);
+        if (has_y2) ys2_ = std::move(clean_y2);
+    }
     config_.write([&](Json& data) {
         if (editing_params) {
             for (const auto& [key, edit] : param_edits_) {
-                data[active_config_][key] = edit->text().toDouble();
+                data[active_config_][key] = edit->text().trimmed().toDouble();
             }
         } else {
             data[active_config_][active_x_] = xs_;

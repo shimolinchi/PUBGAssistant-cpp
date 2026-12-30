@@ -29,7 +29,9 @@ void SniperBreathControl::toggle(const std::string& scope, double now) {
     tracker->reset();
 }
 std::optional<double> SniperBreathControl::track(IFrameCapture& capture, const std::string& scope, double now, bool moving) {
-    if (!active_ || now < ready_ || now - tracked_at_ < settings_.track_interval) return {};
+    // Allow 0.5 ms OS timer wakeup tolerance so 60 Hz pacing does not drop every other tick to 30 Hz.
+    const double min_gap = std::max(0.0, settings_.track_interval - 0.0005);
+    if (!active_ || now < ready_ || (tracked_at_ > 0.0 && now - tracked_at_ < min_gap)) return {};
     tracked_at_ = now;
     auto* tracker = trackerFor(scope);
     if (!tracker) { stop(); return {}; }

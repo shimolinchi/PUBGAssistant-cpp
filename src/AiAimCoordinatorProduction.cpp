@@ -33,17 +33,11 @@ AiAimCoordinator::ModuleFactory makeProductionModuleFactory(
     const ResourcePaths& paths,
     AiAimSettings settings,
     RegionManager& regions) {
-    const DesktopRect preferred_output{
-        regions.screenLeft(),
-        regions.screenTop(),
-        regions.screenWidth(),
-        regions.screenHeight(),
-    };
     const auto runtime_files = locateAiAimRuntimeFiles(paths.aiAimRuntimeDir());
 
     return [settings = std::move(settings),
             runtime_files,
-            preferred_output](
+            &regions](
                std::shared_ptr<IMotionSink> motion_sink,
                const std::stop_token stop) {
         throwIfInitializationStopped(stop);
@@ -62,6 +56,13 @@ AiAimCoordinator::ModuleFactory makeProductionModuleFactory(
         throwIfInitializationStopped(stop);
 
         const AimConfig aim_config = settings.algorithm;
+        const auto desktop = regions.geometry().desktop;
+        const DesktopRect preferred_output{
+            desktop.left,
+            desktop.top,
+            desktop.width,
+            desktop.height,
+        };
 
         DxgiFrameSourceConfig capture_config;
         capture_config.adapter_index = settings.runtime.capture_adapter_index;

@@ -70,12 +70,60 @@ StatusHud::~StatusHud() {
 void StatusHud::setSwitches(bool weapon_detection, bool display, bool recoil, bool ai_aim) {
     {
         std::lock_guard lock(mutex_);
+        const auto next_freq = !ai_aim ? aiAimRecognitionFrequencyText(false, 0.0) : ai_recognition_frequency_text_;
+        const bool clear_frame = (!display || !ai_aim) && ai_detection_frame_ != nullptr;
+        if (weapon_detection_enabled_ == weapon_detection &&
+            display_enabled_ == display &&
+            recoil_enabled_ == recoil &&
+            ai_aim_enabled_ == ai_aim &&
+            !clear_frame &&
+            ai_recognition_frequency_text_ == next_freq) {
+            return;
+        }
         weapon_detection_enabled_ = weapon_detection;
         display_enabled_ = display;
         recoil_enabled_ = recoil;
         ai_aim_enabled_ = ai_aim;
         if (!display || !ai_aim) ai_detection_frame_.reset();
-        if (!ai_aim) ai_recognition_frequency_text_ = aiAimRecognitionFrequencyText(false, 0.0);
+        if (!ai_aim) ai_recognition_frequency_text_ = next_freq;
+    }
+    render();
+}
+
+void StatusHud::updateState(bool weapon_detection, bool display, bool recoil, bool ai_aim,
+                            const std::string& weapon, const std::string& stance, const std::string& color,
+                            int peek_direction, bool peek_visible, bool marker_visible) {
+    const int norm_peek = peek_direction >= 1 && peek_direction <= 2 ? peek_direction : 0;
+    {
+        std::lock_guard lock(mutex_);
+        const auto next_freq = !ai_aim ? aiAimRecognitionFrequencyText(false, 0.0) : ai_recognition_frequency_text_;
+        const bool clear_frame = (!display || !ai_aim) && ai_detection_frame_ != nullptr;
+        if (weapon_detection_enabled_ == weapon_detection &&
+            display_enabled_ == display &&
+            recoil_enabled_ == recoil &&
+            ai_aim_enabled_ == ai_aim &&
+            !clear_frame &&
+            ai_recognition_frequency_text_ == next_freq &&
+            current_weapon_ == weapon &&
+            current_stance_ == stance &&
+            marker_color_ == color &&
+            peek_direction_ == norm_peek &&
+            peek_direction_visible_ == peek_visible &&
+            marker_indicator_visible_ == marker_visible) {
+            return;
+        }
+        weapon_detection_enabled_ = weapon_detection;
+        display_enabled_ = display;
+        recoil_enabled_ = recoil;
+        ai_aim_enabled_ = ai_aim;
+        if (!display || !ai_aim) ai_detection_frame_.reset();
+        if (!ai_aim) ai_recognition_frequency_text_ = next_freq;
+        current_weapon_ = weapon;
+        current_stance_ = stance;
+        marker_color_ = color;
+        peek_direction_ = norm_peek;
+        peek_direction_visible_ = peek_visible;
+        marker_indicator_visible_ = marker_visible;
     }
     render();
 }
@@ -110,6 +158,12 @@ void StatusHud::setEquipmentStatus(const std::string& status) {
 void StatusHud::setEquipment(const std::map<int, WeaponSlotInfo>& equipment_slots) {
     {
         std::lock_guard lock(mutex_);
+        const bool same = equipment_.size() == equipment_slots.size() &&
+            std::equal(equipment_.begin(), equipment_.end(), equipment_slots.begin(),
+                       [](const auto& a, const auto& b) {
+                           return a.first == b.first && a.second.sameLoadout(b.second);
+                       });
+        if (same) return;
         equipment_ = equipment_slots;
     }
     render();
@@ -124,9 +178,11 @@ void StatusHud::setStance(const std::string& stance) {
 }
 
 void StatusHud::setPeekDirection(int direction, bool visible) {
+    const int norm = direction >= 1 && direction <= 2 ? direction : 0;
     {
         std::lock_guard lock(mutex_);
-        peek_direction_ = direction >= 1 && direction <= 2 ? direction : 0;
+        if (peek_direction_ == norm && peek_direction_visible_ == visible) return;
+        peek_direction_ = norm;
         peek_direction_visible_ = visible;
     }
     render();

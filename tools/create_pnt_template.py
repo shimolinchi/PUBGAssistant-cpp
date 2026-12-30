@@ -10,7 +10,8 @@ from tkinter import filedialog, messagebox, ttk
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CONFIG_PATH = ROOT / "config" / "config.json"
+_RELEASE_CONFIG = ROOT / "release" / "config" / "config.json"
+CONFIG_PATH = _RELEASE_CONFIG if _RELEASE_CONFIG.is_file() else (ROOT / "config" / "config.json")
 OUTPUT_DIR = ROOT / "assets" / "templates" / "pnt" / "minimap"
 
 
@@ -42,9 +43,16 @@ def rules_for_mode(mode_config: dict) -> List[ColorRule]:
         upper = item.get("upper")
         if not isinstance(lower, list) or not isinstance(upper, list) or len(lower) < 3 or len(upper) < 3:
             continue
+        try:
+            lo = [int(v) for v in lower[:3]]
+            hi = [int(v) for v in upper[:3]]
+        except (TypeError, ValueError):
+            continue
+        if any(not (0 <= v <= 255) for v in lo + hi):
+            continue
         rules.append((
-            np.array(lower[:3], dtype=np.uint8),
-            np.array(upper[:3], dtype=np.uint8),
+            np.array(lo, dtype=np.uint8),
+            np.array(hi, dtype=np.uint8),
         ))
     if not rules:
         raise RuntimeError("该色盲模式下没有可用的标点颜色阈值")

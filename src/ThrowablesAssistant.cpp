@@ -59,6 +59,7 @@ ThrowablesAssistant::ThrowablesAssistant(Config& config, RegionManager& regions,
     if (!services_.allowed)
         services_.allowed = [] { return true; };
     regions_.createOverlay(overlay_, L"PUBGAssistant Throwables", true);
+    overlay_.show(false);
     worker_.setEnabled(true, [this] { workerLoop(); }, [] {});
 }
 ThrowablesAssistant::~ThrowablesAssistant() {
@@ -66,8 +67,12 @@ ThrowablesAssistant::~ThrowablesAssistant() {
 }
 void ThrowablesAssistant::shutdown() {
     std::lock_guard shutting(shutdown_mutex_);
-    stopped_ = true;
-    enabled_ = false;
+    {
+        std::lock_guard control(control_);
+        stopped_ = true;
+        enabled_ = false;
+    }
+    wake_cv_.notify_all();
     worker_.stop();
     std::lock_guard control(control_);
     sequence_.stop();
@@ -94,6 +99,7 @@ void ThrowablesAssistant::setEnabled(bool enabled) {
         const auto ticket = publication_.issue();
         publication_.publishIfLatest(ticket, [&] { overlay_.clear(); });
     }
+    wake_cv_.notify_all();
 }
 void ThrowablesAssistant::setSelectedColor(const std::string& color) {
     std::lock_guard control(control_);
@@ -174,6 +180,7 @@ void ThrowablesAssistant::onThrowKey(bool pressed) {
         sequence_.start(std::move(steps), [this, revision] {
             return enabled_ && !stopped_ && config_.revision() == revision && services_.allowed();
         });
+        wake_cv_.notify_all();
     } catch (const std::exception&) {
         sequence_.stop();
         showWarning("投掷参数或输入异常，已取消");
@@ -181,7 +188,16 @@ void ThrowablesAssistant::onThrowKey(bool pressed) {
 }
 void ThrowablesAssistant::workerLoop() {
     unsigned failures = sequence_.failures();
-    while (!worker_.stopRequested()) {
+    while (!stopped_.load() && !worker_.stopRequested()) {
+        {
+            std::unique_lock lock(control_);
+            wake_cv_.wait(lock, [&] {
+                return stopped_.load() || worker_.stopRequested() || enabled_.load() || sequence_.active() ||
+                       sequence_.failures() != failures;
+            });
+            if (stopped_.load() || worker_.stopRequested())
+                break;
+        }
         const auto generation = action_generation_.load();
         worker_.guardedStep(
             [&] {
@@ -205,7 +221,10 @@ void ThrowablesAssistant::workerLoop() {
                 const auto ticket = publication_.issue();
                 publication_.publishIfLatest(ticket, [&] { overlay_.clear(); });
             });
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::unique_lock lock(control_);
+        wake_cv_.wait_for(lock, std::chrono::milliseconds(10), [&] {
+            return stopped_.load() || worker_.stopRequested();
+        });
     }
 }
 void ThrowablesAssistant::drawWarningBox(const std::string& text) {

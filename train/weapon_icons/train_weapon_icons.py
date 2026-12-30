@@ -85,7 +85,7 @@ def main():
             continue
         group = []
         for file in sorted(directory.glob("*.png")):
-            gray = cv2.imread(str(file), cv2.IMREAD_GRAYSCALE)
+            gray = cv2.imdecode(np.fromfile(file, np.uint8), cv2.IMREAD_GRAYSCALE)
             if gray is None or gray.max() == 0:
                 raise ValueError(file)
             group.append(cv2.resize(gray.astype(np.float32) / gray.max(), (160, 50)))
@@ -103,7 +103,7 @@ def main():
                           nn.ReLU(), nn.Linear(192, len(labels))).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=.001)
     for _ in range(50):
-        for ids in torch.randperm(len(train_y)).split(192):
+        for ids in torch.randperm(len(train_y)).to(device).split(192):
             optimizer.zero_grad()
             loss = nn.functional.cross_entropy(model(train_x[ids]), train_y[ids])
             loss.backward()

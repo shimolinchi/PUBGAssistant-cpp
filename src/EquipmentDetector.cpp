@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include <condition_variable>
+#include <cctype>
 #include <thread>
 #include <opencv2/imgcodecs.hpp>
 #include <stdexcept>
@@ -12,6 +14,98 @@
 #include "ScopeExit.hpp"
 
 namespace pubg {
+
+class EquipmentDetector::Slot2CoWorker {
+public:
+    explicit Slot2CoWorker(EquipmentDetector& owner)
+        : owner_(owner), thread_([this] { loop(); }) {}
+
+    ~Slot2CoWorker() {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_one();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    Slot2CoWorker(const Slot2CoWorker&) = delete;
+    Slot2CoWorker& operator=(const Slot2CoWorker&) = delete;
+
+    void startScan(const RegionLayout& layout) {
+        std::lock_guard lock(mutex_);
+        layout_ = &layout;
+        error_ = nullptr;
+        result_ = {};
+        busy_ = true;
+        has_job_ = true;
+        cv_.notify_one();
+    }
+
+    WeaponSlotInfo waitResult() {
+        std::unique_lock lock(mutex_);
+        done_cv_.wait(lock, [this] { return !busy_; });
+        if (error_) {
+            auto err = error_;
+            error_ = nullptr;
+            std::rethrow_exception(err);
+        }
+        return std::move(result_);
+    }
+
+private:
+    void loop() {
+        std::unique_ptr<IFrameCapture> capture;
+        while (true) {
+            const RegionLayout* layout = nullptr;
+            {
+                std::unique_lock lock(mutex_);
+                cv_.wait(lock, [this] { return stop_ || has_job_; });
+                if (stop_) {
+                    return;
+                }
+                layout = layout_;
+                has_job_ = false;
+            }
+            WeaponSlotInfo slot2;
+            std::exception_ptr err;
+            try {
+                if (!capture) {
+                    capture = owner_.capture_factory_();
+                }
+                if (!capture) {
+                    throw std::runtime_error("Capture factory returned null");
+                }
+                slot2 = owner_.detectWeapon(*capture, 2, *layout);
+            } catch (...) {
+                capture.reset();
+                err = std::current_exception();
+            }
+            {
+                std::lock_guard lock(mutex_);
+                result_ = std::move(slot2);
+                error_ = err;
+                layout_ = nullptr;
+                busy_ = false;
+            }
+            done_cv_.notify_one();
+        }
+    }
+
+    EquipmentDetector& owner_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    const RegionLayout* layout_ = nullptr;
+    WeaponSlotInfo result_;
+    std::exception_ptr error_;
+    bool has_job_ = false;
+    bool busy_ = false;
+    bool stop_ = false;
+    std::thread thread_;
+};
 
 EquipmentDetector::EquipmentDetector(const std::filesystem::path& templates_root, IRegionLayoutSource& regions, int fps, FrameCaptureFactory capture_factory)
     : regions_(regions), fps_(fps),
@@ -28,7 +122,13 @@ EquipmentDetector::EquipmentDetector(const std::filesystem::path& templates_root
             continue;
         }
         for (const auto& file : std::filesystem::directory_iterator(dir)) {
-            if (file.path().extension() != ".png") {
+            if (!file.is_regular_file()) {
+                continue;
+            }
+            auto ext = file.path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            if (ext != ".png") {
                 continue;
             }
             cv::Mat img = cv::imread(file.path().string(), cv::IMREAD_GRAYSCALE);
@@ -58,6 +158,7 @@ double EquipmentDetector::thresholdFor(const std::string& key) {
 }
 
 bool EquipmentDetector::setEnabled(bool enabled, Callback cb) {
+    std::lock_guard lifecycle_lock(lifecycle_mutex_);
     if (cb) { std::lock_guard lock(mutex_); callback_ = std::move(cb); }
     std::uint64_t reset_session = 0;
     const bool result = worker_.setEnabled(enabled, [this] { run(); }, [&] {
@@ -124,11 +225,11 @@ bool EquipmentDetector::detectWeaponNumber(IFrameCapture& capture, int slot, con
     bgr = resized;
     cv::Mat gray;
     cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+    cv::Mat res;
     for (const auto& [_, tpl] : number_templates_) {
         if (tpl.rows > gray.rows || tpl.cols > gray.cols) {
             continue;
         }
-        cv::Mat res;
         cv::matchTemplate(gray, tpl, res, cv::TM_CCOEFF_NORMED);
         double max_val = 0.0;
         cv::minMaxLoc(res, nullptr, &max_val);
@@ -200,6 +301,7 @@ WeaponSlotInfo EquipmentDetector::detectWeapon(IFrameCapture& capture, int slot,
 }
 
 void EquipmentDetector::requestEquipmentConfirmation() {
+    std::lock_guard lifecycle_lock(lifecycle_mutex_);
     if (!worker_.enabled()) {
         return;
     }
@@ -224,6 +326,7 @@ void EquipmentDetector::requestScan() {
 
 void EquipmentDetector::run() {
     std::unique_ptr<IFrameCapture> capture;
+    Slot2CoWorker slot2_worker(*this);
     bool was_open = false;
     while (!worker_.stopRequested()) {
         const double start = nowSeconds();
@@ -262,7 +365,7 @@ void EquipmentDetector::run() {
                 }
                 emitStatus("opened");
                 if (!was_open || forced || confirming_until > start) {
-                    scanCurrentEquipment(*capture, session_id);
+                    scanCurrentEquipment(*capture, slot2_worker, session_id);
                 }
             } else {
                 double confirming_until = 0.0;
@@ -303,29 +406,35 @@ void EquipmentDetector::run() {
             was_open = false;
             if (active_) emitStatus("confirming");
         });
+        if (worker_.stopRequested()) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)));
     }
 }
 
-void EquipmentDetector::scanCurrentEquipment(IFrameCapture& capture, std::uint64_t session_id) {
+void EquipmentDetector::scanCurrentEquipment(IFrameCapture& capture, Slot2CoWorker& slot2_worker, std::uint64_t session_id) {
     if (!active_ || session_id != session_id_.load()) {
         return;
     }
     const auto layout = regions_.layoutSnapshot();
     WeaponSlotInfo slot1;
     WeaponSlotInfo slot2;
-    std::exception_ptr slot2_error;
-    std::thread slot2_worker([&] {
-        try {
-            auto slot2_capture = capture_factory_();
-            if (!slot2_capture) throw std::runtime_error("Capture factory returned null");
-            slot2 = detectWeapon(*slot2_capture, 2, *layout);
-        } catch (...) { slot2_error = std::current_exception(); }
-    });
-    const ScopeExit join_worker([&]() noexcept { if (slot2_worker.joinable()) slot2_worker.join(); });
-    slot1 = detectWeapon(capture, 1, *layout);
-    slot2_worker.join();
-    if (slot2_error) std::rethrow_exception(slot2_error);
+    slot2_worker.startScan(*layout);
+    std::exception_ptr slot1_error;
+    try {
+        slot1 = detectWeapon(capture, 1, *layout);
+    } catch (...) {
+        slot1_error = std::current_exception();
+    }
+    try {
+        slot2 = slot2_worker.waitResult();
+    } catch (...) {
+        if (!slot1_error) {
+            throw;
+        }
+    }
+    if (slot1_error) {
+        std::rethrow_exception(slot1_error);
+    }
     if (layout != regions_.layoutSnapshot()) { scan_requested_ = true; return; }
     if (!active_ || session_id != session_id_.load()) {
         return;

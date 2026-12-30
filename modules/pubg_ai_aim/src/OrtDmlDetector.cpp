@@ -307,7 +307,27 @@ private:
         const std::size_t plane = static_cast<std::size_t>(output_width) * output_height;
         input_tensor_.resize(plane * 3);
         const auto* bytes = reinterpret_cast<const std::uint8_t*>(frame.pixels.data());
+        constexpr float kInv255 = 1.0F / 255.0F;
 
+        if (frame.width == output_width && frame.height == output_height &&
+            frame.format == PixelFormat::Bgra8) {
+            float* r_plane = input_tensor_.data();
+            float* g_plane = r_plane + plane;
+            float* b_plane = g_plane + plane;
+            for (int y = 0; y < output_height; ++y) {
+                const auto* row = bytes + static_cast<std::size_t>(y) * frame.stride;
+                const std::size_t row_base = static_cast<std::size_t>(y) * output_width;
+                for (int x = 0; x < output_width; ++x) {
+                    const auto* pixel = row + static_cast<std::size_t>(x) * 4;
+                    b_plane[row_base + x] = static_cast<float>(pixel[0]) * kInv255;
+                    g_plane[row_base + x] = static_cast<float>(pixel[1]) * kInv255;
+                    r_plane[row_base + x] = static_cast<float>(pixel[2]) * kInv255;
+                }
+            }
+            return;
+        }
+
+        const bool is_rgbOrder = frame.format == PixelFormat::Rgb8;
         for (int y = 0; y < output_height; ++y) {
             const int source_y = std::min(
                 frame.height - 1,
@@ -321,7 +341,7 @@ private:
                 std::uint8_t red = 0;
                 std::uint8_t green = pixel[1];
                 std::uint8_t blue = 0;
-                if (frame.format == PixelFormat::Rgb8) {
+                if (is_rgbOrder) {
                     red = pixel[0];
                     blue = pixel[2];
                 } else {
@@ -329,9 +349,9 @@ private:
                     red = pixel[2];
                 }
                 const std::size_t index = static_cast<std::size_t>(y) * output_width + x;
-                input_tensor_[index] = static_cast<float>(red) / 255.0F;
-                input_tensor_[plane + index] = static_cast<float>(green) / 255.0F;
-                input_tensor_[2 * plane + index] = static_cast<float>(blue) / 255.0F;
+                input_tensor_[index] = static_cast<float>(red) * kInv255;
+                input_tensor_[plane + index] = static_cast<float>(green) * kInv255;
+                input_tensor_[2 * plane + index] = static_cast<float>(blue) * kInv255;
             }
         }
     }

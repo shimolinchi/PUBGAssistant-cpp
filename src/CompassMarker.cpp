@@ -3,12 +3,14 @@
 namespace pubg {
 std::optional<double> compassMarkerOffset(const cv::Mat& bgr, const Rect& region,
                                           const Rect& desktop, const MarkerColor& color) {
-    if (bgr.empty() || !region.valid() || !desktop.valid()) return {};
+    if (bgr.empty() || bgr.type() != CV_8UC3 || !region.valid() || !desktop.valid()) return {};
+    static const cv::Mat kOpen2x2 = cv::Mat::ones(2, 2, CV_8U);
+    static const cv::Mat kDilate3x3 = cv::Mat::ones(3, 3, CV_8U);
     cv::Mat hsv, mask;
     cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
     cv::inRange(hsv, color.lower_hsv, color.upper_hsv, mask);
-    cv::morphologyEx(mask, mask, cv::MORPH_OPEN, cv::Mat::ones(2, 2, CV_8U));
-    cv::dilate(mask, mask, cv::Mat::ones(3, 3, CV_8U), {-1, -1}, 1);
+    cv::morphologyEx(mask, mask, cv::MORPH_OPEN, kOpen2x2);
+    cv::dilate(mask, mask, kDilate3x3, {-1, -1}, 1);
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
     double best_area = 0; cv::Rect best;

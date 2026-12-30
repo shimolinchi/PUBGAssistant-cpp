@@ -47,6 +47,7 @@ SpecialAssistants::SpecialAssistants(Config& config, RegionManager& regions, Spe
     if (!services_.capture)
         services_.capture = [] { return std::make_unique<ScreenCapture>(); };
     regions_.createOverlay(overlay_, L"PUBGAssistant Special", true);
+    overlay_.show(false);
     worker_.setEnabled(true, [this] { run(); }, [] {});
 }
 SpecialAssistants::~SpecialAssistants() {
@@ -60,6 +61,7 @@ void SpecialAssistants::shutdown() {
         display_enabled_ = false;
         (void)publication_.issue();
     }
+    wake_cv_.notify_all();
     worker_.stop();
     const auto ticket = publication_.issue();
     publication_.publishIfLatest(ticket, [&] {
@@ -81,20 +83,35 @@ void SpecialAssistants::setDisplayEnabled(bool enabled) {
     }
     if (!enabled)
         publication_.publishIfLatest(ticket, [&] { overlay_.clear(); });
+    wake_cv_.notify_all();
 }
 void SpecialAssistants::setManualEnabled(const std::string& key, bool enabled) {
-    std::lock_guard lock(mutex_);
-    if (stopped_ || manual_[key] == enabled)
-        return;
-    manual_[key] = enabled;
-    if (key == "vss" || key == "crossbow")
-        ++crosshair_epoch_;
-    (void)publication_.issue();
+    {
+        std::lock_guard lock(mutex_);
+        if (stopped_ || manual_[key] == enabled)
+            return;
+        manual_[key] = enabled;
+        if (key == "vss" || key == "crossbow")
+            ++crosshair_epoch_;
+        (void)publication_.issue();
+    }
+    wake_cv_.notify_all();
 }
 void SpecialAssistants::setMarkerHex(std::unordered_map<std::string, std::string> hex) {
-    std::lock_guard lock(mutex_);
-    hex_ = std::move(hex);
-    (void)publication_.issue();
+    {
+        std::lock_guard lock(mutex_);
+        hex_ = std::move(hex);
+        (void)publication_.issue();
+    }
+    wake_cv_.notify_all();
+}
+bool SpecialAssistants::isManualEnabledLocked(const char* key) const noexcept {
+    const auto it = manual_.find(key);
+    return it != manual_.end() && it->second;
+}
+bool SpecialAssistants::hasActiveManualLocked() const noexcept {
+    return isManualEnabledLocked("mortar") || isManualEnabledLocked("rocket") ||
+           isManualEnabledLocked("vss") || isManualEnabledLocked("crossbow");
 }
 void SpecialAssistants::drawRocket(const DistanceMap& dists, const std::unordered_map<std::string, std::string>& hex,
                                    std::vector<OverlayCommand>& cmds) {
@@ -218,37 +235,71 @@ void SpecialAssistants::drawDistancePanelRow(const DistanceMap& dists, const Ele
 
 void SpecialAssistants::run() {
     CrosshairTracker tracker(regions_, services_.capture);
-    while (!worker_.stopRequested()) {
+    bool idle_cleared = true;
+    while (!stopped_.load() && !worker_.stopRequested()) {
+        {
+            std::unique_lock lock(mutex_);
+            wake_cv_.wait(lock, [&] {
+                if (stopped_.load() || worker_.stopRequested())
+                    return true;
+                if (!display_enabled_.load())
+                    return false;
+                return hasActiveManualLocked() || !idle_cleared;
+            });
+            if (stopped_.load() || worker_.stopRequested())
+                break;
+        }
         LatestRenderPublication::Revision ticket = 0;
         worker_.guardedStep(
             [&] {
-                std::unordered_map<std::string, bool> manual;
+                bool mortar = false, rocket = false, vss = false, crossbow = false;
                 std::unordered_map<std::string, std::string> hex;
                 {
                     std::lock_guard lock(mutex_);
                     if (!display_enabled_ || stopped_) {
                         tracker.clear();
+                        idle_cleared = true;
                         return;
                     }
+                    mortar = isManualEnabledLocked("mortar");
+                    rocket = isManualEnabledLocked("rocket");
+                    vss = isManualEnabledLocked("vss");
+                    crossbow = isManualEnabledLocked("crossbow");
                     ticket = publication_.issue();
-                    manual = manual_;
-                    hex = hex_;
+                    if (mortar || rocket || vss || crossbow) {
+                        idle_cleared = false;
+                        hex = hex_;
+                    }
                 }
-                const bool needs_distances =
-                    manual["mortar"] || manual["rocket"] || manual["vss"] || manual["crossbow"];
-                const auto dists = needs_distances ? services_.distances() : DistanceMap{};
+                const bool needs_distances = mortar || rocket || vss || crossbow;
+                if (!needs_distances) {
+                    tracker.clear();
+                    bool cleared = false;
+                    publication_.publishIfLatest(ticket, [&] {
+                        overlay_.clear();
+                        overlay_.pumpMessages();
+                        cleared = true;
+                    });
+                    if (cleared) {
+                        std::lock_guard lock(mutex_);
+                        if (!hasActiveManualLocked())
+                            idle_cleared = true;
+                    }
+                    return;
+                }
+                const auto dists = services_.distances();
                 std::vector<OverlayCommand> cmds;
-                if (manual["mortar"]) {
+                if (mortar) {
                     const auto elevs = services_.elevations();
                     drawMortar(dists, elevs, hex, cmds);
                     if (!services_.large_busy() && !services_.manual_measure())
                         drawLargeMapDistances(services_.large_distances(), elevs, hex, cmds);
                 }
-                if (manual["rocket"])
+                if (rocket)
                     drawRocket(dists, hex, cmds);
-                if (manual["vss"])
+                if (vss)
                     drawScopedRuler(ScopedWeapon::Vss, tracker, dists, hex, cmds);
-                if (manual["crossbow"])
+                if (crossbow)
                     drawScopedRuler(ScopedWeapon::Crossbow, tracker, dists, hex, cmds);
                 publication_.publishIfLatest(ticket, [&] {
                     overlay_.setCommands(std::move(cmds));
@@ -260,7 +311,19 @@ void SpecialAssistants::run() {
                 if (ticket)
                     publication_.publishIfLatest(ticket, [&] { overlay_.clear(); });
             });
-        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+        std::unique_lock lock(mutex_);
+        if (stopped_.load() || worker_.stopRequested())
+            break;
+        if (!display_enabled_.load()) {
+            tracker.clear();
+            idle_cleared = true;
+            continue;
+        }
+        if (!hasActiveManualLocked() && idle_cleared)
+            continue;
+        wake_cv_.wait_for(lock, std::chrono::milliseconds(33), [&] {
+            return stopped_.load() || worker_.stopRequested();
+        });
     }
 }
 } // namespace pubg

@@ -11,6 +11,7 @@ produce calibration-guide images.
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import json
 import sys
 import tkinter as tk
@@ -19,7 +20,8 @@ from tkinter import ttk
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CONFIG_FILE = ROOT / "config" / "config.json"
+_RELEASE_CONFIG_FILE = ROOT / "release" / "config" / "config.json"
+CONFIG_FILE = _RELEASE_CONFIG_FILE if _RELEASE_CONFIG_FILE.is_file() else (ROOT / "config" / "config.json")
 
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 WDA_MONITOR = 0x00000001
@@ -28,6 +30,10 @@ WS_EX_TRANSPARENT = 0x00000020
 WS_EX_LAYERED = 0x00080000
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
 
 
 REGION_NAMES = {
@@ -131,13 +137,56 @@ def load_regions() -> dict[str, dict[str, int]]:
     return regions
 
 
+def _enable_dpi_awareness() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _window_hwnd(window: tk.Tk | tk.Toplevel) -> int:
+    user32 = ctypes.windll.user32
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    wid = int(window.winfo_id())
+    parent = user32.GetParent(wintypes.HWND(wid))
+    return int(parent) if parent else wid
+
+
+def _virtual_screen_geometry() -> tuple[int, int, int, int] | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        vx = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+        vy = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+        vw = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        vh = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        if vw > 0 and vh > 0:
+            return vx, vy, vw, vh
+    except Exception:
+        pass
+    return None
+
+
 def apply_capture_exclusion(window: tk.Tk | tk.Toplevel) -> None:
     if sys.platform != "win32":
         return
     try:
-        hwnd = ctypes.windll.user32.GetParent(window.winfo_id()) or window.winfo_id()
-        if not ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE):
-            ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, WDA_MONITOR)
+        user32 = ctypes.windll.user32
+        user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+        hwnd = wintypes.HWND(_window_hwnd(window))
+        if not user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE):
+            user32.SetWindowDisplayAffinity(hwnd, WDA_MONITOR)
     except Exception:
         pass
 
@@ -146,16 +195,24 @@ def make_clickthrough(window: tk.Toplevel) -> None:
     if sys.platform != "win32":
         return
     try:
-        hwnd = ctypes.windll.user32.GetParent(window.winfo_id()) or window.winfo_id()
-        style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        user32 = ctypes.windll.user32
+        hwnd = wintypes.HWND(_window_hwnd(window))
+        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_long.restype = ctypes.c_ssize_t
+        set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_long.restype = ctypes.c_ssize_t
+        style = int(get_long(hwnd, GWL_EXSTYLE))
         style |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
-        ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+        set_long(hwnd, GWL_EXSTYLE, style)
     except Exception:
         pass
 
 
 class RegionPreviewApp:
     def __init__(self) -> None:
+        _enable_dpi_awareness()
         self.root = tk.Tk()
         self.root.title("区域框预览控制")
         self.root.geometry("360x620+80+80")
@@ -167,9 +224,16 @@ class RegionPreviewApp:
         self.overlay.attributes("-topmost", True)
         self.overlay.attributes("-transparentcolor", "black")
         self.overlay.configure(bg="black")
-        sw = self.overlay.winfo_screenwidth()
-        sh = self.overlay.winfo_screenheight()
-        self.overlay.geometry(f"{sw}x{sh}+0+0")
+        virtual = _virtual_screen_geometry()
+        if virtual is not None:
+            self.origin_x, self.origin_y, sw, sh = virtual
+        else:
+            self.origin_x, self.origin_y = 0, 0
+            sw = self.overlay.winfo_screenwidth()
+            sh = self.overlay.winfo_screenheight()
+        x_str = f"+{self.origin_x}" if self.origin_x >= 0 else str(self.origin_x)
+        y_str = f"+{self.origin_y}" if self.origin_y >= 0 else str(self.origin_y)
+        self.overlay.geometry(f"{sw}x{sh}{x_str}{y_str}")
         self.canvas = tk.Canvas(self.overlay, width=sw, height=sh, bg="black", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.overlay.update_idletasks()
@@ -242,12 +306,14 @@ class RegionPreviewApp:
         color = region_color(key)
         left = rect["left"]
         top = rect["top"]
-        right = left + rect["width"]
-        bottom = top + rect["height"]
-        self.canvas.create_rectangle(left, top, right, bottom, outline=color, width=1)
+        canvas_left = left - self.origin_x
+        canvas_top = top - self.origin_y
+        canvas_right = canvas_left + rect["width"]
+        canvas_bottom = canvas_top + rect["height"]
+        self.canvas.create_rectangle(canvas_left, canvas_top, canvas_right, canvas_bottom, outline=color, width=1)
         self.canvas.create_text(
-            left + 5,
-            max(5, top - 16),
+            canvas_left + 5,
+            max(5, canvas_top - 16),
             text=REGION_NAMES.get(key, key),
             fill=color,
             anchor="nw",

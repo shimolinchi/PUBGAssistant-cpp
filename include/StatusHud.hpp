@@ -22,6 +22,9 @@ public:
 
     // 主开关状态变化时调用；“自瞄”颜色结合当前识别武器更新。
     void setSwitches(bool weapon_detection, bool display, bool recoil, bool ai_aim);
+    void updateState(bool weapon_detection, bool display, bool recoil, bool ai_aim,
+                     const std::string& weapon, const std::string& stance, const std::string& color,
+                     int peek_direction, bool peek_visible, bool marker_visible);
 
     // 装备栏状态变化时调用，status 使用 opened/closed/confirming。
     void setEquipmentStatus(const std::string& status);

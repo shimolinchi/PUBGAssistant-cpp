@@ -19,6 +19,12 @@ struct OverlayCommand {
     int width = 2;
     double font_size = 18.0;
     int alpha = 255;
+
+    bool operator==(const OverlayCommand& o) const noexcept {
+        return type == o.type && x1 == o.x1 && y1 == o.y1 && x2 == o.x2 && y2 == o.y2 &&
+               radius == o.radius && width == o.width && font_size == o.font_size &&
+               alpha == o.alpha && bgr == o.bgr && text == o.text;
+    }
 };
 
 [[nodiscard]] inline bool validOverlayCommand(const OverlayCommand& c) noexcept {

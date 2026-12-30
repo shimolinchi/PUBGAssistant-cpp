@@ -1,9 +1,15 @@
 """Offline tool fixtures: no desktop capture, Tk windows or user asset writes."""
 import json
+from pathlib import Path
+import sys
 
 import cv2
 import numpy as np
 import pytest
+
+TOOLS_DIR = str(Path(__file__).resolve().parent)
+if TOOLS_DIR not in sys.path:
+    sys.path.insert(0, TOOLS_DIR)
 
 import create_pnt_template as template
 import region_preview_overlay as preview

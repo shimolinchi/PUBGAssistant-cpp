@@ -25,10 +25,12 @@ bool MortarMountDetector::detectMounted() {
         auto capture = capture_factory_();
         if (!capture) throw std::runtime_error("Mortar mount capture factory returned null");
         const auto bgr = capture->grabBgr(*rect);
-        if (bgr.empty()) return;
-        cv::Mat resized, gray; cv::resize(bgr, resized, {35, 35}); cv::cvtColor(resized, gray, cv::COLOR_BGR2GRAY);
+        if (bgr.empty()) throw std::runtime_error("Mortar mount capture unavailable");
+        cv::Mat resized, gray, result;
+        cv::resize(bgr, resized, {35, 35});
+        cv::cvtColor(resized, gray, cv::COLOR_BGR2GRAY);
         for (const auto& tpl : templates_) {
-            cv::Mat result; cv::matchTemplate(gray, tpl, result, cv::TM_CCOEFF_NORMED);
+            cv::matchTemplate(gray, tpl, result, cv::TM_CCOEFF_NORMED);
             double score = 0; cv::minMaxLoc(result, nullptr, &score);
             if (std::isfinite(score) && score >= 0.5) {
                 mounted = layout == regions_.layoutSnapshot();

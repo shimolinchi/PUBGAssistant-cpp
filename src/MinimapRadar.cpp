@@ -41,16 +41,22 @@ void MinimapRadar::setEnabled(bool enabled) {
 
 void MinimapRadar::setDisplay(bool display) {
     display_ = display;
+    if (!display) {
+        overlay_.clear();
+    }
     overlay_.show(display);
 }
 
 void MinimapRadar::setMarkerColors(std::vector<MarkerColor> colors) {
-    std::lock_guard lock(mutex_);
-    colors_ = std::move(colors);
-    ++colors_revision_; latest_.clear(); distances_.clear(); published_layout_.reset();
-    for (const auto& c : colors_) {
-        distances_.try_emplace(c.name, 0.0);
+    {
+        std::lock_guard lock(mutex_);
+        colors_ = std::move(colors);
+        ++colors_revision_; latest_.clear(); distances_.clear(); published_layout_.reset();
+        for (const auto& c : colors_) {
+            distances_.try_emplace(c.name, 0.0);
+        }
     }
+    overlay_.clear();
 }
 
 std::vector<TargetPoint> MinimapRadar::latestTargets() const {
@@ -103,6 +109,10 @@ void MinimapRadar::run() {
     std::unique_ptr<IFrameCapture> capture;
     std::shared_ptr<const RegionLayout> last_layout;
     std::uint64_t last_colors_revision = 0;
+    std::uint64_t cached_config_rev = 0;
+    double cached_threshold = 0.62;
+    cv::Mat hsv;
+    cv::Mat mask;
     while (!worker_.stopRequested()) {
         const double start = nowSeconds();
         worker_.guardedStep([&] {
@@ -117,7 +127,6 @@ void MinimapRadar::run() {
         if (!capture) throw std::runtime_error("Map capture factory returned null");
         cv::Mat bgr = capture->grabBgr(*rect);
         if (bgr.empty()) throw std::runtime_error("Minimap capture unavailable");
-        cv::Mat hsv;
         cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
 
         std::vector<MarkerColor> colors;
@@ -131,11 +140,16 @@ void MinimapRadar::run() {
         std::vector<TargetPoint> found;
         DistanceMap distances;
         const double now = nowSeconds();
-        const double threshold = config_.read([](const Json& data) {
-            return data.value("pnt_detection", Json::object()).value("minimap_threshold", 0.62);
-        });
+        const std::uint64_t config_rev = config_.revision();
+        if (config_rev != cached_config_rev) {
+            cached_threshold = config_.read([](const Json& data) {
+                const auto it = data.find("pnt_detection");
+                return (it != data.end() && it->is_object()) ? it->value("minimap_threshold", 0.62) : 0.62;
+            });
+            cached_config_rev = config_rev;
+        }
+        const double threshold = cached_threshold;
         for (const auto& c : colors) {
-            cv::Mat mask;
             cv::inRange(hsv, c.lower_hsv, c.upper_hsv, mask);
             auto candidates = matchColorCandidates(mask, c, threshold);
             std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
@@ -189,6 +203,7 @@ void MinimapRadar::run() {
         draw(found, *rect);
         overlay_.pumpMessages();
         }, [&] { capture.reset(); clearObservation(); });
+        if (worker_.stopRequested()) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)));
     }
 }

@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $manifestPath = Join-Path $SnapshotDir 'snapshot.json'
 if ($Verify) {
-    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if (@(Get-ChildItem -LiteralPath $manifest.Source -File -Recurse).Count -ne @($manifest.Files).Count) {
         throw 'The configuration file set changed during packaging. Retry after saving settings.'
     }
@@ -38,26 +38,12 @@ if (!$SkipProcessDetection) {
 if (!$UserConfigDir) {
     # The published application is the authoritative settings source. An explicit
     # UserConfigDir remains available for one-time migration from older builds.
+    # Never fall back to internal .build candidate configs.
     if (Test-Path -LiteralPath (Join-Path $packageRoot 'config/config.json')) {
         $UserConfigDir = Join-Path $packageRoot 'config'
+    } else {
+        $UserConfigDir = Join-Path $sourceRoot 'config'
     }
-}
-if (!$UserConfigDir) {
-    # Compare only real runtime locations, never build defaults or backups.
-    # Ordinary saves (including calibration) write config.json; AI has its own save.
-    $latestSave = [DateTime]::MinValue
-    foreach ($candidate in @((Join-Path $packageRoot 'config'),
-            (Join-Path $sourceRoot '.build/package/release/config'))) {
-        $main = Join-Path $candidate 'config.json'
-        if (!(Test-Path -LiteralPath $main)) { continue }
-        $saved = (Get-Item -LiteralPath $main).LastWriteTimeUtc
-        $ai = Join-Path $candidate 'ai_aim_settings.json'
-        if ((Test-Path -LiteralPath $ai) -and (Get-Item -LiteralPath $ai).LastWriteTimeUtc -gt $saved) {
-            $saved = (Get-Item -LiteralPath $ai).LastWriteTimeUtc
-        }
-        if ($saved -gt $latestSave) { $latestSave = $saved; $UserConfigDir = $candidate }
-    }
-    if (!$UserConfigDir) { $UserConfigDir = Join-Path $sourceRoot 'config' }
 }
 if (!$UserConfigDir -or !(Test-Path -LiteralPath (Join-Path $UserConfigDir 'config.json'))) {
     throw 'The selected user configuration directory has no config.json.'
@@ -66,7 +52,7 @@ if (Test-Path -LiteralPath $SnapshotDir) { throw 'Snapshot directory must be new
 $configSnapshot = Join-Path $SnapshotDir 'config'
 New-Item -ItemType Directory -Path $configSnapshot -Force | Out-Null
 $records = @()
-$userRoot = (Resolve-Path -LiteralPath $UserConfigDir).Path
+$userRoot = (Resolve-Path -LiteralPath $UserConfigDir).Path.TrimEnd('\','/')
 $files = @(Get-ChildItem -LiteralPath $userRoot -File -Recurse)
 foreach ($file in $files) {
     $relative = $file.FullName.Substring($userRoot.Length + 1)

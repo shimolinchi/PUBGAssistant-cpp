@@ -54,7 +54,8 @@ private:
 
     // 识别当前装备栏两个槽位，只用识别到武器名的结果覆盖 current_（空结果不覆盖），
     // 有更新时回调通知。供快捷键确认扫描和后台上升沿复用。
-    void scanCurrentEquipment(IFrameCapture& capture, std::uint64_t session_id);
+    class Slot2CoWorker;
+    void scanCurrentEquipment(IFrameCapture& capture, Slot2CoWorker& slot2_worker, std::uint64_t session_id);
 
     // 确认装备栏可见后扫描；开合过渡保留最近一次有效装备结果。
     void run();
@@ -79,6 +80,8 @@ private:
     std::unordered_map<std::string, std::vector<MaskedTemplate>> stock_templates_;
     std::unordered_map<int, cv::Mat> number_templates_;
 
+    // 序列化 setEnabled 与 requestEquipmentConfirmation，避免停用后并发发出 confirming 状态锁死门控。
+    mutable std::mutex lifecycle_mutex_;
     // 后台线程、回调和最近一次稳定识别结果。
     mutable std::mutex mutex_;
     std::atomic_bool active_{false};

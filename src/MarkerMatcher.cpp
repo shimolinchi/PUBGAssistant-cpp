@@ -13,13 +13,15 @@ void MarkerMatcher::setScale(double scale) {
     if (scale == scale_) return;
     templates_.clear(); max_width_ = max_height_ = 1;
     for (const auto& original : originals_) {
-        if (original.empty() || original.type() != CV_8UC1 || cv::countNonZero(original) == 0) continue;
+        if (original.empty() || original.type() != CV_8UC1) continue;
         cv::Mat resized = original;
         if (std::abs(scale - 1.0) > 0.01) {
             cv::resize(original, resized, {std::max(1, static_cast<int>(std::lround(original.cols * scale))),
                        std::max(1, static_cast<int>(std::lround(original.rows * scale)))}, 0, 0, cv::INTER_NEAREST);
             cv::threshold(resized, resized, 128, 255, cv::THRESH_BINARY);
         }
+        const int nz = cv::countNonZero(resized);
+        if (nz == 0 || nz == resized.rows * resized.cols) continue;
         max_width_ = std::max(max_width_, resized.cols); max_height_ = std::max(max_height_, resized.rows);
         templates_.push_back(resized);
     }
@@ -29,8 +31,9 @@ std::vector<MarkerMatch> MarkerMatcher::match(const cv::Mat& mask, double thresh
                                             const std::function<bool()>& cancelled) const {
     std::vector<MarkerMatch> matches;
     if (mask.empty() || mask.type() != CV_8UC1 || templates_.empty() || !std::isfinite(threshold)) return matches;
-    if (search != MarkerSearch::LargeMap && cv::countNonZero(mask) == 0) return matches;
-    cv::Mat dilated; cv::dilate(mask, dilated, kernel_, {-1, -1}, 1);
+    if (cv::countNonZero(mask) == 0) return matches;
+    thread_local cv::Mat dilated;
+    cv::dilate(mask, dilated, kernel_, {-1, -1}, 1);
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(dilated, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
     std::vector<cv::Rect> candidates;

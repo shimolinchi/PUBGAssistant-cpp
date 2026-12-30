@@ -436,11 +436,23 @@ void App::reloadHotkeys() {
     const bool was_running = input_.physical.isRunning();
     input_.physical.clear();
     std::lock_guard control_lock(control_mutex_);
+    {
+        std::lock_guard state_lock(state_mutex_);
+        left_pressed_ = false;
+        middle_pressed_ = false;
+        right_pressed_ = false;
+        ai_aim_hold_pressed_ = false;
+        lean_left_pressed_ = false;
+        lean_right_pressed_ = false;
+        alt_pressed_ = false;
+    }
     registerHotkeys();
     recoil_->reloadConfig();
     if (was_running) {
         input_.physical.start();
     }
+    publishAiCombatContext();
+    publishAiActivation(input_.physical.isGameForeground());
 }
 
 void App::requireOwnerThread() const noexcept {
@@ -1910,13 +1922,11 @@ void App::updateStatusHud() {
         marker = display && special_display_active_;
     }
     hud_publication_.publishIfLatest(revision, [&] {
-        status_hud_->setSwitches(weapon_detection, display, recoil, ai_aim);
-        status_hud_->setCurrentWeapon(weapon);
-        status_hud_->setStance(stance);
-        status_hud_->setMarkerColor(color);
-        status_hud_->setPeekDirection(recoil_ ? recoil_->sgPeekDirection() : 0,
-                                      recoil_ && recoil_->shouldShowSgPeekDirection());
-        status_hud_->setMarkerIndicatorVisible(marker);
+        status_hud_->updateState(weapon_detection, display, recoil, ai_aim,
+                                 weapon, stance, color,
+                                 recoil_ ? recoil_->sgPeekDirection() : 0,
+                                 recoil_ && recoil_->shouldShowSgPeekDirection(),
+                                 marker);
     });
 }
 

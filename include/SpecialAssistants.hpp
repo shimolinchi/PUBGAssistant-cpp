@@ -6,6 +6,7 @@
 #include "FrameCapture.hpp"
 #include "RecognitionThread.hpp"
 #include "LatestRenderPublication.hpp"
+#include <condition_variable>
 #include <optional>
 #include <functional>
 #include <utility>
@@ -71,7 +72,11 @@ class SpecialAssistants {
     RecognitionThread worker_{"special-assistants"};
     LatestRenderPublication publication_;
 
+    bool isManualEnabledLocked(const char* key) const noexcept;
+    bool hasActiveManualLocked() const noexcept;
+
     std::mutex mutex_;
+    std::condition_variable wake_cv_;
     std::unordered_map<std::string, bool> manual_;
 
     OverlayWindow overlay_;

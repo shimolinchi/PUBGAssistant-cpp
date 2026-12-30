@@ -1,5 +1,5 @@
 #include "IconTrialWorker.hpp"
-#include <opencv2/imgcodecs.hpp>
+#include "ScopeExit.hpp"
 #include <QElapsedTimer>
 #include <QFile>
 #include <QJsonArray>
@@ -7,26 +7,60 @@
 #include <QStandardPaths>
 #include <windows.h>
 #include <cmath>
+#include <mutex>
 #include <stdexcept>
 namespace pubg {
 namespace {
 QString path(const std::filesystem::path& p) { return QString::fromStdWString(p.wstring()); }
 QString interpreter(const std::filesystem::path& dir) {
     QFile file(path(dir/"python-path.txt"));
-    if (file.open(QIODevice::ReadOnly))
-        return QString::fromUtf8(file.readAll()).trimmed();
-    return QStandardPaths::findExecutable("python");
+    if (file.open(QIODevice::ReadOnly)) {
+        const QString configured = QString::fromUtf8(file.readAll()).trimmed();
+        if (!configured.isEmpty() &&
+            std::filesystem::is_regular_file(std::filesystem::path(configured.toStdWString()))) {
+            return configured;
+        }
+    }
+    static std::once_flag once;
+    static QString cached_system_python;
+    std::call_once(once, [] { cached_system_python = QStandardPaths::findExecutable("python"); });
+    return cached_system_python;
 }
 } // namespace
 bool IconTrialWorker::gameForeground() {
+    const HWND fg = GetForegroundWindow();
+    if (!fg) return false;
     DWORD id = 0;
-    GetWindowThreadProcessId(GetForegroundWindow(), &id);
+    GetWindowThreadProcessId(fg, &id);
+    if (id == 0) return false;
+    static std::mutex cache_mutex;
+    static DWORD cached_pid = 0;
+    static bool cached_is_game = false;
+    static std::chrono::steady_clock::time_point cached_at{};
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard lock(cache_mutex);
+        if (id == cached_pid && (cached_is_game || now - cached_at < std::chrono::seconds(2))) {
+            return cached_is_game;
+        }
+    }
     HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
-    if (!handle) return false;
-    wchar_t name[32768]; DWORD size = 32768;
-    bool ok = QueryFullProcessImageNameW(handle,0,name,&size);
-    CloseHandle(handle);
-    return ok && QString::fromWCharArray(name,size).endsWith("\\TslGame.exe",Qt::CaseInsensitive);
+    bool is_game = false;
+    if (handle) {
+        wchar_t name[1024];
+        DWORD size = static_cast<DWORD>(std::size(name));
+        const bool ok = QueryFullProcessImageNameW(handle, 0, name, &size);
+        CloseHandle(handle);
+        is_game = ok && QString::fromWCharArray(name, static_cast<qsizetype>(size))
+                            .endsWith("\\TslGame.exe", Qt::CaseInsensitive);
+    }
+    {
+        std::lock_guard lock(cache_mutex);
+        cached_pid = id;
+        cached_is_game = is_game;
+        cached_at = now;
+    }
+    return is_game;
 }
 bool iconTrialAvailable(const std::filesystem::path& d, IconMethod method) {
     if (!std::filesystem::is_regular_file(d/"worker.py") || interpreter(d).isEmpty()) return false;
@@ -59,9 +93,14 @@ QByteArray IconTrialWorker::line(int timeout, const std::function<bool()>& cance
 }
 std::pair<std::string,double> IconTrialWorker::classify(const std::filesystem::path& dir,
     IconMethod method, const cv::Mat& frame,const std::function<bool()>& cancelled) {
+    if (frame.empty() || frame.type() != CV_8UC3) return {};
     if (method==IconMethod::Hosted && !gameForeground()) return {};
     if (method!=active_) {
         close();
+        const auto now = std::chrono::steady_clock::now();
+        if (now < retry_not_before_) {
+            return {};
+        }
         QString backend;
         switch(method) {
         case IconMethod::Official: backend="official"; break;
@@ -70,26 +109,54 @@ std::pair<std::string,double> IconTrialWorker::classify(const std::filesystem::p
         case IconMethod::Hosted: backend="hosted"; break;
         default: return {};
         }
+        bool started_ok = false;
+        ScopeExit cleanup_on_abort([&]() noexcept {
+            if (!started_ok) {
+                close();
+            }
+        });
         process_.setStandardErrorFile(QProcess::nullDevice());
         process_.start(interpreter(dir),{"-B","-u",path(dir/"worker.py"),backend});
-        const bool ready = process_.waitForStarted(1000) && line(20000,cancelled) == "READY";
-        if (cancelled()) return {};
-        if (!ready)
+        const bool started = process_.waitForStarted(2500);
+        const QByteArray handshake = started ? line(20000, cancelled) : QByteArray{};
+        if (cancelled()) {
+            return {};
+        }
+        if (!started || handshake != "READY") {
+            retry_not_before_ = std::chrono::steady_clock::now() + std::chrono::seconds(2);
             throw std::runtime_error("Cannot initialize icon classifier");
-        active_=method;
-        // Capture a fresh frame after loading the model.
+        }
+        retry_not_before_ = {};
+        active_ = method;
+        started_ok = true;
+    }
+    if (cancelled() || (method==IconMethod::Hosted && !gameForeground())) return {};
+    const cv::Mat contiguous = frame.isContinuous() ? frame : frame.clone();
+    const QByteArray header = "RAW " + QByteArray::number(contiguous.cols) + ' ' + QByteArray::number(contiguous.rows) + '\n';
+    const qint64 payload_bytes = static_cast<qint64>(contiguous.total() * contiguous.elemSize());
+    bool exchange_complete = false;
+    ScopeExit close_on_desync([&]() noexcept {
+        if (!exchange_complete) {
+            close();
+        }
+    });
+    if (process_.write(header) != header.size() ||
+        process_.write(reinterpret_cast<const char*>(contiguous.data), payload_bytes) != payload_bytes ||
+        !process_.waitForBytesWritten(1000)) {
+        throw std::runtime_error("Icon classifier input failed");
+    }
+    const auto reply = line(method==IconMethod::Hosted ? 2500 : 1200, cancelled);
+    if (cancelled()) {
+        // An in-flight reply remains in the pipe; close_on_desync resets the worker cleanly.
         return {};
     }
-    std::vector<uchar> png;
-    if (!cv::imencode(".png",frame,png)) return {};
-    const auto bytes=QByteArray::fromRawData(reinterpret_cast<const char*>(png.data()),static_cast<qsizetype>(png.size())).toBase64()+'\n';
-    if (cancelled() || (method==IconMethod::Hosted && !gameForeground())) return {};
-    if (process_.write(bytes)!=bytes.size()) throw std::runtime_error("Icon classifier input failed");
-    const auto data=QJsonDocument::fromJson(line(method==IconMethod::Hosted ? 2500 : 1200,cancelled));
-    if (cancelled()) return {};
-    const auto arr=data.array();
-    if(arr.size()!=2 || !arr[0].isString() || !arr[1].isDouble()) throw std::runtime_error("Invalid icon result");
+    const auto data = QJsonDocument::fromJson(reply);
+    const auto arr = data.array();
+    if (arr.size()!=2 || !arr[0].isString() || !arr[1].isDouble()) {
+        throw std::runtime_error("Invalid icon result");
+    }
+    exchange_complete = true;
     if (method==IconMethod::Hosted && !gameForeground()) return {};
-    return {arr[0].toString().toStdString(),arr[1].toDouble()};
+    return {arr[0].toString().toStdString(), arr[1].toDouble()};
 }
 } // namespace pubg

@@ -12,6 +12,8 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -21,6 +23,46 @@ namespace pubg::ai_aim {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+
+float fp16ToFloat(std::uint16_t h) noexcept {
+    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+    const std::uint32_t exp = (h >> 10) & 0x1Fu;
+    const std::uint32_t mant = h & 0x03FFu;
+    std::uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant != 0) {
+            std::uint32_t m = mant;
+            std::uint32_t e = 127 - 14;
+            while ((m & 0x0400u) == 0) {
+                m <<= 1;
+                --e;
+            }
+            bits = sign | (e << 23) | ((m & 0x03FFu) << 13);
+        } else {
+            bits = sign;
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+const std::array<std::uint8_t, 4097>& srgbLut() noexcept {
+    static const auto lut = [] {
+        std::array<std::uint8_t, 4097> table{};
+        for (std::size_t i = 0; i < table.size(); ++i) {
+            const double x = static_cast<double>(i) / static_cast<double>(table.size() - 1);
+            const double s = x <= 0.0031308 ? 12.92 * x : 1.055 * std::pow(x, 1.0 / 2.4) - 0.055;
+            table[i] = static_cast<std::uint8_t>(std::clamp(std::lround(s * 255.0), 0L, 255L));
+        }
+        return table;
+    }();
+    return lut;
+}
 
 class FrameReleaseGuard {
 public:
@@ -90,6 +132,12 @@ public:
         // Keep the acquired duplication alive until ReleaseFrame, even when an
         // error path resets the source's device members below.
         FrameReleaseGuard release_frame(duplication_);
+        if (info.LastPresentTime.QuadPart == 0 && sequence_ > 0) {
+            return CaptureStatus::NoFrame;
+        }
+        if (!resource) {
+            return CaptureStatus::NoFrame;
+        }
 
         ComPtr<ID3D11Texture2D> desktop_texture;
         const HRESULT texture_result = resource.As(&desktop_texture);
@@ -100,6 +148,13 @@ public:
 
         D3D11_TEXTURE2D_DESC desktop_desc{};
         desktop_texture->GetDesc(&desktop_desc);
+        if (desktop_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+            desktop_desc.Format != DXGI_FORMAT_B8G8R8X8_UNORM &&
+            desktop_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+            desktop_desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM &&
+            desktop_desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+            return CaptureStatus::RecoverableError;
+        }
         if (!ensureStaging(desktop_desc)) {
             return CaptureStatus::RecoverableError;
         }
@@ -138,12 +193,65 @@ public:
             static_cast<int>(desktop_desc.Height / 2);
         frame.pixels.resize(static_cast<std::size_t>(frame.stride) * frame.height);
 
-        const auto* source = static_cast<const std::byte*>(mapped.pData);
-        for (int row = 0; row < frame.height; ++row) {
-            std::memcpy(
-                frame.pixels.data() + static_cast<std::size_t>(row) * frame.stride,
-                source + static_cast<std::size_t>(row) * mapped.RowPitch,
-                static_cast<std::size_t>(frame.stride));
+        const auto* source = static_cast<const std::uint8_t*>(mapped.pData);
+        auto* dst_base = reinterpret_cast<std::uint8_t*>(frame.pixels.data());
+        if (desktop_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+            desktop_desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM) {
+            for (int row = 0; row < frame.height; ++row) {
+                std::memcpy(
+                    dst_base + static_cast<std::size_t>(row) * frame.stride,
+                    source + static_cast<std::size_t>(row) * mapped.RowPitch,
+                    static_cast<std::size_t>(frame.stride));
+            }
+        } else if (desktop_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+            for (int row = 0; row < frame.height; ++row) {
+                const auto* src_row = source + static_cast<std::size_t>(row) * mapped.RowPitch;
+                auto* dst_row = dst_base + static_cast<std::size_t>(row) * frame.stride;
+                for (int col = 0; col < frame.width; ++col) {
+                    dst_row[col * 4 + 0] = src_row[col * 4 + 2];
+                    dst_row[col * 4 + 1] = src_row[col * 4 + 1];
+                    dst_row[col * 4 + 2] = src_row[col * 4 + 0];
+                    dst_row[col * 4 + 3] = src_row[col * 4 + 3];
+                }
+            }
+        } else if (desktop_desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+            for (int row = 0; row < frame.height; ++row) {
+                const auto* src_row = reinterpret_cast<const std::uint32_t*>(
+                    source + static_cast<std::size_t>(row) * mapped.RowPitch);
+                auto* dst_row = dst_base + static_cast<std::size_t>(row) * frame.stride;
+                for (int col = 0; col < frame.width; ++col) {
+                    const std::uint32_t packed = src_row[col];
+                    const std::uint8_t r = static_cast<std::uint8_t>(((packed & 0x3FFu) * 255u + 511u) / 1023u);
+                    const std::uint8_t g = static_cast<std::uint8_t>((((packed >> 10) & 0x3FFu) * 255u + 511u) / 1023u);
+                    const std::uint8_t b = static_cast<std::uint8_t>((((packed >> 20) & 0x3FFu) * 255u + 511u) / 1023u);
+                    dst_row[col * 4 + 0] = b;
+                    dst_row[col * 4 + 1] = g;
+                    dst_row[col * 4 + 2] = r;
+                    dst_row[col * 4 + 3] = 255u;
+                }
+            }
+        } else if (desktop_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+            const auto& lut = srgbLut();
+            for (int row = 0; row < frame.height; ++row) {
+                const auto* src_row = reinterpret_cast<const std::uint16_t*>(
+                    source + static_cast<std::size_t>(row) * mapped.RowPitch);
+                auto* dst_row = dst_base + static_cast<std::size_t>(row) * frame.stride;
+                for (int col = 0; col < frame.width; ++col) {
+                    const float r = fp16ToFloat(src_row[col * 4 + 0]);
+                    const float g = fp16ToFloat(src_row[col * 4 + 1]);
+                    const float b = fp16ToFloat(src_row[col * 4 + 2]);
+                    const float peak = std::max({r, g, b});
+                    const float gain = peak > 0.9f ? (1.0f - 0.01f / (peak - 0.8f)) / peak : 1.0f;
+                    const auto toSrgb = [&](float v) -> std::uint8_t {
+                        const float clamped = std::isfinite(v) ? std::clamp(v * gain, 0.0f, 1.0f) : 0.0f;
+                        return lut[static_cast<std::size_t>(std::lround(clamped * 4096.0f))];
+                    };
+                    dst_row[col * 4 + 0] = toSrgb(b);
+                    dst_row[col * 4 + 1] = toSrgb(g);
+                    dst_row[col * 4 + 2] = toSrgb(r);
+                    dst_row[col * 4 + 3] = 255u;
+                }
+            }
         }
         return CaptureStatus::FrameReady;
     }

@@ -35,7 +35,9 @@ std::tuple<double, double, bool> ScopeMotionTracker::detectMotion(IFrameCapture&
     }
     const double dy = edge_y - *last_edge_y_;
     if (std::abs(dy) > config_.max_edge_jump) {
-        last_edge_y_ = edge_y;
+        // Do not overwrite last_edge_y_ with a rejected 1-frame outlier jump;
+        // reset so the next clean frame re-anchors with dy = 0 instead of an inverse spike.
+        last_edge_y_.reset();
         return {0.0, 0.0, false};
     }
     last_edge_y_ = edge_y;
@@ -43,16 +45,25 @@ std::tuple<double, double, bool> ScopeMotionTracker::detectMotion(IFrameCapture&
 }
 
 std::tuple<double, double, bool> ScopeMotionTracker::detectTopEdge(const cv::Mat& frame, const Rect& rect) const {
-    cv::Mat gray;
-    cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
-    cv::Mat blurred_gray;
-    cv::GaussianBlur(gray, blurred_gray, {3, 3}, 0.0);
-    gray = blurred_gray;
-    const int h = gray.rows;
-    const int w = gray.cols;
+    if (frame.empty() || frame.type() != CV_8UC3) {
+        return {0.0, 0.0, false};
+    }
+    cv::cvtColor(frame, gray_, cv::COLOR_BGR2GRAY);
+    const int h = gray_.rows;
+    const int w = gray_.cols;
     if (h < 12 || w < 6) {
         return {0.0, 0.0, false};
     }
+    cv::GaussianBlur(gray_, blurred_gray_, {3, 3}, 0.0);
+
+    // 1x9 and 1x11 vertical Gaussian blurs have zero horizontal coupling across columns,
+    // so operating on the full h x w matrix is mathematically identical to per-column blurs
+    // while replacing 2*w FilterEngine dispatches and 4*w heap allocations with 2 blurs & 0 allocations.
+    blurred_gray_.convertTo(gray_f_, CV_32F);
+    cv::GaussianBlur(gray_f_, smooth_, {1, 9}, 0.0);
+    cv::compare(smooth_, static_cast<float>(config_.black_threshold), mask_, cv::CMP_GT);
+    mask_.convertTo(bright_, CV_32F, 1.0 / 255.0);
+    cv::GaussianBlur(bright_, bright_ratio_, {1, 11}, 0.0);
 
     std::vector<cv::Point2d> col_edges;
     std::vector<double> col_scores;
@@ -60,24 +71,13 @@ std::tuple<double, double, bool> ScopeMotionTracker::detectTopEdge(const cv::Mat
     col_scores.reserve(static_cast<size_t>(w));
 
     for (int x = 0; x < w; ++x) {
-        cv::Mat column(h, 1, CV_32F);
-        for (int y = 0; y < h; ++y) {
-            column.at<float>(y, 0) = static_cast<float>(gray.at<uchar>(y, x));
-        }
-        cv::Mat smooth;
-        cv::GaussianBlur(column, smooth, {1, 9}, 0.0);
-        cv::Mat bright(h, 1, CV_32F);
-        for (int y = 0; y < h; ++y) {
-            bright.at<float>(y, 0) = smooth.at<float>(y, 0) > static_cast<float>(config_.black_threshold) ? 1.0f : 0.0f;
-        }
-        cv::Mat bright_ratio;
-        cv::GaussianBlur(bright, bright_ratio, {1, 11}, 0.0);
-
         int candidate = -1;
         double candidate_grad = 0.0;
         for (int y = 0; y < h - 1; ++y) {
-            const double grad = static_cast<double>(bright_ratio.at<float>(y + 1, 0) - bright_ratio.at<float>(y, 0));
-            if (grad >= config_.min_gradient && bright_ratio.at<float>(y + 1, 0) >= config_.min_bright_ratio) {
+            const float cur = bright_ratio_.ptr<float>(y)[x];
+            const float nxt = bright_ratio_.ptr<float>(y + 1)[x];
+            const double grad = static_cast<double>(nxt - cur);
+            if (grad >= config_.min_gradient && static_cast<double>(nxt) >= config_.min_bright_ratio) {
                 candidate = y;
                 candidate_grad = grad;
                 break;
@@ -114,9 +114,12 @@ std::tuple<double, double, bool> ScopeMotionTracker::detectTopEdge(const cv::Mat
 
     std::vector<cv::Point2d> inliers;
     inliers.reserve(col_edges.size());
-    for (const auto& p : col_edges) {
+    double inlier_score_sum = 0.0;
+    for (size_t i = 0; i < col_edges.size(); ++i) {
+        const auto& p = col_edges[i];
         if (std::abs(p.y - median_y) <= keep_threshold) {
             inliers.push_back(p);
+            inlier_score_sum += col_scores[i];
         }
     }
     if (static_cast<int>(inliers.size()) < config_.min_points) {
@@ -132,7 +135,7 @@ std::tuple<double, double, bool> ScopeMotionTracker::detectTopEdge(const cv::Mat
     }
     const double center_x = (static_cast<double>(w) - 1.0) / 2.0;
 
-    if (inliers.size() >= 12 && max_x - min_x >= 6.0) {
+    if (inliers.size() >= 12 && max_x - min_x >= 6.0 && min_x <= center_x && center_x <= max_x) {
         cv::Mat a(static_cast<int>(inliers.size()), 3, CV_64F);
         cv::Mat b(static_cast<int>(inliers.size()), 1, CV_64F);
         for (int i = 0; i < static_cast<int>(inliers.size()); ++i) {
@@ -149,25 +152,23 @@ std::tuple<double, double, bool> ScopeMotionTracker::detectTopEdge(const cv::Mat
                 coeff.at<double>(2, 0);
         } else {
             std::vector<double> inlier_ys;
+            inlier_ys.reserve(inliers.size());
             for (const auto& p : inliers) inlier_ys.push_back(p.y);
             edge_y_local = median(inlier_ys);
         }
     } else {
         std::vector<double> inlier_ys;
+        inlier_ys.reserve(inliers.size());
         for (const auto& p : inliers) inlier_ys.push_back(p.y);
         edge_y_local = median(inlier_ys);
     }
 
-    if (edge_y_local < 0.0 || edge_y_local >= static_cast<double>(h)) {
+    if (!std::isfinite(edge_y_local) || edge_y_local < 0.0 || edge_y_local >= static_cast<double>(h)) {
         return {0.0, 0.0, false};
     }
 
     const double inlier_ratio = static_cast<double>(inliers.size()) / std::max(1, w);
-    double score = 0.0;
-    for (double s : col_scores) {
-        score += s;
-    }
-    score = col_scores.empty() ? 0.0 : score / static_cast<double>(col_scores.size());
+    const double score = inliers.empty() ? 0.0 : inlier_score_sum / static_cast<double>(inliers.size());
     const double confidence = std::clamp(inlier_ratio * 1.5 + score, 0.0, 1.0);
     return {static_cast<double>(rect.top) + edge_y_local, confidence, confidence >= 0.25};
 }

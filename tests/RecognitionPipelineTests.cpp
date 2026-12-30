@@ -242,6 +242,25 @@ void testEquipment() {
     const int stopped = callbacks;
     std::this_thread::sleep_for(30ms);
     require(callbacks == stopped && !equipment.health().enabled, "equipment callback escaped stop fence");
+
+    // Concurrent requestEquipmentConfirmation() racing setEnabled(false) must never leave status != "closed".
+    std::mutex status_mutex;
+    std::string last_status = "closed";
+    equipment.setStatusCallback([&](const std::string& st) {
+        std::lock_guard lock(status_mutex);
+        last_status = st;
+    });
+    for (int round = 0; round < 30; ++round) {
+        equipment.setEnabled(true);
+        std::thread requester([&] {
+            for (int j = 0; j < 20; ++j) equipment.requestEquipmentConfirmation();
+        });
+        equipment.setEnabled(false);
+        requester.join();
+        std::lock_guard lock(status_mutex);
+        require(last_status == "closed", "requestEquipmentConfirmation left status open/confirming after stop");
+    }
+
     require(frames.wrong_thread == 0 && frames.created == frames.destroyed, "equipment capture lifetime leaked or crossed threads");
 }
 }

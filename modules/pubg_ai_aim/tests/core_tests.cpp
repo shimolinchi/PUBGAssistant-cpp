@@ -1092,10 +1092,44 @@ void testRepeatedInternalActivationWakeups() {
     module.stop();
 }
 
+void testInCombatFiringAndLeanDoNotResetTrackingOrDropFrames() {
+    auto sink = std::make_shared<RecordingSink>();
+    aim::AimModule module(moduleTestConfig(), sink);
+    module.updateActivation(enabledActivation());
+    aim::CombatContext combat;
+    combat.weapon = "M416";
+    combat.scope = "red_dot";
+    combat.scope_zoom = 1.0F;
+    module.updateCombatContext(combat);
+    CHECK(module.start());
+
+    const auto t0 = aim::Clock::now();
+    auto f1 = makeModuleFrame(1);
+    f1.timestamp = t0 - std::chrono::milliseconds(15);
+    CHECK(module.submitDetections(std::move(f1)));
+    CHECK(waitUntil([&] { return module.snapshot().detection_frame != nullptr; },
+                    std::chrono::milliseconds(1000)));
+
+    // Simulate firing (LMB), ADS (RMB), and leaning on the same weapon/scope:
+    // detection_frame must remain intact rather than being cleared by a spurious safety_epoch bump.
+    combat.firing = true;
+    combat.ads = true;
+    combat.lean_left = true;
+    module.updateCombatContext(combat);
+    CHECK(module.snapshot().detection_frame != nullptr);
+
+    // Switching weapon still fences and clears the old weapon's detection snapshot.
+    combat.weapon = "AKM";
+    module.updateCombatContext(combat);
+    CHECK(module.snapshot().detection_frame == nullptr);
+    module.stop();
+}
+
 } // namespace
 
 int main() {
     testRecognitionFrequencyMeasurement();
+    testInCombatFiringAndLeanDoNotResetTrackingOrDropFrames();
     testInternalFrameRateLimitReloadAndInterrupt();
     testRepeatedInternalActivationWakeups();
     testActivationAllowsProcessing();

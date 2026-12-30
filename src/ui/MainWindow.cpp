@@ -89,6 +89,23 @@ private:
     QMargins margins_;
 };
 
+class HideCloseCallbackFilter final : public QObject {
+public:
+    HideCloseCallbackFilter(std::function<void()> callback, QObject* parent)
+        : QObject(parent), callback_(std::move(callback)) {}
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if ((event->type() == QEvent::Hide || event->type() == QEvent::Close) && callback_) {
+            callback_();
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    std::function<void()> callback_;
+};
+
 class HoverCallbackFilter final : public QObject {
 public:
     HoverCallbackFilter(std::function<void()> callback, QObject* parent)
@@ -491,10 +508,30 @@ void MainWindow::applyNativeWindowIcon() {
     HICON small_icon = static_cast<HICON>(LoadImageW(nullptr, wide_path.c_str(), IMAGE_ICON,
         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_LOADFROMFILE));
     if (big_icon) {
+        if (native_big_icon_) DestroyIcon(native_big_icon_);
+        native_big_icon_ = big_icon;
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big_icon));
     }
     if (small_icon) {
+        if (native_small_icon_) DestroyIcon(native_small_icon_);
+        native_small_icon_ = small_icon;
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small_icon));
+    }
+#endif
+}
+
+MainWindow::~MainWindow() {
+    cancelCaptureHotkey(false);
+    closeAuxiliaryWindows();
+    debug_overlay_.close();
+#ifdef _WIN32
+    if (native_big_icon_) {
+        DestroyIcon(native_big_icon_);
+        native_big_icon_ = nullptr;
+    }
+    if (native_small_icon_) {
+        DestroyIcon(native_small_icon_);
+        native_small_icon_ = nullptr;
     }
 #endif
 }
@@ -1572,9 +1609,15 @@ void MainWindow::openHotkeySettingsWindow() {
         buildKeyTab(page);
         auto* follower = new ChildGeometryFollower(page, QMargins(18, 42, 20, 20), window);
         window->installEventFilter(follower);
+        auto* hide_filter = new HideCloseCallbackFilter([this] { cancelCaptureHotkey(true); }, window);
+        window->installEventFilter(hide_filter);
         applyThemedPopupWindow(window, config_);
         hotkey_settings_window_ = window;
-        connect(window, &QObject::destroyed, this, [this] { hotkey_settings_window_ = nullptr; });
+        connect(window, &QObject::destroyed, this, [this] {
+            cancelCaptureHotkey(false);
+            hotkey_labels_.clear();
+            hotkey_settings_window_ = nullptr;
+        });
     }
     showWindowInsideScreen(hotkey_settings_window_);
 }
@@ -1644,11 +1687,30 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr
 #endif
 
 void MainWindow::beginCaptureHotkey(const QString& action) {
-    stopCaptureHook();
+    cancelCaptureHotkey(true);
     capturing_action_ = action;
-    if (hotkey_labels_.contains(action)) hotkey_labels_[action]->setText(QStringLiteral("请按下..."));
+    if (hotkey_labels_.contains(action) && hotkey_labels_[action]) {
+        hotkey_labels_[action]->setText(QStringLiteral("请按下..."));
+    }
     setFocus(Qt::OtherFocusReason);
+#ifdef _WIN32
     startCaptureHook();
+#endif
+}
+
+void MainWindow::cancelCaptureHotkey(bool restore_label) {
+#ifdef _WIN32
+    stopCaptureHook();
+#endif
+    if (capturing_action_.isEmpty()) return;
+    const QString action = capturing_action_;
+    capturing_action_.clear();
+    if (restore_label && hotkey_labels_.contains(action) && hotkey_labels_[action]) {
+        const auto stored = config_.read([&](const Json& data) {
+            return data.value("hotkeys", Json::object()).value(action.toStdString(), std::string(""));
+        });
+        hotkey_labels_[action]->setText(formatHotkey(stored));
+    }
 }
 
 bool MainWindow::captureHotkey(const QString& key, const QStringList& modifiers) {

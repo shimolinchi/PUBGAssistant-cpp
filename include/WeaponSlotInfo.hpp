@@ -17,6 +17,13 @@ struct WeaponSlotInfo {
     double muzzle_score = 0.0;
     std::string stock;
     double stock_score = 0.0;
+
+    bool sameLoadout(const WeaponSlotInfo& other) const noexcept {
+        return name == other.name && scope == other.scope && grip == other.grip &&
+               muzzle == other.muzzle && stock == other.stock;
+    }
+
+    bool operator==(const WeaponSlotInfo&) const = default;
 };
 
 } // namespace pubg

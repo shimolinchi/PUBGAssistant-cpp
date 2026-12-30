@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
 
+include(cmake/find_powershell.cmake)
+pubg_sanitize_vcpkg_powershell()
+
 project(PUBGAssistant-cpp LANGUAGES CXX)
 
 include(cmake/msvc_ninja_dependencies.cmake)
@@ -384,9 +387,9 @@ endif()
 
 # The application depends on this always-out-of-date target, so both a relink and
 # an assets/config-only build use exactly one synchronization implementation.
-find_program(PUBG_CONFIG_POWERSHELL NAMES pwsh powershell REQUIRED)
+pubg_find_powershell(PUBG_CONFIG_POWERSHELL)
 add_custom_target(sync_runtime_config
-    COMMAND "${PUBG_CONFIG_POWERSHELL}" -NoProfile -File
+    COMMAND "${PUBG_CONFIG_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass -File
         "${CMAKE_SOURCE_DIR}/cmake/sync_release_config.ps1"
         -SourceDir "${CMAKE_SOURCE_DIR}"
         -BuildConfigDir "$<TARGET_FILE_DIR:PUBGAssistant-cpp>/config"
@@ -432,6 +435,7 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
             -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
             -DBUILD_DIR=$<TARGET_FILE_DIR:PUBGAssistant-cpp>
             -DPACKAGE_DIR=${CMAKE_SOURCE_DIR}/release
+            -DVCPKG_RELEASE_DIR=${QT_VCPKG_PREFIX}
             -P ${CMAKE_SOURCE_DIR}/cmake/package_runtime.cmake
         DEPENDS PUBGAssistant-cpp
         COMMENT "Packaging PUBGAssistant-cpp release runtime"

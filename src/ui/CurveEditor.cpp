@@ -533,11 +533,17 @@ void CurveEditor::mouseMoveEvent(QMouseEvent* event) {
         targets.push_back({drag_curve_, drag_index_});
     }
 
+    std::vector<std::pair<std::vector<double>*, int>> shifted_xs;
+    shifted_xs.reserve(targets.size());
     for (const auto& [ci, pi] : targets) {
         if (ci < 0 || ci >= static_cast<int>(curves_.size())) continue;
         auto& c = curves_[ci];
         if (!c.xs || !c.ys || pi < 0 || pi >= static_cast<int>(std::min(c.xs->size(), c.ys->size()))) continue;
-        (*c.xs)[pi] = std::clamp((*c.xs)[pi] + dx, min_x, max_x);
+        const std::pair<std::vector<double>*, int> x_key{c.xs, pi};
+        if (std::find(shifted_xs.begin(), shifted_xs.end(), x_key) == shifted_xs.end()) {
+            (*c.xs)[pi] = std::clamp((*c.xs)[pi] + dx, min_x, max_x);
+            shifted_xs.push_back(x_key);
+        }
         const auto [curve_min_y, curve_max_y] = yRangeForCurve(ci, min_y, max_y);
         const double curve_dy = lock_y ? 0.0 : -screen_dy / plotRect().height() * (curve_max_y - curve_min_y);
         (*c.ys)[pi] = std::clamp((*c.ys)[pi] + curve_dy, curve_min_y, curve_max_y);

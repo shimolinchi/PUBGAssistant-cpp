@@ -11,7 +11,7 @@ int scaledOddKernel(double base, double scale, int minimum) {
 }
 } // namespace
 std::optional<cv::Point2d> circularCrosshairCenter(const cv::Mat& bgr) {
-    if (bgr.empty())
+    if (bgr.empty() || bgr.type() != CV_8UC3)
         return {};
     const double max_side = static_cast<double>(std::max(bgr.cols, bgr.rows));
     const double scale = max_side > 180 ? 180 / max_side : 1;
@@ -33,15 +33,21 @@ std::optional<cv::Point2d> circularCrosshairCenter(const cv::Mat& bgr) {
     cv::findContours(threshold, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
     if (contours.empty())
         return {};
-    const auto best = std::max_element(contours.begin(), contours.end(), [](const auto& a, const auto& b) {
-        return cv::contourArea(a) < cv::contourArea(b);
-    });
-    const double area = cv::contourArea(*best), roi_area = static_cast<double>(threshold.cols) * threshold.rows;
+    size_t best_idx = 0;
+    double area = cv::contourArea(contours[0]);
+    for (size_t i = 1; i < contours.size(); ++i) {
+        const double candidate_area = cv::contourArea(contours[i]);
+        if (candidate_area > area) {
+            area = candidate_area;
+            best_idx = i;
+        }
+    }
+    const double roi_area = static_cast<double>(threshold.cols) * threshold.rows;
     if (area <= roi_area * .08 || area >= roi_area * .85)
         return {};
     cv::Point2f center;
     float radius = 0;
-    cv::minEnclosingCircle(*best, center, radius);
+    cv::minEnclosingCircle(contours[best_idx], center, radius);
     const double circle_area = std::numbers::pi * radius * radius;
     if (circle_area <= 0 || area / circle_area <= .7)
         return {};

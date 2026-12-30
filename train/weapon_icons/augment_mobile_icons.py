@@ -108,6 +108,8 @@ def main():
     if args.split:
         with args.split.open(encoding="utf-8-sig", newline="") as stream:
             rows = [r for r in csv.DictReader(stream) if not r["split"].endswith("_aug")]
+        if not rows:
+            parser.error(f"No non-augmented original rows found in {args.split}")
     else:
         rows = capture_rows(DATA_ROOT / "raw")
     if args.output is None:

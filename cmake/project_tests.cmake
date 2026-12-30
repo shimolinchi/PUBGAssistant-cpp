@@ -153,9 +153,9 @@ if(WIN32)
         LIBRARIES ${OpenCV_LIBS} user32 gdi32 TIMEOUT 30)
     target_include_directories(screen_capture_tests PRIVATE ${OpenCV_INCLUDE_DIRS})
     target_compile_definitions(screen_capture_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-    find_program(PUBG_POWERSHELL NAMES pwsh powershell REQUIRED)
+    pubg_find_powershell(PUBG_POWERSHELL)
     add_test(NAME runtime_config_packaging_tests COMMAND "${PUBG_POWERSHELL}"
-        -NoProfile -File "${PROJECT_SOURCE_DIR}/tests/RuntimeConfigPackagingTests.ps1"
+        -NoProfile -ExecutionPolicy Bypass -File "${PROJECT_SOURCE_DIR}/tests/RuntimeConfigPackagingTests.ps1"
         -CMake "${CMAKE_COMMAND}")
     set_tests_properties(runtime_config_packaging_tests PROPERTIES TIMEOUT 60)
 endif()

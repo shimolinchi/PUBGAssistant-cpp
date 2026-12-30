@@ -19,6 +19,7 @@ from train.weapon_icons.train_weapon_icons import dataset, feature, sample
 
 
 def real_samples(manifest, allowed_splits, labels, size):
+    label_ids = {name: idx for idx, name in enumerate(labels)}
     with manifest.open(encoding="utf-8-sig", newline="") as stream:
         for row in csv.DictReader(stream):
             if row["split"] not in allowed_splits:
@@ -26,11 +27,16 @@ def real_samples(manifest, allowed_splits, labels, size):
             image = cv2.imdecode(np.fromfile(row["path"], np.uint8), cv2.IMREAD_COLOR)
             if image is None or hashlib.sha256(image.tobytes()).hexdigest() != row["pixel_sha256"]:
                 raise ValueError("Frozen sample changed: " + row["path"])
-            yield feature(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), size), labels.index(row["label"])
+            if row["label"] not in label_ids:
+                raise ValueError("Unknown label in manifest: " + row["label"])
+            yield feature(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), size), label_ids[row["label"]]
 
 
 def real_rows(manifest, allowed_splits, labels, size=(64, 20)):
-    features, targets = zip(*real_samples(manifest, allowed_splits, labels, size))
+    items = list(real_samples(manifest, allowed_splits, labels, size))
+    if not items:
+        raise ValueError(f"No samples found in {manifest} for splits {sorted(allowed_splits)}")
+    features, targets = zip(*items)
     return torch.from_numpy(np.stack(features)), torch.tensor(targets)
 
 
@@ -40,6 +46,7 @@ def cached_training(path, manifest, labels, size, groups, count, seed):
         real_count = sum(r["split"] in {"train", "train_aug"} for r in csv.DictReader(stream))
     synthetic_count = sum(count if masks else 4 * count for masks in groups)
     total = real_count + synthetic_count
+    path.parent.mkdir(parents=True, exist_ok=True)
     features = np.lib.format.open_memmap(path, mode="w+", dtype=np.float16,
                                          shape=(total, 1, size[1], size[0]))
     targets = np.empty(total, np.int64)
@@ -65,7 +72,7 @@ def synthetic_groups(root, labels):
     for label in labels[1:]:
         masks = []
         for path in sorted((root / label).glob("*.png")):
-            image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+            image = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_GRAYSCALE)
             if image is None or image.max() == 0:
                 raise ValueError(path)
             masks.append(cv2.resize(image.astype(np.float32) / image.max(), (160, 50)))
@@ -102,9 +109,11 @@ def main():
     cv2.setNumThreads(1)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     extra = {"labels.txt": ""}
-    prior = torch.jit.load(str(args.prior), map_location="cpu", _extra_files=extra)
-    labels = extra["labels.txt"].decode().splitlines()
-    if labels[0] != "unknown" or len(set(labels)) != len(labels):
+    with args.prior.open("rb") as prior_stream:
+        prior = torch.jit.load(prior_stream, map_location="cpu", _extra_files=extra)
+    labels_raw = extra["labels.txt"]
+    labels = (labels_raw.decode("utf-8") if isinstance(labels_raw, (bytes, bytearray)) else str(labels_raw)).splitlines()
+    if len(labels) < 2 or labels[0] != "unknown" or len(set(labels)) != len(labels):
         raise ValueError("Expected a full-vocabulary source checkpoint")
     groups = synthetic_groups(args.templates, labels)
     def on_device(x):
@@ -140,14 +149,19 @@ def main():
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs, eta_min=.000045)
     print(f"device={device} real_train={real_count} synthetic_train={synthetic_count} real_val={val_counts[0]} synthetic_val={val_counts[1]}", flush=True)
     best = float("-inf")
+    best_epoch = 0
+    best_weights = copy.deepcopy(net.state_dict()) if validations else None
+    use_cache = bool(args.feature_cache)
     for epoch in range(1, epochs + 1):
         start = time.monotonic()
         loss_sum = torch.zeros((), device=device)
         net.train()
         for ids in torch.randperm(len(y), device=y.device).split(args.batch_size):
             opt.zero_grad(set_to_none=True)
+            batch_x = on_device(x[ids]) if use_cache else x[ids]
+            batch_y = y[ids].to(device) if use_cache else y[ids]
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=args.bf16):
-                loss = nn.functional.cross_entropy(net(on_device(x[ids])), y[ids].to(device), label_smoothing=.015)
+                loss = nn.functional.cross_entropy(net(batch_x), batch_y, label_smoothing=.015)
             loss_sum += loss.detach() * len(ids)
             loss.backward()
             opt.step()
@@ -182,14 +196,15 @@ def main():
         best_epoch = epoch
     net = net.cpu().to(memory_format=torch.contiguous_format).eval()
     exported = torch.jit.trace(net, torch.zeros(1,1,size[1],size[0]))
-    exported.save(str(args.output), _extra_files={"labels.txt": "\n".join(labels), "input_size.json": json.dumps(size)})
+    with args.output.open("wb") as out_stream:
+        exported.save(out_stream, _extra_files={"labels.txt": "\n".join(labels), "input_size.json": json.dumps(size)})
     args.output.with_suffix(".json").write_text(json.dumps(dict(seed=seed, selected_epoch=best_epoch, epochs=epoch, max_epochs=epochs, patience=args.patience, size=size, bf16=args.bf16, learning_rate=args.learning_rate, batch_size=args.batch_size,
         synthetic_per_class=args.synthetic_per_class,
         real_train=real_count, synthetic_train=synthetic_count, real_validation=val_counts[0], synthetic_validation=val_counts[1],
         selection="validation" if validations else "final_epoch",
         labels=labels, threshold=args.threshold, prior_sha256=hashlib.sha256(args.prior.read_bytes()).hexdigest(),
         split_sha256=hashlib.sha256(args.split.read_bytes()).hexdigest(),
-        sha256=hashlib.sha256(args.output.read_bytes()).hexdigest()), indent=2))
+        sha256=hashlib.sha256(args.output.read_bytes()).hexdigest()), indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -90,9 +90,10 @@ WeaponDetector::Match WeaponDetector::identifyOnce(IFrameCapture& capture, IconM
         return isSpecialWeaponIcon(name) || std::find(primary_weapons.begin(), primary_weapons.end(), name) != primary_weapons.end();
     };
     if (method != IconMethod::Template) {
+        if (method == IconMethod::LocalCnn && !icon_model_) return {};
         auto [name, score] = method == IconMethod::LocalCnn ? icon_model_->classify(bgr) :
             trial.classify(trial_dir_, method, bgr, [&] { return worker_.stopRequested() || method != model_requested_.load(); });
-        if (layout != regions_.layoutSnapshot()) return {};
+        if (worker_.stopRequested() || method != model_requested_.load() || layout != regions_.layoutSnapshot()) return {};
         return {allowed(name) ? name : std::string{}, score, true};
     }
     if (bgr.cols != target_w_ || bgr.rows != target_h_) {
@@ -106,6 +107,7 @@ WeaponDetector::Match WeaponDetector::identifyOnce(IFrameCapture& capture, IconM
 
     std::string best;
     double best_score = 0.0;
+    cv::Mat res;
     for (const auto& tpl : templates_) {
         if (!allowed(tpl.name)) {
             continue;
@@ -113,7 +115,6 @@ WeaponDetector::Match WeaponDetector::identifyOnce(IFrameCapture& capture, IconM
         if (tpl.edges.rows > current.rows || tpl.edges.cols > current.cols) {
             continue;
         }
-        cv::Mat res;
         cv::matchTemplate(current, tpl.edges, res, cv::TM_CCORR_NORMED, tpl.mask);
         double max_val = 0.0;
         cv::minMaxLoc(res, nullptr, &max_val);
@@ -159,7 +160,7 @@ void WeaponDetector::run() {
             if (!capture) capture = capture_factory_();
             if (!capture) throw std::runtime_error("Capture factory returned null");
             const auto [weapon, score, valid_region] = identifyOnce(*capture, model_mode, trial);
-            if (model_mode != model_requested_.load()) return;
+            if (worker_.stopRequested() || model_mode != model_requested_.load()) return;
             if (valid_region) {
                 const double now = nowSeconds();
                 if (first_completion == 0) {
@@ -224,6 +225,7 @@ void WeaponDetector::run() {
             reset_rate();
             if (resetObservation()) if (auto cb = callbackCopy()) cb("", 0.0);
         });
+        if (worker_.stopRequested()) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(model_mode == IconMethod::Hosted ? 1 : model_mode != IconMethod::Template ? std::min(10, fps_) : fps_, nowSeconds() - start)));
     }
     reset_rate();

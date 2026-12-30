@@ -28,6 +28,10 @@ def test_cli_still_runs_from_an_unrelated_directory(name, tmp_path):
 
 @pytest.mark.parametrize('name', ('generate_mixed_dataset', 'generate_motion_dataset', 'generate_self_audio_dataset'))
 def test_plan_records_implementation_hashes_instead_of_entry_stubs(name, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(LEGACY))
+    for cached_mod in ('generate_mixed_dataset', 'generate_motion_dataset', 'generate_self_audio_dataset',
+                       'motion_synthesis', 'self_audio_synthesis', '_shared_entry'):
+        monkeypatch.delitem(sys.modules, cached_mod, raising=False)
     import generate_mixed_dataset as common
     gen = importlib.import_module(name)
     sources = tmp_path / 'sources'

@@ -355,9 +355,13 @@ void RecoilControl::workerLoop() {
             }
             if (!allowed) {
                 if (input_allowed) {
-                    std::lock_guard lock(mutex_);
-                    firing_ = false; fire_start_ = 0;
-                    breath_.stop(); sg_action_.stop(); releaseFireKey(settings_.fire_key);
+                    {
+                        std::lock_guard lock(mutex_);
+                        firing_ = false; fire_start_ = 0;
+                        breath_.stop();
+                        releaseFireKey(settings_.fire_key);
+                    }
+                    sg_action_.stop();
                     recoil_motion_channel_->closeAndFence();
                     breath_motion_channel_->closeAndFence();
                 }
@@ -365,7 +369,18 @@ void RecoilControl::workerLoop() {
                 return;
             }
             if (!input_allowed) {
-                if (enabled_) { recoil_motion_channel_->open(); breath_motion_channel_->open(); }
+                {
+                    std::lock_guard control(control_mutex_);
+                    bool open_recoil = false;
+                    bool open_breath = false;
+                    {
+                        std::lock_guard lock(mutex_);
+                        open_recoil = enabled_ && !shutting_down_ && (auto_recoil_enabled_ || dmr_tap_enabled_);
+                        open_breath = enabled_ && !shutting_down_ && sr_breath_control_enabled_;
+                    }
+                    if (open_recoil) recoil_motion_channel_->open();
+                    if (open_breath) breath_motion_channel_->open();
+                }
                 input_allowed = true;
             }
             // Reloading reapplies the current weapon and releases the configured fire key.
@@ -421,14 +436,19 @@ void RecoilControl::workerLoop() {
             }
             applySrBreathControl(capture);
         }, [&] {
-            std::lock_guard lock(mutex_);
-            firing_ = false; fire_start_ = 0;
-            breath_.stop(); sg_action_.stop(); releaseFireKey(settings_.fire_key);
+            {
+                std::lock_guard lock(mutex_);
+                firing_ = false; fire_start_ = 0;
+                breath_.stop();
+                releaseFireKey(settings_.fire_key);
+            }
+            sg_action_.stop();
         });
         last_left = input_allowed && left; last_right = input_allowed && right;
         const double elapsed = nowSeconds() - loop_start;
         const double sleep_seconds = std::max(0.001, delay_seconds - elapsed);
-        std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(std::round(sleep_seconds * 1000.0))));
+        std::this_thread::sleep_for(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::duration<double>(sleep_seconds)));
     }
 #endif
 }

@@ -3,9 +3,19 @@
 
 namespace pubg {
 
+namespace {
+constexpr double kBaseElevationScreenHeight = 1080.0;
+
+double elevationTemplateScale(const RegionManager& regions) {
+    const int sh = regions.screenHeight();
+    return sh > 0 ? std::clamp(sh / kBaseElevationScreenHeight, 0.35, 3.0) : 1.0;
+}
+} // namespace
+
 ElevationRadar::ElevationRadar(Config& config, RegionManager& regions, int fps, FrameCaptureFactory capture_factory)
     : config_(config), regions_(regions), fps_(fps), colors_(config.markerColors()), matcher_(loadMarkerMasks(config.paths().templatePath("pnt"), "elevation")) {
     capture_factory_ = capture_factory ? std::move(capture_factory) : [] { return std::make_unique<ScreenCapture>(); };
+    matcher_.setScale(elevationTemplateScale(regions_));
     regions_.createOverlay(overlay_, L"PUBGAssistant Elevation", true);
 }
 
@@ -23,13 +33,19 @@ void ElevationRadar::setEnabled(bool enabled) {
 
 void ElevationRadar::setDisplay(bool display) {
     display_ = display;
+    if (!display) {
+        overlay_.clear();
+    }
     overlay_.show(display);
 }
 
 void ElevationRadar::setMarkerColors(std::vector<MarkerColor> colors) {
-    std::lock_guard lock(mutex_);
-    colors_ = std::move(colors);
-    ++colors_revision_; elevations_.clear(); published_layout_.reset();
+    {
+        std::lock_guard lock(mutex_);
+        colors_ = std::move(colors);
+        ++colors_revision_; elevations_.clear(); published_layout_.reset();
+    }
+    overlay_.clear();
 }
 
 ElevationMap ElevationRadar::measuredElevations() const {
@@ -49,17 +65,19 @@ ElevationRadar::Match ElevationRadar::matchMarkerInMask(const cv::Mat& mask) con
 
 void ElevationRadar::run() {
     std::unique_ptr<IFrameCapture> capture;
+    cv::Mat hsv;
+    cv::Mat mask;
     while (!worker_.stopRequested()) {
         const double start = nowSeconds();
         worker_.guardedStep([&] {
         const auto layout = regions_.layoutSnapshot();
         const auto rect = layout->region("elevation_region");
         if (!rect) { clearObservation(); return; }
+        matcher_.setScale(elevationTemplateScale(regions_));
         if (!capture) capture = capture_factory_();
         if (!capture) throw std::runtime_error("Elevation capture factory returned null");
         cv::Mat bgr = capture->grabBgr(*rect);
         if (bgr.empty()) throw std::runtime_error("Elevation capture unavailable");
-        cv::Mat hsv;
         cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
 
         ElevationMap next;
@@ -71,7 +89,6 @@ void ElevationRadar::run() {
             colors = colors_; colors_revision = colors_revision_;
         }
         for (const auto& c : colors) {
-            cv::Mat mask;
             cv::inRange(hsv, c.lower_hsv, c.upper_hsv, mask);
             const auto match = matchMarkerInMask(mask);
             const double best_y = match.y;
@@ -103,6 +120,7 @@ void ElevationRadar::run() {
         }
         overlay_.pumpMessages();
         }, [&] { capture.reset(); clearObservation(); });
+        if (worker_.stopRequested()) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)));
     }
 }

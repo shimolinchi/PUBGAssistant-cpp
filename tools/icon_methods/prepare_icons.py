@@ -28,9 +28,12 @@ def main():
             return
         response.raise_for_status()
         img = cv2.imdecode(np.frombuffer(response.content,np.uint8),-1)
-        if img is None or img.shape[2] != 4:
+        if img is None or img.ndim != 3 or img.shape[2] != 4:
             raise ValueError(name)
-        cv2.imwrite(str(args.output/(folder.name+".png")), img[:,:,3])
+        ok, encoded = cv2.imencode(".png", img[:, :, 3])
+        if not ok:
+            raise ValueError(name)
+        (args.output / (folder.name + ".png")).write_bytes(encoded.tobytes())
     with ThreadPoolExecutor(6) as pool:
         list(pool.map(fetch, (p for p in args.templates.iterdir() if p.is_dir())))
     (args.output/"SOURCE.txt").write_text(f"https://github.com/pubg/api-assets/tree/{sha}/Assets/Icons/Item/Weapon/Main\n",encoding="utf8")

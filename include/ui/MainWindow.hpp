@@ -75,6 +75,7 @@ public:
                C4Assistant& c4,
                ControlCallbacks callbacks = {},
                QWidget* parent = nullptr);
+    ~MainWindow() override;
 
     // 全局热键线程通过 Qt 主线程调用这两个函数，保持和 Python 的 Home/方向键体验一致。
     void toggleWindowVisible();
@@ -138,6 +139,7 @@ private:
     void openFullHelpWindow();
     void applyCaptureExclusion();
     void beginCaptureHotkey(const QString& action);
+    void cancelCaptureHotkey(bool restore_label = true);
     bool captureHotkey(const QString& key, const QStringList& modifiers);
     void saveHotkeys();
     void resetDefaultHotkeys();
@@ -180,6 +182,8 @@ private:
     QString capturing_action_;
 #ifdef _WIN32
     HHOOK capture_hook_ = nullptr;
+    HICON native_big_icon_ = nullptr;
+    HICON native_small_icon_ = nullptr;
     static MainWindow* s_capture_window_;
 #endif
     RoundedButton* btn_weapon_detect_ = nullptr;

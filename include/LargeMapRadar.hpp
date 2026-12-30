@@ -67,9 +67,11 @@ private:
     int manual_x2_ = 0;
     int manual_y2_ = 0;
     double manual_distance_m_ = 0.0;
+    std::string active_prompt_;
     std::atomic_uint64_t epoch_{1};
     std::uint64_t job_epoch_ = 0;
     std::shared_ptr<const RegionLayout> manual_layout_;
+    std::shared_ptr<const RegionLayout> published_layout_;
     FrameCaptureFactory capture_factory_;
     LatestRenderPublication render_publication_;
     // 待处理的一次性测距任务：点击在钩子线程写入，工作线程取出执行。

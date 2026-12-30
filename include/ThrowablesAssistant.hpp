@@ -6,6 +6,7 @@
 #include "MarkerTypes.hpp"
 #include "RecognitionThread.hpp"
 #include "LatestRenderPublication.hpp"
+#include <condition_variable>
 namespace pubg {
 class Config;
 class RegionManager;
@@ -45,6 +46,7 @@ class ThrowablesAssistant {
     std::atomic_uint64_t sequence_revision_{0};
     std::atomic_uint64_t action_generation_{0};
     std::mutex control_, shutdown_mutex_, mutex_;
+    std::condition_variable wake_cv_;
     std::string selected_color_ = "Yellow", warning_text_;
     std::unordered_map<std::string, std::string> hex_;
     double warning_until_ = 0;

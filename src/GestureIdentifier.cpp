@@ -17,7 +17,7 @@ GestureIdentifier::GestureIdentifier(const std::filesystem::path& templates_root
 
 void GestureIdentifier::loadTargetSize(const RegionLayout& layout) {
     RegionSize fallback;
-    if (!templates_.empty()) {
+    if (!templates_.empty() && !templates_.begin()->second.empty()) {
         const auto& first = templates_.begin()->second.front();
         fallback = {first.cols, first.rows};
     }
@@ -106,6 +106,7 @@ void GestureIdentifier::run() {
             capture.reset();
             if (resetObservation()) if (auto cb = callbackCopy()) cb("", 0.0);
         });
+        if (worker_.stopRequested()) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)));
     }
 }

@@ -142,6 +142,24 @@ int main() {
             require(wait([&] { return !map.isBusy(); }), "failed map job left calculating state stuck");
             frames.throw_large = false; map.toggleMode(); map.onMouseClick(desktop_left + 210, desktop_top, true);
             require(wait([&] { return !map.isBusy(); }), "map worker did not recover after exception");
+
+            // Manual two-point measurement on negative virtual-desktop origin must convert line/circles
+            // to overlay-local coordinates and retain the distance prompt across setMarkerColors().
+            map.setDisplay(true);
+            map.startManualMeasure();
+            map.onMouseClick(desktop_left + 205, desktop_top + 10, true);
+            map.onMouseClick(desktop_left + 259, desktop_top + 10, true);
+            map.setMarkerColors(colors);
+            const auto manual_cmds = drawn(L"PUBGAssistant LargeMap");
+            bool saw_local_line = false, saw_distance_text = false;
+            for (const auto& cmd : manual_cmds) {
+                if (cmd.type == pubg::OverlayCommand::Type::Line && cmd.x1 == 205.0 && cmd.y1 == 10.0 && cmd.x2 == 259.0)
+                    saw_local_line = true;
+                if (cmd.type == pubg::OverlayCommand::Type::TextCenter && cmd.text.find("1000m") != std::string::npos)
+                    saw_distance_text = true;
+            }
+            require(saw_local_line && saw_distance_text, "manual measurement lost local origin offset or distance prompt");
+            map.cancel();
         }
         config.write([](pubg::Json& root) { root["map_data"]["test"]["vehicles"] = {{0.0, 0.0}}; });
         pubg::MapPointAssistant points(config, regions); points.setMap("test"); points.setEnabled(true);

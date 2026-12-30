@@ -4,6 +4,7 @@
 #include "OverlayWindow.hpp"
 #include "RecognitionThread.hpp"
 #include "LatestRenderPublication.hpp"
+#include <condition_variable>
 namespace pubg {
 class Config;
 class RegionManager;
@@ -29,13 +30,14 @@ class C4Assistant {
 
   private:
     void updateLoop();
-    void updateFrame();
+    bool updateFrame(std::uint64_t* idle_generation = nullptr);
     std::vector<OverlayCommand> commands(double, double, bool, bool, const std::string&,
                                          const std::unordered_map<std::string, std::string>&);
     Config& config_;
     RegionManager& regions_;
     C4Services services_;
     mutable std::mutex mutex_;
+    std::condition_variable wake_cv_;
     std::mutex shutdown_mutex_;
     C4Timer timer_;
     bool enabled_ = false, stopped_ = false;

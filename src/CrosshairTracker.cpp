@@ -31,6 +31,8 @@ std::optional<cv::Point2d> CrosshairTracker::sample(std::uint64_t epoch) {
         if (!capture_)
             throw std::runtime_error("Crosshair capture factory returned null");
         const auto frame = capture_->grabBgr(*region);
+        if (frame.empty())
+            throw std::runtime_error("Crosshair capture unavailable");
         if (frame.cols != region->width || frame.rows != region->height)
             return {};
         const auto center = circularCrosshairCenter(frame);

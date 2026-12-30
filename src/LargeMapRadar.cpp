@@ -1,4 +1,6 @@
 #include "LargeMapRadar.hpp"
+#include "DisplayStyle.hpp"
+#include "DistancePanelLayout.hpp"
 #include "MapGeometry.hpp"
 #include <stdexcept>
 
@@ -14,40 +16,6 @@ double largeMapTemplateScale(const RegionManager& regions) {
     }
     return std::clamp(std::min(rect->width, rect->height) / kBaseLargeMapSide, 0.35, 3.0);
 }
-
-struct AssistHudLayout {
-    double x = 0.0;
-    double large_y = 0.0;
-    double mortar_y = 0.0;
-    double box_w = 90.0;
-    double box_h = 25.0;
-    double spacing = 10.0;
-    double total_w = 390.0;
-};
-
-AssistHudLayout assistHudLayout(const RegionManager& regions) {
-    AssistHudLayout layout;
-    if (const auto minimap = regions.getRealRegion("minimap_region")) {
-        layout.box_h = 25.0;
-        layout.spacing = 10.0;
-        const double panel_w = std::floor(minimap->width * 0.82);
-        layout.box_w = std::floor((panel_w - 3.0 * layout.spacing) / 4.0);
-        layout.total_w = 4.0 * layout.box_w + 3.0 * layout.spacing;
-        layout.x = minimap->left + minimap->width - layout.total_w;
-        layout.large_y = minimap->top - layout.box_h - layout.spacing - layout.box_h - 30.0;
-        layout.large_y = std::max(0.0, layout.large_y);
-        layout.mortar_y = layout.large_y + layout.box_h + layout.spacing;
-    } else {
-        layout.box_w = 90.0;
-        layout.box_h = 25.0;
-        layout.spacing = 15.0;
-        layout.total_w = 4.0 * layout.box_w + 3.0 * layout.spacing;
-        layout.x = std::max(0.0, regions.screenWidth() - layout.total_w - 25.0);
-        layout.large_y = regions.screenHeight() * 0.465;
-        layout.mortar_y = layout.large_y + layout.box_h + layout.spacing;
-    }
-    return layout;
-}
 } // namespace
 
 LargeMapRadar::LargeMapRadar(Config& config, RegionManager& regions, FrameCaptureFactory capture_factory)
@@ -55,6 +23,7 @@ LargeMapRadar::LargeMapRadar(Config& config, RegionManager& regions, FrameCaptur
     capture_factory_ = capture_factory ? std::move(capture_factory) : [] { return std::make_unique<ScreenCapture>(); };
     matcher_.setScale(largeMapTemplateScale(regions_));
     regions_.createOverlay(overlay_, L"PUBGAssistant LargeMap", true);
+    overlay_.show(false);
     worker_ = std::thread(&LargeMapRadar::workerLoop, this);
 }
 
@@ -76,31 +45,27 @@ LargeMapRadar::~LargeMapRadar() {
 
 void LargeMapRadar::setDisplay(bool visible) {
     display_ = visible;
-    overlay_.show(visible);
-    renderHud();
+    if (visible) {
+        renderHud();
+        overlay_.show(true);
+    } else {
+        overlay_.clear();
+        overlay_.show(false);
+    }
 }
 
 void LargeMapRadar::setMarkerColors(std::vector<MarkerColor> colors) {
-    bool waiting = false;
-    bool calculating = false;
+    std::string prompt;
     {
         std::lock_guard lock(mutex_);
         colors_ = std::move(colors);
         ++epoch_;
         if (calculating_) { job_epoch_ = epoch_.load(); job_pending_ = true; }
-        waiting = waiting_click_;
-        calculating = calculating_;
+        prompt = waiting_click_ ? "点击大地图中的自己位置"
+                                : (calculating_ ? "计算中..." : active_prompt_);
     }
     cv_.notify_one();
-    // 切换色盲模式后立即重绘，让大地图测距的四个圆角矩形和迫击炮助手一样即时变色。
-    // renderHud 内部会重新加锁，所以必须在释放 mutex_ 之后再调用；同时保留等待/计算中的提示文案。
-    if (waiting) {
-        renderHud("点击大地图中的自己位置");
-    } else if (calculating) {
-        renderHud("计算中...");
-    } else {
-        renderHud();
-    }
+    renderHud(prompt);
 }
 
 void LargeMapRadar::toggleMode() {
@@ -113,6 +78,7 @@ void LargeMapRadar::toggleMode() {
         manual_waiting_first_ = false;
         manual_waiting_second_ = false;
         manual_distance_m_ = 0.0;
+        active_prompt_ = waiting_click_ ? "点击大地图中的自己位置" : "";
         epoch = ++epoch_;
         job_pending_ = false;
         waiting = waiting_click_;
@@ -131,7 +97,9 @@ void LargeMapRadar::startManualMeasure() {
         manual_waiting_first_ = true;
         manual_waiting_second_ = false;
         manual_distance_m_ = 0.0;
+        active_prompt_ = "点击第一个测距点";
         distances_.clear();
+        published_layout_.reset();
     }
     renderHud("点击第一个测距点", epoch);
 }
@@ -146,6 +114,7 @@ void LargeMapRadar::cancel() {
         manual_waiting_first_ = false;
         manual_waiting_second_ = false;
         manual_distance_m_ = 0.0;
+        active_prompt_.clear();
         epoch = ++epoch_;
     }
     renderHud({}, epoch);
@@ -185,6 +154,9 @@ void LargeMapRadar::onMouseClick(int x, int y, bool pressed) {
             }
             manual_waiting_second_ = false;
         }
+        if (!manual_prompt.empty()) {
+            active_prompt_ = manual_prompt;
+        }
         epoch = epoch_.load();
     }
     if (!manual_prompt.empty()) {
@@ -198,6 +170,7 @@ void LargeMapRadar::onMouseClick(int x, int y, bool pressed) {
         }
         waiting_click_ = false;
         calculating_ = true;
+        active_prompt_ = "计算中...";
         ++epoch_;
         job_pending_ = false;
         job_epoch_ = epoch = epoch_.load();
@@ -228,7 +201,7 @@ void LargeMapRadar::workerLoop() {
         }
         try { processSingleFrame(x, y, epoch); }
         catch (...) {
-            { std::lock_guard lock(mutex_); if (epoch != epoch_.load()) continue; calculating_ = false; }
+            { std::lock_guard lock(mutex_); if (epoch != epoch_.load()) continue; calculating_ = false; active_prompt_ = "截图/识别失败"; }
             try { throw; }
             catch (const std::exception& error) { std::cerr << "[largemap] " << error.what() << '\n'; }
             catch (...) { std::cerr << "[largemap] Unknown frame failure\n"; }
@@ -238,8 +211,14 @@ void LargeMapRadar::workerLoop() {
 }
 
 DistanceMap LargeMapRadar::measuredDistance() const {
-    std::lock_guard lock(mutex_);
-    return distances_;
+    std::shared_ptr<const RegionLayout> layout;
+    DistanceMap result;
+    {
+        std::lock_guard lock(mutex_);
+        layout = published_layout_;
+        result = distances_;
+    }
+    return layout == regions_.layoutSnapshot() ? result : DistanceMap{};
 }
 
 bool LargeMapRadar::isBusy() const {
@@ -260,6 +239,7 @@ void LargeMapRadar::processSingleFrame(int player_x, int player_y, std::uint64_t
             std::lock_guard lock(mutex_);
             if (epoch != epoch_.load()) return;
             calculating_ = false;
+            active_prompt_ = "未校准大地图";
         }
         renderHud("未校准大地图", epoch);
         return;
@@ -273,6 +253,7 @@ void LargeMapRadar::processSingleFrame(int player_x, int player_y, std::uint64_t
             std::lock_guard lock(mutex_);
             if (epoch != epoch_.load()) return;
             calculating_ = false;
+            active_prompt_ = "截图失败";
         }
         renderHud("截图失败", epoch);
         return;
@@ -283,15 +264,16 @@ void LargeMapRadar::processSingleFrame(int player_x, int player_y, std::uint64_t
     const auto scale = layout->scales.find("largemap_1km_px");
     const double km_px = scale == layout->scales.end() ? 540.0 : scale->second;
     const double match_threshold = config_.read([](const Json& data) {
-        return data.value("pnt_detection", Json::object()).value("largemap_threshold", 0.62);
+        const auto it = data.find("pnt_detection");
+        return (it != data.end() && it->is_object()) ? it->value("largemap_threshold", 0.62) : 0.62;
     });
     std::vector<MarkerColor> colors;
     {
         std::lock_guard lock(mutex_);
         colors = colors_;
     }
+    cv::Mat mask;
     for (const auto& color : colors) {
-        cv::Mat mask;
         cv::inRange(hsv, color.lower_hsv, color.upper_hsv, mask);
         double best_score = 0;
         cv::Point2d best{-1, -1};
@@ -306,13 +288,18 @@ void LargeMapRadar::processSingleFrame(int player_x, int player_y, std::uint64_t
         }
     }
     const bool current_layout = layout == regions_.layoutSnapshot();
+    const std::string result_prompt = current_layout ? "" : "区域已改变，请重新测距";
     {
         std::lock_guard lock(mutex_);
         if (stop_ || epoch != epoch_.load()) return;
-        if (current_layout) distances_ = next;
+        if (current_layout) {
+            distances_ = next;
+            published_layout_ = layout;
+        }
         calculating_ = false;
+        active_prompt_ = result_prompt;
     }
-    renderHud(current_layout ? "" : "区域已改变，请重新测距", epoch);
+    renderHud(result_prompt, epoch);
 }
 
 void LargeMapRadar::renderHud(const std::string& prompt, std::uint64_t expected_epoch) {
@@ -321,7 +308,7 @@ void LargeMapRadar::renderHud(const std::string& prompt, std::uint64_t expected_
         return;
     }
     std::vector<MarkerColor> colors;
-    DistanceMap distances;
+    std::string effective_prompt = prompt;
     double manual_distance = 0.0;
     int manual_x1 = 0;
     int manual_y1 = 0;
@@ -333,7 +320,9 @@ void LargeMapRadar::renderHud(const std::string& prompt, std::uint64_t expected_
         expected_epoch = epoch_.load();
         ticket = render_publication_.issue();
         colors = colors_;
-        distances = distances_;
+        if (effective_prompt.empty()) {
+            effective_prompt = active_prompt_;
+        }
         manual_distance = manual_distance_m_;
         manual_x1 = manual_x1_;
         manual_y1 = manual_y1_;
@@ -341,7 +330,10 @@ void LargeMapRadar::renderHud(const std::string& prompt, std::uint64_t expected_
         manual_y2 = manual_y2_;
     }
     std::vector<OverlayCommand> cmds;
-    const auto layout = assistHudLayout(regions_);
+    const auto panel_scale = displayValue(config_, "distance_panel_scale", 1.0);
+    const auto layout = distancePanelLayout(regions_.getRealRegion("minimap_region"), regions_.geometry().desktop, panel_scale);
+    const int origin_x = regions_.screenLeft();
+    const int origin_y = regions_.screenTop();
     const auto base = [&colors] {
         for (const auto& color : colors) {
             if (color.name == "Blue") return hexToBgr(color.hex);
@@ -349,14 +341,15 @@ void LargeMapRadar::renderHud(const std::string& prompt, std::uint64_t expected_
         return hexToBgr("#017BC2");
     }();
     if (manual_distance > 0.0) {
-        cmds.push_back({OverlayCommand::Type::Line, static_cast<double>(manual_x1), static_cast<double>(manual_y1),
-                        static_cast<double>(manual_x2), static_cast<double>(manual_y2), 0, "", base, 2, 18, 230});
-        cmds.push_back({OverlayCommand::Type::Circle, static_cast<double>(manual_x1), static_cast<double>(manual_y1),
-                        0, 0, 4.0, "", base, 0, 18, 230});
-        cmds.push_back({OverlayCommand::Type::Circle, static_cast<double>(manual_x2), static_cast<double>(manual_y2),
-                        0, 0, 4.0, "", base, 0, 18, 230});
+        const double x1 = static_cast<double>(manual_x1 - origin_x);
+        const double y1 = static_cast<double>(manual_y1 - origin_y);
+        const double x2 = static_cast<double>(manual_x2 - origin_x);
+        const double y2 = static_cast<double>(manual_y2 - origin_y);
+        cmds.push_back({OverlayCommand::Type::Line, x1, y1, x2, y2, 0, "", base, 2, 18, 230});
+        cmds.push_back({OverlayCommand::Type::Circle, x1, y1, 0, 0, 4.0, "", base, 0, 18, 230});
+        cmds.push_back({OverlayCommand::Type::Circle, x2, y2, 0, 0, 4.0, "", base, 0, 18, 230});
     }
-    if (!prompt.empty()) {
+    if (!effective_prompt.empty()) {
         const double prompt_y = layout.large_y;
         cmds.push_back({OverlayCommand::Type::RoundedRect, layout.x, prompt_y,
                         layout.x + layout.total_w, prompt_y + layout.box_h,
@@ -366,7 +359,7 @@ void LargeMapRadar::renderHud(const std::string& prompt, std::uint64_t expected_
                         10, "", base, 2, 18, 204});
         cmds.push_back({OverlayCommand::Type::TextCenter, layout.x, prompt_y,
                         layout.x + layout.total_w, prompt_y + layout.box_h,
-                        0, prompt, hexToBgr("#FFFFFF"), 1, 12, 255});
+                        0, effective_prompt, hexToBgr("#FFFFFF"), 1, 12.0 * panel_scale, 255});
     }
     render_publication_.publishIfLatest(ticket, [&] {
         std::lock_guard lock(mutex_);

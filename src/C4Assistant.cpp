@@ -40,6 +40,7 @@ C4Assistant::C4Assistant(Config& config, RegionManager& regions, C4Services serv
     timer_.settings(readSettings(config));
     settings_revision_ = config.revision();
     regions_.createOverlay(overlay_, L"PUBGAssistant C4", true);
+    overlay_.show(false);
     worker_.setEnabled(true, [this] { updateLoop(); }, [] {});
 }
 C4Assistant::~C4Assistant() {
@@ -59,6 +60,7 @@ void C4Assistant::shutdown() {
         ++generation_;
         (void)publication_.issue();
     }
+    wake_cv_.notify_all();
     worker_.stop();
     const auto ticket = publication_.issue();
     publication_.publishIfLatest(ticket, [&] {
@@ -75,59 +77,81 @@ void C4Assistant::setEnabled(bool enabled) {
             return;
         enabled_ = enabled;
         overlay_.show(enabled);
-        if (enabled)
+        if (enabled) {
+            ++generation_;
+            wake_cv_.notify_all();
             return;
+        }
         timer_.reset();
         ++generation_;
         ticket = publication_.issue();
     }
     publication_.publishIfLatest(ticket, [&] { overlay_.clear(); });
+    wake_cv_.notify_all();
 }
 void C4Assistant::setSelectedColor(const std::string& color) {
-    std::lock_guard lock(mutex_);
-    selected_color_ = color;
-    ++generation_;
-    (void)publication_.issue();
+    {
+        std::lock_guard lock(mutex_);
+        selected_color_ = color;
+        ++generation_;
+        (void)publication_.issue();
+    }
+    wake_cv_.notify_all();
 }
 void C4Assistant::setMarkerHex(std::unordered_map<std::string, std::string> hex) {
-    std::lock_guard lock(mutex_);
-    hex_ = std::move(hex);
-    ++generation_;
-    (void)publication_.issue();
+    {
+        std::lock_guard lock(mutex_);
+        hex_ = std::move(hex);
+        ++generation_;
+        (void)publication_.issue();
+    }
+    wake_cv_.notify_all();
 }
 void C4Assistant::onWeaponDetected(const std::string& weapon, double score) {
-    std::lock_guard lock(mutex_);
-    if (stopped_)
-        return;
-    timer_.observeWeapon(weapon == "C4" && std::isfinite(score) && score >= .5);
-    ++generation_;
-    (void)publication_.issue();
+    {
+        std::lock_guard lock(mutex_);
+        if (stopped_)
+            return;
+        timer_.observeWeapon(weapon == "C4" && std::isfinite(score) && score >= .5);
+        ++generation_;
+        (void)publication_.issue();
+    }
+    wake_cv_.notify_all();
 }
 void C4Assistant::onMouseLeftPress() {
     if (!services_.allowed())
         return;
     const auto now = services_.now();
-    std::lock_guard lock(mutex_);
-    if (enabled_ && !stopped_ && timer_.begin(now)) {
-        ++generation_;
-        (void)publication_.issue();
+    bool started = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (enabled_ && !stopped_ && timer_.begin(now)) {
+            ++generation_;
+            (void)publication_.issue();
+            started = true;
+        }
     }
+    if (started)
+        wake_cv_.notify_all();
 }
 void C4Assistant::onMouseRightClick(bool pressed) {
     const auto now = services_.now();
-    std::lock_guard lock(mutex_);
-    if (stopped_)
-        return;
-    timer_.rightButton(pressed, now);
-    ++generation_;
-    (void)publication_.issue();
+    {
+        std::lock_guard lock(mutex_);
+        if (stopped_)
+            return;
+        timer_.rightButton(pressed, now);
+        ++generation_;
+        (void)publication_.issue();
+    }
+    wake_cv_.notify_all();
 }
-void C4Assistant::updateFrame() {
+bool C4Assistant::updateFrame(std::uint64_t* idle_generation) {
     const auto revision = config_.revision();
     if (revision != settings_revision_) {
         const auto settings = readSettings(config_);
         if (config_.revision() != revision)
-            return;
+            return false;
         std::lock_guard lock(mutex_);
         timer_.settings(settings);
         settings_revision_ = revision;
@@ -139,7 +163,7 @@ void C4Assistant::updateFrame() {
     {
         std::lock_guard lock(mutex_);
         if (!enabled_ || stopped_)
-            return;
+            return false;
         timer = timer_;
         generation = generation_;
         color = selected_color_;
@@ -155,7 +179,7 @@ void C4Assistant::updateFrame() {
     {
         std::lock_guard lock(mutex_);
         if (!enabled_ || stopped_ || generation_ != generation)
-            return;
+            return false;
         ticket = publication_.issue();
     }
     std::vector<OverlayCommand> cmds;
@@ -166,6 +190,7 @@ void C4Assistant::updateFrame() {
                  15}};
     } else if (view.phase == C4Phase::Installed)
         cmds = commands(view.countdown, view.speed, view.start_prompt, view.jump_prompt, color, hex);
+    bool published_idle = false;
     publication_.publishIfLatest(ticket, [&] {
         std::lock_guard lock(mutex_);
         if (!enabled_ || stopped_ || generation_ != generation)
@@ -173,16 +198,35 @@ void C4Assistant::updateFrame() {
         timer_ = timer;
         overlay_.setCommands(std::move(cmds));
         overlay_.pumpMessages();
+        if (!timer_.active()) {
+            published_idle = true;
+            if (idle_generation)
+                *idle_generation = generation;
+        }
     });
+    return published_idle;
 }
 void C4Assistant::updateLoop() {
+    bool idle_rendered = false;
+    std::uint64_t idle_generation = 0;
     while (!worker_.stopRequested()) {
-        std::uint64_t generation;
+        std::uint64_t generation = 0;
         {
-            std::lock_guard lock(mutex_);
+            std::unique_lock lock(mutex_);
+            wake_cv_.wait(lock, [&] {
+                if (stopped_ || worker_.stopRequested())
+                    return true;
+                if (!enabled_)
+                    return false;
+                return timer_.active() || !idle_rendered || generation_ != idle_generation;
+            });
+            if (stopped_ || worker_.stopRequested())
+                break;
             generation = generation_;
         }
-        worker_.guardedStep([&] { updateFrame(); },
+        std::uint64_t published_idle_gen = 0;
+        bool completed_idle = false;
+        worker_.guardedStep([&] { completed_idle = updateFrame(&published_idle_gen); },
                             [&] {
                                 LatestRenderPublication::Revision ticket;
                                 {
@@ -193,7 +237,22 @@ void C4Assistant::updateLoop() {
                                 }
                                 publication_.publishIfLatest(ticket, [&] { overlay_.clear(); });
                             });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::unique_lock lock(mutex_);
+        if (stopped_ || worker_.stopRequested())
+            break;
+        if (!enabled_) {
+            idle_rendered = false;
+            continue;
+        }
+        if (completed_idle && !timer_.active() && generation_ == published_idle_gen) {
+            idle_rendered = true;
+            idle_generation = published_idle_gen;
+            continue;
+        }
+        idle_rendered = false;
+        wake_cv_.wait_for(lock, std::chrono::milliseconds(100), [&] {
+            return stopped_ || worker_.stopRequested();
+        });
     }
 }
 std::vector<OverlayCommand> C4Assistant::commands(double countdown, double recommended_speed, bool start_prompt,

@@ -29,6 +29,13 @@ private:
     ScopeTrackerSettings config_;
     std::shared_ptr<const RegionLayout> last_layout_;
     std::optional<double> last_edge_y_;
+    mutable cv::Mat gray_;
+    mutable cv::Mat blurred_gray_;
+    mutable cv::Mat gray_f_;
+    mutable cv::Mat smooth_;
+    mutable cv::Mat mask_;
+    mutable cv::Mat bright_;
+    mutable cv::Mat bright_ratio_;
 };
 
 } // namespace pubg
