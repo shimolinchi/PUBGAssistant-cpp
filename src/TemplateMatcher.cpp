@@ -252,7 +252,7 @@ std::pair<std::string, double> TemplateMatcher::matchGray(
     const std::unordered_map<std::string, std::vector<cv::Mat>>& templates) {
     std::string best;
     double best_score = 0.0;
-    cv::Mat res;
+    thread_local cv::Mat res;
     for (const auto& [name, list] : templates) {
         for (const auto& tpl : list) {
             if (tpl.rows > roi_gray.rows || tpl.cols > roi_gray.cols) {
@@ -275,7 +275,7 @@ std::pair<std::string, double> TemplateMatcher::matchMasked(
     const std::unordered_map<std::string, std::vector<MaskedTemplate>>& templates) {
     std::string best;
     double best_score = 0.0;
-    cv::Mat res;
+    thread_local cv::Mat res;
     for (const auto& [name, list] : templates) {
         for (const auto& tpl : list) {
             if (tpl.image.rows > roi_bgr.rows || tpl.image.cols > roi_bgr.cols) {

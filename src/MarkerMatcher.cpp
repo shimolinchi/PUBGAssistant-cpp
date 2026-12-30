@@ -46,12 +46,17 @@ std::vector<MarkerMatch> MarkerMatcher::match(const cv::Mat& mask, double thresh
     }
     if (search == MarkerSearch::LargeMap) {
         const int target_area = std::max(1, max_width_ * max_height_);
-        std::sort(candidates.begin(), candidates.end(), [target_area](const auto& a, const auto& b) {
+        const auto by_area_error = [target_area](const auto& a, const auto& b) {
             return std::abs(a.area() - target_area) < std::abs(b.area() - target_area);
-        });
-        if (candidates.size() > 24) candidates.resize(24);
+        };
+        if (candidates.size() > 24) {
+            std::partial_sort(candidates.begin(), candidates.begin() + 24, candidates.end(), by_area_error);
+            candidates.resize(24);
+        } else {
+            std::sort(candidates.begin(), candidates.end(), by_area_error);
+        }
     }
-    cv::Mat result;
+    thread_local cv::Mat result;
     for (const auto& bound : candidates) {
         if (cancelled && cancelled()) break;
         const int x = std::max(0, bound.x - max_width_), y = std::max(0, bound.y - max_height_);

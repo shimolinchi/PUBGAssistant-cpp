@@ -61,11 +61,13 @@ std::pair<std::string, double> GestureIdentifier::identifyOnce(IFrameCapture& ca
     }
     cv::Mat bgr = capture.grabBgr(*rect);
     if (bgr.empty()) throw std::runtime_error("GestureIdentifier capture unavailable");
+    thread_local cv::Mat resized, gray;
+    const cv::Mat* source = &bgr;
     if (bgr.cols != target_w_ || bgr.rows != target_h_) {
-        cv::resize(bgr, bgr, {target_w_, target_h_});
+        cv::resize(bgr, resized, {target_w_, target_h_});
+        source = &resized;
     }
-    cv::Mat gray;
-    cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+    cv::cvtColor(*source, gray, cv::COLOR_BGR2GRAY);
     const auto result = TemplateMatcher::matchGray(gray, templates_);
     return layout == regions_.layoutSnapshot() ? result : std::pair<std::string, double>{"", 0.0};
 }

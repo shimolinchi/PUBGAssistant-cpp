@@ -96,10 +96,13 @@ WeaponDetector::Match WeaponDetector::identifyOnce(IFrameCapture& capture, IconM
         if (worker_.stopRequested() || method != model_requested_.load() || layout != regions_.layoutSnapshot()) return {};
         return {allowed(name) ? name : std::string{}, score, true};
     }
+    thread_local cv::Mat resized, res;
+    const cv::Mat* source = &bgr;
     if (bgr.cols != target_w_ || bgr.rows != target_h_) {
-        cv::resize(bgr, bgr, {target_w_, target_h_});
+        cv::resize(bgr, resized, {target_w_, target_h_});
+        source = &resized;
     }
-    cv::Mat current = TemplateMatcher::preprocessWeapon(bgr);
+    cv::Mat current = TemplateMatcher::preprocessWeapon(*source);
     if (cv::countNonZero(current) < 5) {
         return {"", 0.0, layout == regions_.layoutSnapshot()};
     }
@@ -107,7 +110,6 @@ WeaponDetector::Match WeaponDetector::identifyOnce(IFrameCapture& capture, IconM
 
     std::string best;
     double best_score = 0.0;
-    cv::Mat res;
     for (const auto& tpl : templates_) {
         if (!allowed(tpl.name)) {
             continue;

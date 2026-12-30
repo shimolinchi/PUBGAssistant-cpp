@@ -26,7 +26,7 @@ bool MortarMountDetector::detectMounted() {
         if (!capture) throw std::runtime_error("Mortar mount capture factory returned null");
         const auto bgr = capture->grabBgr(*rect);
         if (bgr.empty()) throw std::runtime_error("Mortar mount capture unavailable");
-        cv::Mat resized, gray, result;
+        thread_local cv::Mat resized, gray, result;
         cv::resize(bgr, resized, {35, 35});
         cv::cvtColor(resized, gray, cv::COLOR_BGR2GRAY);
         for (const auto& tpl : templates_) {
