@@ -157,6 +157,8 @@ def main():
         loss_sum = torch.zeros((), device=device)
         net.train()
         for ids in torch.randperm(len(y), device=y.device).split(args.batch_size):
+            if len(ids) < 2:
+                continue
             opt.zero_grad(set_to_none=True)
             batch_x = on_device(x[ids]) if use_cache else x[ids]
             batch_y = y[ids].to(device) if use_cache else y[ids]

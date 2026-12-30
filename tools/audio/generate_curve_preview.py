@@ -7,6 +7,10 @@ import sys
 
 import numpy as np
 
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
 import generate_mixed_dataset as common
 import generate_motion_dataset as gen
 import motion_synthesis as motion

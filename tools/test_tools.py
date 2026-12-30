@@ -33,6 +33,20 @@ def test_preview_skips_bad_regions_and_preserves_negative_physical_origin(tmp_pa
     assert preview.load_regions() == {'valid': dict(left=-1900, top=-1060, width=40, height=30)}
 
 
+def test_preview_loads_split_region_profile_when_main_config_omits_real_regions(tmp_path, monkeypatch):
+    config = tmp_path / 'config.json'
+    config.write_text('{}', encoding='utf-8')
+    regions_dir = tmp_path / 'regions'
+    regions_dir.mkdir()
+    (regions_dir / '3840_2160.json').write_text(json.dumps(dict(
+        resolution=dict(width=3840, height=2160),
+        real_regions=dict(weapon_region=dict(left=2200, top=2000, width=160, height=50)),
+    )), encoding='utf-8')
+    monkeypatch.setattr(preview, 'CONFIG_FILE', config)
+    monkeypatch.setattr(preview, '_primary_screen_size', lambda: (3840, 2160))
+    assert preview.load_regions() == {'weapon_region': dict(left=2200, top=2000, width=160, height=50)}
+
+
 def test_marker_template_unicode_path_mask_and_non_overwriting_names(tmp_path, monkeypatch):
     monkeypatch.setattr(template, 'OUTPUT_DIR', tmp_path / 'out')
     image = np.zeros((8, 8, 3), np.uint8)

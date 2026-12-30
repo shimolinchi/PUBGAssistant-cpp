@@ -119,10 +119,61 @@ def region_color(key: str) -> str:
     return "#FFFFFF"
 
 
+def _primary_screen_size() -> tuple[int, int] | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        w = int(user32.GetSystemMetrics(0))
+        h = int(user32.GetSystemMetrics(1))
+        if w > 0 and h > 0:
+            return w, h
+    except Exception:
+        pass
+    return None
+
+
+def _select_split_region_profile(config_file: Path) -> dict:
+    regions_dir = config_file.parent / "regions"
+    if not regions_dir.is_dir():
+        return {}
+    screen = _primary_screen_size()
+    if screen is not None:
+        exact = regions_dir / f"{screen[0]}_{screen[1]}.json"
+        if exact.is_file():
+            try:
+                return json.loads(exact.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+    best_doc: dict = {}
+    best_area = -1
+    for candidate in sorted(regions_dir.glob("*.json")):
+        try:
+            doc = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(doc, dict) or not isinstance(doc.get("real_regions"), dict):
+            continue
+        res = doc.get("resolution") if isinstance(doc.get("resolution"), dict) else {}
+        try:
+            area = int(res.get("width", 0)) * int(res.get("height", 0))
+        except (TypeError, ValueError):
+            area = 0
+        if area > best_area:
+            best_area = area
+            best_doc = doc
+    return best_doc
+
+
 def load_regions() -> dict[str, dict[str, int]]:
     with CONFIG_FILE.open("r", encoding="utf-8") as f:
         data = json.load(f)
-    raw = data.get("real_regions") or data.get("detection_regions") or {}
+    raw = data.get("real_regions") or data.get("detection_regions")
+    if not isinstance(raw, dict) or not raw:
+        split_doc = _select_split_region_profile(CONFIG_FILE)
+        raw = split_doc.get("real_regions") if isinstance(split_doc, dict) else {}
+    if not isinstance(raw, dict):
+        raw = {}
     regions: dict[str, dict[str, int]] = {}
     for key, value in raw.items():
         try:

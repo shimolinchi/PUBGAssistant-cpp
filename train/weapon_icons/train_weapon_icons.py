@@ -1,5 +1,6 @@
 """Train the optional CPU HUD icon classifier. Uses only installed icon PNGs."""
 import argparse
+import gzip
 from pathlib import Path
 
 import cv2
@@ -109,7 +110,7 @@ def main():
             loss.backward()
             optimizer.step()
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    fs = cv2.FileStorage(str(args.output), cv2.FILE_STORAGE_WRITE)
+    fs = cv2.FileStorage(".xml", cv2.FILE_STORAGE_WRITE | cv2.FILE_STORAGE_MEMORY)
     try:
         fs.write("version", 2)
         fs.write("filters", model[1].weight.detach().cpu().numpy().reshape(24, 25))
@@ -118,8 +119,12 @@ def main():
         for i, layer in enumerate((model[5], model[7])):
             fs.write(f"weight{i}", layer.weight.detach().cpu().numpy())
             fs.write(f"bias{i}", layer.bias.detach().cpu().numpy().reshape(1, -1))
+        xml_bytes = fs.releaseAndGetString().encode("utf-8")
     finally:
-        fs.release()
+        if fs.isOpened():
+            fs.release()
+    payload = gzip.compress(xml_bytes) if args.output.name.lower().endswith(".gz") else xml_bytes
+    args.output.write_bytes(payload)
     test_x, test_y = dataset(np.random.default_rng(757), groups, 70)
     with torch.no_grad():
         confidence, pred = model(test_x.to(device)).cpu().softmax(1).max(1)
