@@ -98,7 +98,7 @@ protected:
                 updateCursor(widget, static_cast<QMouseEvent*>(event)->globalPosition().toPoint());
                 return QObject::eventFilter(watched, event);
             case QEvent::Leave:
-                if (!resizing_ && !dragging_) {
+                if (!resizing_ && !dragging_ && widget->testAttribute(Qt::WA_SetCursor)) {
                     widget->unsetCursor();
                 }
                 return QObject::eventFilter(watched, event);
@@ -112,10 +112,10 @@ protected:
 public:
     void installRecursive(QWidget* root) {
         if (!root) return;
-        root->installEventFilter(this);
+        installSingle(root);
         const auto children = root->findChildren<QWidget*>();
         for (auto* child : children) {
-            child->installEventFilter(this);
+            installSingle(child);
         }
     }
 
@@ -127,6 +127,14 @@ public:
     }
 
 private:
+    void installSingle(QWidget* widget) {
+        if (!widget || widget->property("_pubgPopupFilterInstalled").toBool()) {
+            return;
+        }
+        widget->setProperty("_pubgPopupFilterInstalled", true);
+        widget->installEventFilter(this);
+    }
+
     void forwardWheelToScrollArea(QWidget* widget, QWheelEvent* event) {
         // An event filter returning true does not reliably bubble ignored wheel
         // events. Send one translated copy to the nearest page viewport instead.
@@ -183,7 +191,7 @@ private:
             widget->setCursor(Qt::SizeHorCursor);
         } else if (edges & (Top | Bottom)) {
             widget->setCursor(Qt::SizeVerCursor);
-        } else {
+        } else if (widget->testAttribute(Qt::WA_SetCursor)) {
             widget->unsetCursor();
         }
     }
@@ -344,12 +352,12 @@ void applyThemedPopupWindow(QWidget* window, Config& config) {
         );
         QObject::connect(close, &QPushButton::clicked, window, &QWidget::hide);
     }
-    if (!window->findChild<QObject*>(QStringLiteral("popupWindowController"))) {
+    auto* controller_object = window->findChild<QObject*>(QStringLiteral("popupWindowController"));
+    if (!controller_object) {
         auto* controller = new PopupWindowController(window);
         controller->setObjectName(QStringLiteral("popupWindowController"));
-        controller->installRecursive(window);
+        controller_object = controller;
     }
-    auto* controller_object = window->findChild<QObject*>(QStringLiteral("popupWindowController"));
     if (auto* controller = dynamic_cast<PopupWindowController*>(controller_object)) {
         controller->installRecursive(window);
         controller->positionCloseButton();

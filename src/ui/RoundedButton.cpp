@@ -100,14 +100,15 @@ void RoundedButton::paintEvent(QPaintEvent*) {
     const QRectF box = rect().adjusted(0.5, 0.5, -0.5, -0.5);
     painter.drawRoundedRect(box, radius_, radius_);
 
-    QFont font(QStringLiteral("Microsoft YaHei"));
+    static const QFont base_font(QStringLiteral("Microsoft YaHei"));
+    QFont font(base_font);
     font.setPixelSize(pixel_font_size_);
     font.setWeight(QFont::Bold);
     painter.setFont(font);
     painter.setPen(g_text);
     painter.drawText(rect(), Qt::AlignCenter, text());
     if (warning_) {
-        QFont warn_font(QStringLiteral("Microsoft YaHei"));
+        QFont warn_font(base_font);
         warn_font.setPixelSize(std::max(10, pixel_font_size_ - 1));
         warn_font.setWeight(QFont::Black);
         painter.setFont(warn_font);

@@ -3,7 +3,9 @@
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
+#include <unordered_set>
 
 namespace pubg {
 namespace {
@@ -28,29 +30,43 @@ bool supportedImage(const cv::Mat& image) {
 class PreparedTemplate {
 public:
     PreparedTemplate(const cv::Mat& reference, const std::string& region)
-        : region_(region), reference_(preprocess(reference,region)) {
-        if(region_=="weapon_region") cv::dilate(reference_,mask_,cv::Mat::ones(5,5,CV_8U),{-1,-1},1);
+        : is_weapon_(region == "weapon_region"), reference_(preprocess(reference,region)) {
+        if(is_weapon_) {
+            static const cv::Mat kDilate5x5 = cv::Mat::ones(5,5,CV_8U);
+            cv::dilate(reference_,mask_,kDilate5x5,{-1,-1},1);
+            mask_nonzero_ = cv::countNonZero(mask_);
+        }
     }
-    std::optional<double> score(const cv::Mat& roi) const {
+    std::optional<double> score(const cv::Mat& roi, cv::Mat& result_scratch) const {
         if(roi.empty() || reference_.empty() || reference_.rows>roi.rows || reference_.cols>roi.cols) return std::nullopt;
-        const auto image=preprocess(roi,region_);
-        cv::Mat result;
-        if(region_=="weapon_region") {
-            if(cv::countNonZero(mask_)==0 || cv::countNonZero(image)<5) return std::nullopt;
-            cv::matchTemplate(image,reference_,result,cv::TM_CCORR_NORMED,mask_);
-        } else cv::matchTemplate(image,reference_,result,cv::TM_CCOEFF_NORMED);
-        double maximum=0; cv::minMaxLoc(result,nullptr,&maximum);
+        if(is_weapon_) {
+            if(mask_nonzero_==0) return std::nullopt;
+            const auto image = TemplateMatcher::preprocessWeapon(roi);
+            if(cv::countNonZero(image)<5) return std::nullopt;
+            cv::matchTemplate(image,reference_,result_scratch,cv::TM_CCORR_NORMED,mask_);
+        } else {
+            if (roi.channels() == 1) {
+                cv::matchTemplate(roi,reference_,result_scratch,cv::TM_CCOEFF_NORMED);
+            } else {
+                cv::Mat gray;
+                cv::cvtColor(roi, gray, roi.channels() == 4 ? cv::COLOR_BGRA2GRAY : cv::COLOR_BGR2GRAY);
+                cv::matchTemplate(gray,reference_,result_scratch,cv::TM_CCOEFF_NORMED);
+            }
+        }
+        double maximum=0; cv::minMaxLoc(result_scratch,nullptr,&maximum);
         return std::isfinite(maximum)?std::optional(maximum):std::nullopt;
     }
 private:
-    std::string region_;
+    bool is_weapon_ = false;
     cv::Mat reference_;
     cv::Mat mask_;
+    int mask_nonzero_ = 0;
 };
 }
 std::optional<double> matchRegionTemplate(const cv::Mat& roi,const cv::Mat& reference,const std::string& region) {
     if(!supportedImage(roi) || !supportedImage(reference)) return std::nullopt;
-    return PreparedTemplate(reference,region).score(roi);
+    cv::Mat result_scratch;
+    return PreparedTemplate(reference,region).score(roi, result_scratch);
 }
 std::optional<double> TemplateScaleCalibrator::score(const cv::Mat& roi,const cv::Mat& reference,const std::string& region) const {
     return matchRegionTemplate(roi,reference,region);
@@ -59,12 +75,29 @@ std::optional<ScaleCalibrationResult> TemplateScaleCalibrator::calibrate(const S
     if(!supportedImage(request.source) || !supportedImage(request.reference) || request.base.width<=0 || request.base.height<=0 ||
         request.base.width>2000 || request.base.height>2000) return std::nullopt;
     const PreparedTemplate reference(request.reference,request.region);
+    const cv::Mat prepared_source = request.region == "weapon_region"
+        ? (request.source.channels() == 3 ? request.source : [&] {
+            cv::Mat bgr;
+            cv::cvtColor(request.source, bgr, request.source.channels() == 4 ? cv::COLOR_BGRA2BGR : cv::COLOR_GRAY2BGR);
+            return bgr;
+        }())
+        : (request.source.channels() == 1 ? request.source : [&] {
+            cv::Mat gray;
+            cv::cvtColor(request.source, gray, request.source.channels() == 4 ? cv::COLOR_BGRA2GRAY : cv::COLOR_BGR2GRAY);
+            return gray;
+        }());
     ScaleCalibrationResult best{{std::clamp(request.start.width,1,2000),std::clamp(request.start.height,1,2000)},
         -std::numeric_limits<double>::infinity()};
+    std::unordered_set<std::uint32_t> evaluated;
+    evaluated.reserve(2048);
+    cv::Mat resized;
+    cv::Mat result_scratch;
     auto consider=[&](int w,int h) {
         if(w<=0 || h<=0 || w>2000 || h>2000) return;
-        cv::Mat resized; cv::resize(request.source,resized,{w,h},0,0,cv::INTER_AREA);
-        if(const auto score=reference.score(resized); score && *score>best.score) best={{w,h},*score};
+        const std::uint32_t key = (static_cast<std::uint32_t>(w) << 16U) | static_cast<std::uint32_t>(h);
+        if (!evaluated.insert(key).second) return;
+        cv::resize(prepared_source,resized,{w,h},0,0,cv::INTER_AREA);
+        if(const auto score=reference.score(resized, result_scratch); score && *score>best.score) best={{w,h},*score};
     };
     auto scaled=[](int base,int percent) {return std::max(1,static_cast<int>(std::lround(base*percent/100.0)));};
     const int min_w=scaled(request.base.width,50),max_w=std::min(2000,scaled(request.base.width,220));

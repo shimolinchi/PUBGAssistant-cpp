@@ -30,7 +30,7 @@ Json screenSnapshot() {
 }
 
 bool sameScreenSnapshot(const Json& a, const Json& b) {
-    return a.dump() == b.dump();
+    return a == b;
 }
 
 RegionManager::DisplayInfo displayInfoFromScreen(QScreen* screen) {

@@ -419,7 +419,7 @@ private:
 
     void scheduleNextClick(Clock::time_point now) {
         const int extra = config_.auto_fire.random_ms > 0
-            ? random_(engine_) % (config_.auto_fire.random_ms + 1)
+            ? std::uniform_int_distribution<int>(0, config_.auto_fire.random_ms)(engine_)
             : 0;
         const auto interval = std::chrono::milliseconds(config_.auto_fire.interval_ms + extra);
         next_click_at_ = now + interval;
@@ -462,7 +462,6 @@ private:
     LegacyPidState pid_y_{};
     Clock::time_point next_click_at_{};
     std::minstd_rand engine_{0x50414247U};
-    std::uniform_int_distribution<int> random_{0, 0x7FFF};
 };
 
 AimEngine::AimEngine(AimConfig config) : impl_(std::make_unique<Impl>(std::move(config))) {}
