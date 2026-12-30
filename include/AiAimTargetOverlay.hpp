@@ -41,6 +41,7 @@ struct AiAimTargetOutline {
     }
     const double offset_x = static_cast<double>(frame->roi_left) - state.screen_left;
     const double offset_y = static_cast<double>(frame->roi_top) - state.screen_top;
+    result.reserve(frame->detections.size());
     for (const auto& detection : frame->detections) {
         const auto& box = detection.box;
         if ((detection.class_id != 0 && detection.class_id != 1) ||

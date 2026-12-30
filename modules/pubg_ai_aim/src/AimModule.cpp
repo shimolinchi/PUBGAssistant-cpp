@@ -33,6 +33,7 @@ public:
         std::shared_ptr<IMotionSink> motion_sink,
         std::shared_ptr<ITriggerSink> trigger_sink)
         : frame_deadline_(frame_source != nullptr),
+          detector_backend_(detector ? std::string(detector->backendName()) : std::string("external")),
           frame_source_(std::move(frame_source)),
           detector_(std::move(detector)),
           motion_sink_(std::move(motion_sink)),
@@ -78,9 +79,7 @@ public:
             snapshot_.target_locked = false;
             snapshot_.detection_frame.reset();
             recognition_frequency_.reset();
-            snapshot_.detector_backend = detector_
-                ? std::string(detector_->backendName())
-                : std::string("external");
+            snapshot_.detector_backend = detector_backend_;
             snapshot_.last_error.clear();
         }
         worker_ = std::jthread([this](std::stop_token stop) { workerLoop(stop); });
@@ -229,13 +228,15 @@ public:
                 return;
             }
         }
+        bool was_allowed = false;
         std::unique_lock output_lock(output_gate_);
         OutputFence fence(*this);
         {
             std::scoped_lock state_lock(state_mutex_);
+            was_allowed = activationAllowsProcessing(activation_);
             activation_ = state;
             ++safety_epoch_;
-            if (!activationAllowsProcessing(activation_)) {
+            if (!next_allowed && was_allowed) {
                 reset_requested_ = true;
                 snapshot_.target_locked = false;
                 snapshot_.detection_frame.reset();
@@ -243,7 +244,9 @@ public:
             }
         }
         waitForOutputQuiescence(output_lock);
-        wakeWorker();
+        if (next_allowed || was_allowed) {
+            wakeWorker();
+        }
     }
 
     bool submitDetections(DetectionFrame frame) {
@@ -575,8 +578,8 @@ private:
                          !running_.load(std::memory_order_acquire); });
     }
 
-    std::string detectorBackendName() const {
-        return detector_ ? std::string(detector_->backendName()) : std::string("external");
+    const std::string& detectorBackendName() const noexcept {
+        return detector_backend_;
     }
 
     bool processingAllowed(
@@ -771,6 +774,7 @@ private:
     std::condition_variable output_cv_;
     std::condition_variable_any queue_cv_;
     detail::FrameDeadline frame_deadline_;
+    const std::string detector_backend_;
     std::jthread worker_;
     std::atomic<bool> running_{false};
 

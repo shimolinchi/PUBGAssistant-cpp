@@ -1702,15 +1702,18 @@ bool App::applyAiAimSettings(const AiAimSettings& settings, std::string& error) 
             error = "AI 模块正在关闭";
             return false;
         }
+        bool boxes = false;
+        int max_age = 80;
         {
             std::lock_guard lock(state_mutex_);
             ai_aim_settings_ = settings;
             ++ai_aim_session_revision_;
             ai_aim_runtime_error_.clear();
-            if (status_hud_) {
-                status_hud_->setAiSnapshot({}, settings.display.target_boxes,
-                    settings.algorithm.tracking.max_frame_age_ms);
-            }
+            boxes = settings.display.target_boxes;
+            max_age = settings.algorithm.tracking.max_frame_age_ms;
+        }
+        if (status_hud_) {
+            status_hud_->setAiSnapshot({}, boxes, max_age);
         }
         publishAiCombatContext();
         publishAiActivation(input_.physical.isGameForeground());
@@ -1772,15 +1775,17 @@ void App::publishAiActivation(bool game_foreground) {
         std::lock_guard lock(state_mutex_);
         enabled = ai_aim_enabled_ && !shutting_down_.load(std::memory_order_acquire);
         aim_hold = ai_aim_hold_pressed_;
-        weapon = current_weapon_;
         blocking_ui = equipment_ui_open_ || large_map_open_ ||
                       game_menu_state_.aimInputBlocked() ||
                       manual_game_minimap_open_ || game_minimap_opened_by_app_ ||
                       nowSeconds() < game_menu_input_suppress_until_;
         paused = shutting_down_.load(std::memory_order_acquire) || mortar_mounted_;
         context_valid = ai_context_valid_;
+        if (!paused && context_valid) {
+            weapon = current_weapon_;
+        }
     }
-    paused = paused || !isAiAimWeapon(weapon) || !context_valid;
+    paused = paused || !context_valid || !isAiAimWeapon(weapon);
 
     pubg::ai_aim::ActivationState activation;
     activation.enabled = enabled;
@@ -1822,6 +1827,8 @@ void App::startAiStateMonitor() {
                 const auto snapshot = ai_aim_->snapshot();
                 AiAimRuntimeErrorTransition transition;
                 bool sample_accepted = false;
+                bool boxes = false;
+                int max_age = 80;
                 {
                     std::lock_guard lock(state_mutex_);
                     sample_accepted = shouldAcceptAiAimRuntimeSample(
@@ -1830,11 +1837,8 @@ void App::startAiStateMonitor() {
                         ai_aim_session_revision_);
                     if (sample_accepted) {
                         had_active_sample = true;
-                        if (status_hud_) {
-                            status_hud_->setAiSnapshot(snapshot,
-                                ai_aim_settings_.display.target_boxes,
-                                ai_aim_settings_.algorithm.tracking.max_frame_age_ms);
-                        }
+                        boxes = ai_aim_settings_.display.target_boxes;
+                        max_age = ai_aim_settings_.algorithm.tracking.max_frame_age_ms;
                         transition = error_tracker.observe(
                             snapshot.last_error,
                             observed_session);
@@ -1845,21 +1849,26 @@ void App::startAiStateMonitor() {
                 }
                 if (!sample_accepted) {
                     error_tracker.reset();
-                } else if (transition.changed) {
-                    updateStatusHud();
-                    if (!transition.active_error.empty() && status_hud_) {
-                        // Hold the App state lock across the final session check
-                        // and message write. A concurrent disable then clears the
-                        // module-owned message after invalidating this session.
-                        std::lock_guard lock(state_mutex_);
-                        if (shouldAcceptAiAimRuntimeSample(
-                                ai_aim_enabled_ && !shutting_down_.load(std::memory_order_acquire),
-                                observed_session,
-                                ai_aim_session_revision_)) {
-                            status_hud_->showTemporaryMessage(
-                                "AI瞄准错误: " + transition.active_error,
-                                2500,
-                                "#EF4444");
+                } else {
+                    if (status_hud_) {
+                        status_hud_->setAiSnapshot(snapshot, boxes, max_age);
+                    }
+                    if (transition.changed) {
+                        updateStatusHud();
+                        if (!transition.active_error.empty() && status_hud_) {
+                            // Hold the App state lock across the final session check
+                            // and message write. A concurrent disable then clears the
+                            // module-owned message after invalidating this session.
+                            std::lock_guard lock(state_mutex_);
+                            if (shouldAcceptAiAimRuntimeSample(
+                                    ai_aim_enabled_ && !shutting_down_.load(std::memory_order_acquire),
+                                    observed_session,
+                                    ai_aim_session_revision_)) {
+                                status_hud_->showTemporaryMessage(
+                                    "AI瞄准错误: " + transition.active_error,
+                                    2500,
+                                    "#EF4444");
+                            }
                         }
                     }
                 }
