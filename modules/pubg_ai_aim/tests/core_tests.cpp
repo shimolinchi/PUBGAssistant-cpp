@@ -1137,9 +1137,67 @@ void testInCombatFiringAndLeanDoNotResetTrackingOrDropFrames() {
     module.stop();
 }
 
+void testFastDecodeLargeCandidateOverflowAndTransparentScales() {
+    // 1. 2-class fast path with >128 overlapping candidates (exercises heap_suppressed fallback) + Inf rejection
+    aim::DetectorConfig cfg;
+    cfg.anchor_count = 200;
+    cfg.class_count = 2;
+    cfg.confidence = 0.5F;
+    cfg.iou_threshold = 0.45F;
+    cfg.class_aware_nms = true;
+
+    std::vector<float> out(static_cast<std::size_t>(cfg.anchor_count * (4 + cfg.class_count)), 0.0F);
+    const std::size_t n = static_cast<std::size_t>(cfg.anchor_count);
+    for (std::size_t i = 0; i < 160; ++i) {
+        out[0 * n + i] = 100.0F; // cx
+        out[1 * n + i] = 120.0F; // cy
+        out[2 * n + i] = 40.0F;  // w
+        out[3 * n + i] = 80.0F;  // h
+        out[4 * n + i] = (i % 2 == 0) ? (0.95F - 0.001F * static_cast<float>(i)) : 0.1F;
+        out[5 * n + i] = (i % 2 == 1) ? (0.92F - 0.001F * static_cast<float>(i)) : 0.1F;
+    }
+    // Anchor 170 has +Inf in class 0 and valid 0.88 in class 1 -> must pick class 1, rejecting +Inf
+    out[0 * n + 170] = 260.0F;
+    out[1 * n + 170] = 260.0F;
+    out[2 * n + 170] = 30.0F;
+    out[3 * n + 170] = 60.0F;
+    out[4 * n + 170] = std::numeric_limits<float>::infinity();
+    out[5 * n + 170] = 0.88F;
+
+    const auto decoded2 = aim::decodeYoloV8(out, cfg, aim::CompatibilityMode::Corrected);
+    CHECK(decoded2.size() == 3);
+    CHECK(decoded2[0].class_id == 0);
+    CHECK(decoded2[1].class_id == 1);
+    CHECK(decoded2[2].class_id == 1);
+    NEAR(decoded2[2].confidence, 0.88F, 1e-6F);
+
+    // 2. 1-class fast path
+    aim::DetectorConfig cfg1 = cfg;
+    cfg1.class_count = 1;
+    std::vector<float> out1(static_cast<std::size_t>(cfg1.anchor_count * 5), 0.0F);
+    out1[0 * n + 5] = 80.0F;
+    out1[1 * n + 5] = 90.0F;
+    out1[2 * n + 5] = 20.0F;
+    out1[3 * n + 5] = 40.0F;
+    out1[4 * n + 5] = 0.77F;
+    const auto decoded1 = aim::decodeYoloV8(out1, cfg1, aim::CompatibilityMode::Corrected);
+    CHECK(decoded1.size() == 1);
+    NEAR(decoded1[0].confidence, 0.77F, 1e-6F);
+
+    // 3. Transparent WeaponScaleMap string_view lookup beyond SSO (>16 chars)
+    auto full_cfg = aim::AimConfig::correctedDefaults();
+    full_cfg.prediction.weapon_scales["long_custom_weapon_identifier_beyond_sso"] = 2.35F;
+    full_cfg.prediction.manual_weapon_scales["long_custom_weapon_identifier_beyond_sso"] = 1.75F;
+    const std::string backing = "prefix:long_custom_weapon_identifier_beyond_sso:suffix";
+    const std::string_view sv(backing.data() + 7, 40);
+    NEAR(aim::resolveWeaponLeadScale(sv, full_cfg.prediction), 2.35F, 1e-5F);
+    NEAR(aim::resolveManualWeaponScale(sv, full_cfg.prediction), 1.75F, 1e-5F);
+}
+
 } // namespace
 
 int main() {
+    testFastDecodeLargeCandidateOverflowAndTransparentScales();
     testRecognitionFrequencyMeasurement();
     testInCombatFiringAndLeanDoNotResetTrackingOrDropFrames();
     testInternalFrameRateLimitReloadAndInterrupt();

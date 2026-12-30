@@ -172,6 +172,7 @@ public:
 
     void updateCombatContext(CombatContext context) {
         bool weapon_or_scope_changed = false;
+        bool state_unchanged = false;
         {
             std::scoped_lock state_lock(state_mutex_);
             weapon_or_scope_changed =
@@ -180,14 +181,24 @@ public:
                 combat_.scope != context.scope ||
                 combat_.scope_zoom != context.scope_zoom;
             if (!weapon_or_scope_changed) {
-                // In-combat action transitions (LMB fire/tap, RMB ADS, lean, stance) on the same
-                // active weapon/scope must not fence or discard in-flight GPU inference frames or
-                // wipe target velocity/PID history.
-                combat_ = std::move(context);
+                state_unchanged =
+                    combat_.firing == context.firing &&
+                    combat_.ads == context.ads &&
+                    combat_.lean_left == context.lean_left &&
+                    combat_.lean_right == context.lean_right &&
+                    combat_.stance == context.stance;
+                if (!state_unchanged) {
+                    // In-combat action transitions (LMB fire/tap, RMB ADS, lean, stance) on the same
+                    // active weapon/scope must not fence or discard in-flight GPU inference frames or
+                    // wipe target velocity/PID history.
+                    combat_ = std::move(context);
+                }
             }
         }
         if (!weapon_or_scope_changed) {
-            wakeWorker();
+            if (!state_unchanged && running_.load(std::memory_order_acquire)) {
+                wakeWorker();
+            }
             return;
         }
         std::unique_lock output_lock(output_gate_);
@@ -685,7 +696,7 @@ private:
                     // Count once even when no target was found; sequence gaps
                     // and host polling must not inflate or cap this rate.
                     recognition_frequency_.record(Clock::now());
-                    snapshot_ = decision.snapshot;
+                    snapshot_ = std::move(decision.snapshot);
                 }
 
                 if (!decision.has_motion && !decision.request_click) {

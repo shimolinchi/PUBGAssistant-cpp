@@ -1,10 +1,30 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace pubg::ai_aim {
+
+struct TransparentStringHash {
+    using is_transparent = void;
+
+    [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept {
+        return std::hash<std::string_view>{}(value);
+    }
+    [[nodiscard]] std::size_t operator()(const std::string& value) const noexcept {
+        return std::hash<std::string_view>{}(value);
+    }
+    [[nodiscard]] std::size_t operator()(const char* value) const noexcept {
+        return std::hash<std::string_view>{}(value);
+    }
+};
+
+using WeaponScaleMap =
+    std::unordered_map<std::string, float, TransparentStringHash, std::equal_to<>>;
 
 enum class CompatibilityMode {
     Original,
@@ -76,11 +96,11 @@ struct PredictionConfig {
     float unknown_dmr_scale = 1.0F;
     float weapon_scale_min = 0.05F;
     float weapon_scale_max = 5.0F;
-    std::unordered_map<std::string, float> weapon_scales;
+    WeaponScaleMap weapon_scales;
 
     bool manual_scale_enabled = true;
     float manual_default_scale = 1.0F;
-    std::unordered_map<std::string, float> manual_weapon_scales;
+    WeaponScaleMap manual_weapon_scales;
 
     float jump_reset_pixels = 100.0F;
     float max_lead_pixels = 120.0F;

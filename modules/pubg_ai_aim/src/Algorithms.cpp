@@ -4,6 +4,7 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <numeric>
 
@@ -121,41 +122,16 @@ std::vector<Detection> decodeYoloV8(
     const float* cy_row = cx_row + anchors;
     const float* w_row = cy_row + anchors;
     const float* h_row = w_row + anchors;
-    std::array<const float*, 16> stack_class_rows{};
-    std::vector<const float*> heap_class_rows;
-    const float** class_rows = stack_class_rows.data();
-    if (config.class_count > static_cast<int>(stack_class_rows.size())) {
-        heap_class_rows.resize(static_cast<std::size_t>(config.class_count));
-        class_rows = heap_class_rows.data();
-    }
-    for (int class_id = 0; class_id < config.class_count; ++class_id) {
-        class_rows[class_id] = channel_first_output.data() +
-            static_cast<std::size_t>(4 + class_id) * anchors;
-    }
 
     std::vector<Detection> candidates;
-    candidates.reserve(128);
-    for (std::size_t anchor = 0; anchor < anchors; ++anchor) {
-        int best_class = -1;
-        float best_score = config.confidence;
-        for (int class_id = 0; class_id < config.class_count; ++class_id) {
-            const float score = class_rows[class_id][anchor];
-            if (score > best_score && std::isfinite(score)) {
-                best_score = score;
-                best_class = class_id;
-            }
-        }
-        if (best_class < 0) {
-            continue;
-        }
-
+    auto pushCandidate = [&](std::size_t anchor, float best_score, int best_class) {
         float center_x = cx_row[anchor];
         float center_y = cy_row[anchor];
         float width = w_row[anchor];
         float height = h_row[anchor];
         if (!std::isfinite(center_x) || !std::isfinite(center_y) ||
             !std::isfinite(width) || !std::isfinite(height) || width <= 0.0F || height <= 0.0F) {
-            continue;
+            return;
         }
         if (compatibility == CompatibilityMode::Original) {
             // cvRound/cvtss2si follows the active FP rounding mode; the default
@@ -165,38 +141,104 @@ std::vector<Detection> decodeYoloV8(
             width = std::nearbyint(width);
             height = std::nearbyint(height);
         }
+        if (candidates.empty()) {
+            candidates.reserve(32);
+        }
         candidates.push_back({Box::fromCenter(center_x, center_y, width, height), best_score, best_class});
+    };
+
+    if (config.class_count == 2) {
+        const float* c0_row = channel_first_output.data() + 4 * anchors;
+        const float* c1_row = c0_row + anchors;
+        for (std::size_t anchor = 0; anchor < anchors; ++anchor) {
+            int best_class = -1;
+            float best_score = config.confidence;
+            const float s0 = c0_row[anchor];
+            if (s0 > best_score && std::isfinite(s0)) {
+                best_score = s0;
+                best_class = 0;
+            }
+            const float s1 = c1_row[anchor];
+            if (s1 > best_score && std::isfinite(s1)) {
+                best_score = s1;
+                best_class = 1;
+            }
+            if (best_class >= 0) {
+                pushCandidate(anchor, best_score, best_class);
+            }
+        }
+    } else if (config.class_count == 1) {
+        const float* c0_row = channel_first_output.data() + 4 * anchors;
+        for (std::size_t anchor = 0; anchor < anchors; ++anchor) {
+            const float s0 = c0_row[anchor];
+            if (s0 > config.confidence && std::isfinite(s0)) {
+                pushCandidate(anchor, s0, 0);
+            }
+        }
+    } else {
+        std::array<const float*, 16> stack_class_rows{};
+        std::vector<const float*> heap_class_rows;
+        const float** class_rows = stack_class_rows.data();
+        if (config.class_count > static_cast<int>(stack_class_rows.size())) {
+            heap_class_rows.resize(static_cast<std::size_t>(config.class_count));
+            class_rows = heap_class_rows.data();
+        }
+        for (int class_id = 0; class_id < config.class_count; ++class_id) {
+            class_rows[class_id] = channel_first_output.data() +
+                static_cast<std::size_t>(4 + class_id) * anchors;
+        }
+        for (std::size_t anchor = 0; anchor < anchors; ++anchor) {
+            int best_class = -1;
+            float best_score = config.confidence;
+            for (int class_id = 0; class_id < config.class_count; ++class_id) {
+                const float score = class_rows[class_id][anchor];
+                if (score > best_score && std::isfinite(score)) {
+                    best_score = score;
+                    best_class = class_id;
+                }
+            }
+            if (best_class >= 0) {
+                pushCandidate(anchor, best_score, best_class);
+            }
+        }
     }
 
-    std::vector<std::size_t> order(candidates.size());
-    std::iota(order.begin(), order.end(), std::size_t{0});
-    std::stable_sort(order.begin(), order.end(), [&](std::size_t lhs, std::size_t rhs) {
-        return candidates[lhs].confidence > candidates[rhs].confidence;
+    if (candidates.size() <= 1) {
+        return candidates;
+    }
+
+    std::stable_sort(candidates.begin(), candidates.end(), [](const Detection& lhs, const Detection& rhs) {
+        return lhs.confidence > rhs.confidence;
     });
 
     const bool original_coordinates = compatibility == CompatibilityMode::Original;
     const bool class_aware = config.class_aware_nms && !original_coordinates;
-    std::vector<bool> suppressed(candidates.size(), false);
+    std::array<std::uint8_t, 128> stack_suppressed{};
+    std::vector<std::uint8_t> heap_suppressed;
+    std::uint8_t* suppressed = stack_suppressed.data();
+    if (candidates.size() > stack_suppressed.size()) {
+        heap_suppressed.assign(candidates.size(), 0);
+        suppressed = heap_suppressed.data();
+    }
+
     std::vector<Detection> result;
     result.reserve(candidates.size());
 
-    for (std::size_t position = 0; position < order.size(); ++position) {
-        const std::size_t candidate_index = order[position];
-        if (suppressed[candidate_index]) {
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        if (suppressed[i] != 0) {
             continue;
         }
-        result.push_back(candidates[candidate_index]);
-        for (std::size_t other_position = position + 1; other_position < order.size(); ++other_position) {
-            const std::size_t other_index = order[other_position];
-            if (suppressed[other_index]) {
+        result.push_back(candidates[i]);
+        for (std::size_t j = i + 1; j < candidates.size(); ++j) {
+            if (suppressed[j] != 0) {
                 continue;
             }
-            if (class_aware && candidates[candidate_index].class_id != candidates[other_index].class_id) {
+            if (class_aware && candidates[i].class_id != candidates[j].class_id) {
                 continue;
             }
-            if (nmsIoU(candidates[candidate_index], candidates[other_index], original_coordinates) >
+            if (nmsIoU(candidates[i], candidates[j], original_coordinates) >
                 config.iou_threshold) {
-                suppressed[other_index] = true;
+                suppressed[j] = 1;
             }
         }
     }
@@ -252,13 +294,14 @@ std::optional<std::size_t> selectTarget(
         };
         float score = squaredDistance(absolute_center, screen_center);
         if (previous.valid) {
-            const float distance_squared = squaredDistance(absolute_center, previous.absolute_center);
-            const float distance = std::sqrt(std::max(0.0F, distance_squared));
+            const float distance_squared =
+                std::max(0.0F, squaredDistance(absolute_center, previous.absolute_center));
             const float height_delta = std::abs(detection.box.height() - previous.height);
             const float iou = centerBoxIoU(detection.box, previous.box);
+            const float near_distance = std::max(previous.height * 0.90F, 28.0F);
             if (iou >= track_iou) {
                 score *= 0.18F;
-            } else if (distance <= std::max(previous.height * 0.90F, 28.0F)) {
+            } else if (distance_squared <= near_distance * near_distance) {
                 score *= 0.35F;
             } else {
                 score += distance_squared * 0.18F;
@@ -298,12 +341,17 @@ bool associationPasses(
     const float height_threshold =
         std::max(previous.height * (0.1F * stickiness + 0.55F), 26.0F);
 
-    const float distance = std::sqrt(std::max(
-        0.0F, squaredDistance(candidate_absolute_center, previous.absolute_center)));
     const float height_delta = std::abs(candidate.box.height() - previous.height);
+    if (height_delta > height_threshold) {
+        return false;
+    }
     const float iou = centerBoxIoU(candidate.box, previous.box);
-    return !((iou < iou_threshold && distance > position_threshold) ||
-             height_delta > height_threshold);
+    if (iou >= iou_threshold) {
+        return true;
+    }
+    const float distance_squared =
+        std::max(0.0F, squaredDistance(candidate_absolute_center, previous.absolute_center));
+    return distance_squared <= position_threshold * position_threshold;
 }
 
 Vec2 classAimPoint(const Detection& detection, const TargetingConfig& targeting) noexcept {
@@ -484,7 +532,7 @@ float resolveWeaponLeadScale(std::string_view weapon, const PredictionConfig& co
     if (!config.weapon_scale_enabled) {
         return 1.0F;
     }
-    const auto found = config.weapon_scales.find(std::string(weapon));
+    const auto found = config.weapon_scales.find(weapon);
     const float fallback = isDmrWeapon(weapon)
         ? config.unknown_dmr_scale
         : config.unknown_automatic_scale;
@@ -493,7 +541,7 @@ float resolveWeaponLeadScale(std::string_view weapon, const PredictionConfig& co
 }
 
 float resolveManualWeaponScale(std::string_view weapon, const PredictionConfig& config) noexcept {
-    const auto found = config.manual_weapon_scales.find(std::string(weapon));
+    const auto found = config.manual_weapon_scales.find(weapon);
     const float value = found != config.manual_weapon_scales.end()
         ? found->second
         : config.manual_default_scale;

@@ -16,8 +16,8 @@ float clampAxis(float value, float maximum) noexcept {
     return std::clamp(value, -maximum, maximum);
 }
 
-float length(Vec2 value) noexcept {
-    return std::sqrt(value.x * value.x + value.y * value.y);
+float squaredLength(Vec2 value) noexcept {
+    return value.x * value.x + value.y * value.y;
 }
 
 float lerp(float previous, float current, float alpha) noexcept {
@@ -86,11 +86,10 @@ public:
             return decision;
         }
 
-        const std::string weapon = canonicalWeaponName(combat.weapon);
-        const std::string scope = canonicalScopeName(combat.scope);
+        const std::string_view weapon = resolveCachedWeapon(combat.weapon);
         const bool force_body = config_.targeting.model_classes &&
             config_.prediction.lead_boost_hotkey_enabled && activation.lead_boost &&
-            isDmrWeapon(weapon);
+            cached_is_dmr_;
         const auto selected = selectTarget(
             frame.detections, frame, config_.targeting, config_.tracking, previous_, force_body);
 
@@ -101,6 +100,7 @@ public:
             }
             return decision;
         }
+        const std::string_view scope = resolveCachedScope(combat.scope);
 
         const Detection& target = frame.detections[*selected];
         Vec2 target_center = target.box.center();
@@ -131,7 +131,7 @@ public:
                      config_.targeting.lean_x_adjust * lean_ratio;
         }
 
-        if (combat.firing && config_.fire_offset.enabled && !isDmrWeapon(weapon)) {
+        if (combat.firing && config_.fire_offset.enabled && !cached_is_dmr_) {
             float offset = classValue(
                 config_.fire_offset.class_offset,
                 target.class_id,
@@ -143,7 +143,7 @@ public:
             if (combat.lean_left || combat.lean_right) {
                 offset *= config_.fire_offset.lean_scale;
             }
-            if (isSmgWeapon(weapon)) {
+            if (cached_is_smg_) {
                 offset *= config_.fire_offset.smg_scale;
             }
             aim.y += offset;
@@ -316,7 +316,8 @@ private:
             }
         }
 
-        if (!have_previous_aim_ || length(raw_delta) > config_.prediction.jump_reset_pixels) {
+        const float jump_reset = config_.prediction.jump_reset_pixels;
+        if (!have_previous_aim_ || squaredLength(raw_delta) > jump_reset * jump_reset) {
             raw_delta = {};
             velocity_ = {};
             held_velocity_ = {};
@@ -380,9 +381,9 @@ private:
         scale *= 1.0F + (target_size_scale - 1.0F) *
                           config_.prediction.small_target_predict_scale;
 
-        if (config_.prediction.dmr_boost_enabled && isDmrWeapon(weapon)) {
+        if (config_.prediction.dmr_boost_enabled && cached_is_dmr_) {
             scale *= config_.prediction.dmr_scale;
-        } else if (config_.prediction.automatic_boost_enabled && isAutomaticWeapon(weapon)) {
+        } else if (config_.prediction.automatic_boost_enabled && cached_is_auto_) {
             scale *= config_.prediction.automatic_scale;
         }
         if (config_.prediction.manual_scale_enabled && activation.manual_lead) {
@@ -446,7 +447,37 @@ private:
         snapshot.lead = lead;
     }
 
+    std::string_view resolveCachedWeapon(std::string_view raw) {
+        if (!weapon_cache_valid_ || raw != cached_raw_weapon_) {
+            cached_raw_weapon_.assign(raw.data(), raw.size());
+            cached_weapon_ = canonicalWeaponName(raw);
+            cached_is_dmr_ = isDmrWeapon(cached_weapon_);
+            cached_is_smg_ = isSmgWeapon(cached_weapon_);
+            cached_is_auto_ = isAutomaticWeapon(cached_weapon_);
+            weapon_cache_valid_ = true;
+        }
+        return cached_weapon_;
+    }
+
+    std::string_view resolveCachedScope(std::string_view raw) {
+        if (!scope_cache_valid_ || raw != cached_raw_scope_) {
+            cached_raw_scope_.assign(raw.data(), raw.size());
+            cached_scope_ = canonicalScopeName(raw);
+            scope_cache_valid_ = true;
+        }
+        return cached_scope_;
+    }
+
     AimConfig config_;
+    bool weapon_cache_valid_ = false;
+    bool scope_cache_valid_ = false;
+    std::string cached_raw_weapon_;
+    std::string cached_weapon_;
+    std::string cached_raw_scope_;
+    std::string cached_scope_;
+    bool cached_is_dmr_ = false;
+    bool cached_is_smg_ = false;
+    bool cached_is_auto_ = false;
     TrackingReference previous_{};
     int lost_frames_ = 0;
     int track_age_ = 0;
