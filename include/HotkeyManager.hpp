@@ -128,6 +128,8 @@ private:
 
     // 前台为该进程或本程序自身时放行 F 键（受 mutex_ 保护）。
     std::string passthrough_exe_;
+    std::wstring passthrough_exe_lower_wide_;
+    std::uint64_t passthrough_generation_ = 0;
 
 #ifdef _WIN32
     std::thread hook_worker_;
@@ -141,7 +143,7 @@ private:
     // Readers and configuration changes share mutex_.
     HWND foreground_window_ = nullptr;
     DWORD foreground_pid_ = 0;
-    std::string foreground_target_;
+    std::uint64_t foreground_target_generation_ = 0;
     bool foreground_match_ = false;
     // 由钩子事件维护的权威按键状态（含 Ctrl/Shift/Alt 的左右归并到通用键）。
     KeyboardState keyboard_;

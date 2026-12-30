@@ -12,48 +12,91 @@
 namespace pubg {
 
 namespace {
-const std::unordered_map<std::string, std::string> kScopeNames{
-    {"red_dot", "红点"}, {"holographic", "全息"}, {"2", "二倍"}, {"3", "三倍"},
-    {"4", "四倍"}, {"6", "六倍"}, {"8", "八倍"}, {"multiple", "蛤蟆"},
-};
-
-const std::unordered_map<std::string, std::string> kGripNames{
-    {"vertical", "垂直"}, {"half", "半截"}, {"tilted", "斜向"},
-    {"light", "轻握"}, {"laser", "激光"}, {"thumb", "拇指"},
-};
-
-const std::unordered_map<std::string, std::string> kMuzzleNames{
-    {"ar_dmr_compensator", "步枪补偿"}, {"ar_dmr_suppressor", "步枪消焰"},
-    {"ar_dmr_silencer", "步枪消音"}, {"ar_dmr_braker", "制退"},
-    {"dmr_sr_compensator", "狙补偿"}, {"dmr_sr_suppressor", "狙消焰"},
-    {"dmr_sr_silencer", "狙消音"}, {"smg_compensator", "冲锋补偿"},
-    {"smg_suppressor", "冲锋消焰"}, {"smg_silencer", "冲锋消音"},
-};
-
-const std::unordered_map<std::string, std::string> kStockNames{
-    {"tactical", "战术"}, {"heavy", "重型"}, {"uzi", "微托"}, {"cheek_pad", "托腮板"},
-};
-
-const std::unordered_map<std::string, std::string> kStanceNames{
-    {"stand", "站立"}, {"squat", "蹲下"}, {"lie", "趴下"},
-};
-
-std::string mapped(const std::unordered_map<std::string, std::string>& map, const std::string& value) {
-    if (auto it = map.find(value); it != map.end()) {
-        return it->second;
-    }
+constexpr std::string_view scopeDisplayName(std::string_view value) noexcept {
+    if (value == "red_dot") return "红点";
+    if (value == "holographic") return "全息";
+    if (value == "2") return "二倍";
+    if (value == "3") return "三倍";
+    if (value == "4") return "四倍";
+    if (value == "6") return "六倍";
+    if (value == "8") return "八倍";
+    if (value == "multiple") return "蛤蟆";
     return value;
+}
+
+constexpr std::string_view gripDisplayName(std::string_view value) noexcept {
+    if (value == "vertical") return "垂直";
+    if (value == "half") return "半截";
+    if (value == "tilted") return "斜向";
+    if (value == "light") return "轻握";
+    if (value == "laser") return "激光";
+    if (value == "thumb") return "拇指";
+    return value;
+}
+
+constexpr std::string_view muzzleDisplayName(std::string_view value) noexcept {
+    if (value == "ar_dmr_compensator") return "步枪补偿";
+    if (value == "ar_dmr_suppressor") return "步枪消焰";
+    if (value == "ar_dmr_silencer") return "步枪消音";
+    if (value == "ar_dmr_braker") return "制退";
+    if (value == "dmr_sr_compensator") return "狙补偿";
+    if (value == "dmr_sr_suppressor") return "狙消焰";
+    if (value == "dmr_sr_silencer") return "狙消音";
+    if (value == "smg_compensator") return "冲锋补偿";
+    if (value == "smg_suppressor") return "冲锋消焰";
+    if (value == "smg_silencer") return "冲锋消音";
+    return value;
+}
+
+constexpr std::string_view stockDisplayName(std::string_view value) noexcept {
+    if (value == "tactical") return "战术";
+    if (value == "heavy") return "重型";
+    if (value == "uzi") return "微托";
+    if (value == "cheek_pad") return "托腮板";
+    return value;
+}
+
+constexpr std::string_view stanceDisplayName(std::string_view value) noexcept {
+    if (value == "stand") return "站立";
+    if (value == "squat") return "蹲下";
+    if (value == "lie") return "趴下";
+    return value;
+}
+
+const cv::Scalar& aiAimHudColorBgr(AiAimHudState state) {
+    static const cv::Scalar kRecognized = hexToBgr(aiAimHudColorHex(AiAimHudState::WeaponRecognized));
+    static const cv::Scalar kWaiting = hexToBgr(aiAimHudColorHex(AiAimHudState::WaitingForWeapon));
+    static const cv::Scalar kOff = hexToBgr(aiAimHudColorHex(AiAimHudState::Off));
+    switch (state) {
+    case AiAimHudState::WeaponRecognized:
+        return kRecognized;
+    case AiAimHudState::WaitingForWeapon:
+        return kWaiting;
+    case AiAimHudState::Off:
+    default:
+        return kOff;
+    }
 }
 
 } // namespace
 
 StatusHud::StatusHud(Config& config, RegionManager& regions) : config_(config), regions_(regions) {
     marker_hex_ = config_.markerHex();
+    rebuildMarkerBgrLocked();
+    temporary_message_color_bgr_ = hexToBgr("#F59E0B");
     equipment_[1] = {};
     equipment_[2] = {};
     regions_.createOverlay(overlay_, L"PUBGAssistant Status", true);
     message_worker_ = std::thread(&StatusHud::messageLoop, this);
     render();
+}
+
+void StatusHud::rebuildMarkerBgrLocked() {
+    marker_bgr_.clear();
+    marker_bgr_.reserve(marker_hex_.size());
+    for (const auto& [name, hex] : marker_hex_) {
+        marker_bgr_.emplace(name, hexToBgr(hex));
+    }
 }
 
 StatusHud::~StatusHud() {
@@ -70,14 +113,15 @@ StatusHud::~StatusHud() {
 void StatusHud::setSwitches(bool weapon_detection, bool display, bool recoil, bool ai_aim) {
     {
         std::lock_guard lock(mutex_);
-        const auto next_freq = !ai_aim ? aiAimRecognitionFrequencyText(false, 0.0) : ai_recognition_frequency_text_;
+        const std::string disabled_freq = !ai_aim ? aiAimRecognitionFrequencyText(false, 0.0) : std::string{};
+        const bool freq_unchanged = ai_aim || ai_recognition_frequency_text_ == disabled_freq;
         const bool clear_frame = (!display || !ai_aim) && ai_detection_frame_ != nullptr;
         if (weapon_detection_enabled_ == weapon_detection &&
             display_enabled_ == display &&
             recoil_enabled_ == recoil &&
             ai_aim_enabled_ == ai_aim &&
             !clear_frame &&
-            ai_recognition_frequency_text_ == next_freq) {
+            freq_unchanged) {
             return;
         }
         weapon_detection_enabled_ = weapon_detection;
@@ -85,7 +129,7 @@ void StatusHud::setSwitches(bool weapon_detection, bool display, bool recoil, bo
         recoil_enabled_ = recoil;
         ai_aim_enabled_ = ai_aim;
         if (!display || !ai_aim) ai_detection_frame_.reset();
-        if (!ai_aim) ai_recognition_frequency_text_ = next_freq;
+        if (!ai_aim) ai_recognition_frequency_text_ = disabled_freq;
     }
     render();
 }
@@ -96,14 +140,15 @@ void StatusHud::updateState(bool weapon_detection, bool display, bool recoil, bo
     const int norm_peek = peek_direction >= 1 && peek_direction <= 2 ? peek_direction : 0;
     {
         std::lock_guard lock(mutex_);
-        const auto next_freq = !ai_aim ? aiAimRecognitionFrequencyText(false, 0.0) : ai_recognition_frequency_text_;
+        const std::string disabled_freq = !ai_aim ? aiAimRecognitionFrequencyText(false, 0.0) : std::string{};
+        const bool freq_unchanged = ai_aim || ai_recognition_frequency_text_ == disabled_freq;
         const bool clear_frame = (!display || !ai_aim) && ai_detection_frame_ != nullptr;
         if (weapon_detection_enabled_ == weapon_detection &&
             display_enabled_ == display &&
             recoil_enabled_ == recoil &&
             ai_aim_enabled_ == ai_aim &&
             !clear_frame &&
-            ai_recognition_frequency_text_ == next_freq &&
+            freq_unchanged &&
             current_weapon_ == weapon &&
             current_stance_ == stance &&
             marker_color_ == color &&
@@ -117,7 +162,7 @@ void StatusHud::updateState(bool weapon_detection, bool display, bool recoil, bo
         recoil_enabled_ = recoil;
         ai_aim_enabled_ = ai_aim;
         if (!display || !ai_aim) ai_detection_frame_.reset();
-        if (!ai_aim) ai_recognition_frequency_text_ = next_freq;
+        if (!ai_aim) ai_recognition_frequency_text_ = disabled_freq;
         current_weapon_ = weapon;
         current_stance_ = stance;
         marker_color_ = color;
@@ -196,6 +241,7 @@ void StatusHud::reloadMarkerHex() {
     {
         std::lock_guard lock(mutex_);
         marker_hex_ = config_.markerHex();
+        rebuildMarkerBgrLocked();
     }
     render();
 }
@@ -205,10 +251,11 @@ void StatusHud::setMarkerIndicatorVisible(bool visible) {
 }
 
 void StatusHud::showTemporaryMessage(const std::string& text, int duration_ms, const std::string& color_hex) {
+    const cv::Scalar color_bgr = hexToBgr(color_hex);
     {
         std::lock_guard lock(message_mutex_);
         temporary_message_ = text;
-        temporary_message_color_hex_ = color_hex;
+        temporary_message_color_bgr_ = color_bgr;
         message_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, duration_ms));
     }
     message_cv_.notify_all();
@@ -267,31 +314,29 @@ std::string StatusHud::displayWeaponName(const std::string& name) const {
 std::string StatusHud::formatWeapon(const WeaponSlotInfo& info) const {
     std::string out = displayWeaponName(info.name);
     out.reserve(out.size() + 48);
-    auto appendPart = [&](const std::unordered_map<std::string, std::string>& map, const std::string& value) {
-        if (!value.empty()) {
+    auto appendPart = [&](std::string_view mapped_part, const std::string& raw) {
+        if (!raw.empty()) {
             out += " | ";
-            if (const auto it = map.find(value); it != map.end()) {
-                out += it->second;
-            } else {
-                out += value;
-            }
+            out.append(mapped_part.data(), mapped_part.size());
         }
     };
-    appendPart(kScopeNames, info.scope);
-    appendPart(kGripNames, info.grip);
-    appendPart(kMuzzleNames, info.muzzle);
-    appendPart(kStockNames, info.stock);
+    appendPart(scopeDisplayName(info.scope), info.scope);
+    appendPart(gripDisplayName(info.grip), info.grip);
+    appendPart(muzzleDisplayName(info.muzzle), info.muzzle);
+    appendPart(stockDisplayName(info.stock), info.stock);
     return out;
 }
 
-cv::Scalar StatusHud::statusColor(const std::string& name) const {
-    if (name == "red") return hexToBgr("#E74C3C");
-    if (name == "white") return hexToBgr("#FFFFFF");
-    auto it = marker_hex_.find(name);
-    if (it != marker_hex_.end()) {
-        return hexToBgr(it->second);
+cv::Scalar StatusHud::statusColor(std::string_view name) const {
+    static const cv::Scalar kRedBgr = hexToBgr("#E74C3C");
+    static const cv::Scalar kWhiteBgr = hexToBgr("#FFFFFF");
+    if (name == "red") return kRedBgr;
+    if (name == "white") return kWhiteBgr;
+    const auto it = marker_bgr_.find(name);
+    if (it != marker_bgr_.end()) {
+        return it->second;
     }
-    return hexToBgr("#FFFFFF");
+    return kWhiteBgr;
 }
 
 void StatusHud::render() {
@@ -326,11 +371,11 @@ void StatusHud::render() {
         cached_display_ = disp;
     }
     std::string temporary_message;
-    std::string temporary_message_color_hex;
+    cv::Scalar temporary_message_color_bgr;
     {
         std::lock_guard lock(message_mutex_);
         temporary_message = temporary_message_;
-        temporary_message_color_hex = temporary_message_color_hex_;
+        temporary_message_color_bgr = temporary_message_color_bgr_;
     }
     std::vector<OverlayCommand> cmds;
     cmds.reserve(16);
@@ -357,23 +402,24 @@ void StatusHud::render() {
         double y = top_y + 5.0;
 
         if (marker_indicator_visible_) {
-            const auto hex = marker_hex_.count(marker_color_) ? marker_hex_[marker_color_] : "#FFFFFF";
-            const auto bgr = hexToBgr(hex);
+            const auto bgr = statusColor(marker_color_);
             cmds.push_back({OverlayCommand::Type::Text, base_x, y, 0, 0, 0, "当前使用标点：", bgr, 1, font, text_alpha});
             cmds.push_back({OverlayCommand::Type::Circle, base_x + layout.marker_circle_offset, y + font * 9.0 / 13.0, 0, 0, 6.0, "", bgr, 2, 18, text_alpha});
         }
 
+        const auto green = statusColor("Green");
+        const auto red = statusColor("red");
         y = top_y + layout.switches_y;
         double x = base_x;
-        cmds.push_back({OverlayCommand::Type::Text, x, y, 0, 0, 0, "识别", weapon_detection_enabled_ ? statusColor("Green") : statusColor("red"), 1, font, text_alpha});
+        cmds.push_back({OverlayCommand::Type::Text, x, y, 0, 0, 0, "识别", weapon_detection_enabled_ ? green : red, 1, font, text_alpha});
         x += layout.switch_stride;
-        cmds.push_back({OverlayCommand::Type::Text, x, y, 0, 0, 0, "测距", display_enabled_ ? statusColor("Green") : statusColor("red"), 1, font, text_alpha});
+        cmds.push_back({OverlayCommand::Type::Text, x, y, 0, 0, 0, "测距", display_enabled_ ? green : red, 1, font, text_alpha});
         x += layout.switch_stride;
 #if PUBG_ENABLE_INPUT_CONTROL
-        cmds.push_back({OverlayCommand::Type::Text, x, y, 0, 0, 0, "压枪", recoil_enabled_ ? statusColor("Green") : statusColor("red"), 1, font, text_alpha});
+        cmds.push_back({OverlayCommand::Type::Text, x, y, 0, 0, 0, "压枪", recoil_enabled_ ? green : red, 1, font, text_alpha});
         x += layout.switch_stride;
         const auto ai_state = aiAimHudState(ai_aim_enabled_, current_weapon_);
-        const auto ai_color = hexToBgr(aiAimHudColorHex(ai_state));
+        const auto& ai_color = aiAimHudColorBgr(ai_state);
         cmds.push_back({OverlayCommand::Type::Text, x, y, 0, 0, 0, kAiAimHudLabel, ai_color, 1, font, text_alpha});
         x += layout.switch_stride;
 #endif
@@ -382,7 +428,7 @@ void StatusHud::render() {
         cv::Scalar eq_color = statusColor("Blue");
         if (equipment_status_ == "opened") {
             eq_text = "武器识别中";
-            eq_color = statusColor("Green");
+            eq_color = green;
         } else if (equipment_status_ == "confirming") {
             eq_text = "正在确认中";
             eq_color = statusColor("Orange");
@@ -400,17 +446,25 @@ void StatusHud::render() {
         y += line_gap;
         cmds.push_back({OverlayCommand::Type::Text, base_x, y, 0, 0, 0, "武器2: " + formatWeapon(w2), white, 1, font, text_alpha});
         y += line_gap;
-        const std::string pose = current_stance_.empty() ? "未知" : mapped(kStanceNames, current_stance_);
-        const std::string peek = peek_direction_ == 1 ? "左" : (peek_direction_ == 2 ? "右" : "???");
-        std::string current_line = "当前: " + displayWeaponName(current_weapon_) + " | " + pose;
+        const std::string_view pose = current_stance_.empty() ? std::string_view("未知") : stanceDisplayName(current_stance_);
+        const std::string_view peek = peek_direction_ == 1 ? std::string_view("左") : (peek_direction_ == 2 ? std::string_view("右") : std::string_view("???"));
+        const std::string weapon_label = displayWeaponName(current_weapon_);
+        std::string current_line;
+        current_line.reserve(64);
+        current_line += "当前: ";
+        current_line += weapon_label;
+        current_line += " | ";
+        current_line.append(pose.data(), pose.size());
         if (peek_direction_visible_) {
-            current_line += " | " + peek;
+            current_line += " | ";
+            current_line.append(peek.data(), peek.size());
         }
 #if PUBG_ENABLE_INPUT_CONTROL
-        current_line += " | " + ai_recognition_frequency_text_;
+        current_line += " | ";
+        current_line += ai_recognition_frequency_text_;
 #endif
         cmds.push_back({OverlayCommand::Type::Text, base_x, y, 0, 0, 0,
-                        current_line,
+                        std::move(current_line),
                         white, 1, font, text_alpha});
 
         if (!temporary_message.empty()) {
@@ -418,13 +472,12 @@ void StatusHud::render() {
             const double box_h = 46.0;
             const double box_x = regions_.screenWidth() / 2.0 - box_w / 2.0;
             const double box_y = regions_.screenHeight() * 0.8 - box_h;
-            const auto accent = hexToBgr(temporary_message_color_hex);
             cmds.push_back({OverlayCommand::Type::RoundedRect, box_x, box_y, box_x + box_w, box_y + box_h,
-                            10.0, "", accent, 0, 18, 89});
+                            10.0, "", temporary_message_color_bgr, 0, 18, 89});
             cmds.push_back({OverlayCommand::Type::RoundedRect, box_x, box_y, box_x + box_w, box_y + box_h,
-                            10.0, "", accent, 2, 18, 204});
+                            10.0, "", temporary_message_color_bgr, 2, 18, 204});
             cmds.push_back({OverlayCommand::Type::TextCenter, box_x, box_y, box_x + box_w, box_y + box_h,
-                            0.0, temporary_message, hexToBgr("#FFFFFF"), 1, 18, 255});
+                            0.0, temporary_message, white, 1, 18, 255});
         }
     }
     (void)render_publication_.publishIfLatest(render_revision, [this, &cmds] {

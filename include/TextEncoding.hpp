@@ -16,17 +16,17 @@
 namespace pubg {
 // UTF-8 字符串转宽字符串。
 // Win32 TextOutW/CreateWindowW 需要 wchar_t；非 Windows 下只做简单转换，便于编译检查。
-inline std::wstring widen(const std::string& text) {
+inline std::wstring widen(std::string_view text) {
     if (text.empty()) {
         return {};
     }
 #ifdef _WIN32
-    const int size = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
-    if (size <= 1) {
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (size <= 0) {
         return {};
     }
-    std::wstring wide(static_cast<size_t>(size - 1), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), size - 1);
+    std::wstring wide(static_cast<size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), size);
     return wide;
 #else
     return std::wstring(text.begin(), text.end());

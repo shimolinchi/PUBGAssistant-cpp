@@ -42,7 +42,7 @@ class C4Assistant {
     bool enabled_ = false, stopped_ = false;
     std::uint64_t generation_ = 0, settings_revision_ = 0;
     std::string selected_color_ = "Yellow";
-    std::unordered_map<std::string, std::string> hex_;
+    std::unordered_map<std::string, cv::Scalar> bgr_map_;
     OverlayWindow overlay_;
     LatestRenderPublication publication_;
     RecognitionThread worker_{"c4"};

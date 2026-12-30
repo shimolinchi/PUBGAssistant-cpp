@@ -25,6 +25,14 @@ C4Settings readSettings(const Config& config) {
 C4Services defaults(MinimapRadar& minimap) {
     return {[&] { return minimap.measuredDistance(); }, nowSeconds, [] { return true; }};
 }
+std::unordered_map<std::string, cv::Scalar> resolveHexBgrMap(const std::unordered_map<std::string, std::string>& hex) {
+    std::unordered_map<std::string, cv::Scalar> out;
+    out.reserve(hex.size());
+    for (const auto& [name, code] : hex) {
+        out.emplace(name, hexToBgr(code));
+    }
+    return out;
+}
 } // namespace
 C4Assistant::C4Assistant(Config& config, RegionManager& regions, MinimapRadar& minimap, std::function<bool()> allowed)
     : C4Assistant(config, regions, [&] {
@@ -34,7 +42,7 @@ C4Assistant::C4Assistant(Config& config, RegionManager& regions, MinimapRadar& m
           return services;
       }()) {}
 C4Assistant::C4Assistant(Config& config, RegionManager& regions, C4Services services)
-    : config_(config), regions_(regions), services_(std::move(services)), hex_(config.markerHex()) {
+    : config_(config), regions_(regions), services_(std::move(services)), bgr_map_(resolveHexBgrMap(config.markerHex())) {
     if (!services_.distances || !services_.now)
         throw std::invalid_argument("Incomplete C4 services");
     if (!services_.allowed)
@@ -101,9 +109,10 @@ void C4Assistant::setSelectedColor(const std::string& color) {
     wake_cv_.notify_all();
 }
 void C4Assistant::setMarkerHex(std::unordered_map<std::string, std::string> hex) {
+    auto resolved = resolveHexBgrMap(hex);
     {
         std::lock_guard lock(mutex_);
-        hex_ = std::move(hex);
+        bgr_map_ = std::move(resolved);
         ++generation_;
         (void)publication_.issue();
     }
@@ -169,10 +178,12 @@ bool C4Assistant::updateFrame(std::uint64_t* idle_generation) {
         timer_.settings(settings);
         settings_revision_ = revision;
     }
+    static const cv::Scalar kWhiteBgr = hexToBgr("#FFFFFF");
+    static const cv::Scalar kOrangeBgr = hexToBgr("#F39C12");
     C4Timer timer;
     std::uint64_t generation;
     std::string color;
-    cv::Scalar marker_bgr = hexToBgr("#FFFFFF");
+    cv::Scalar marker_bgr = kWhiteBgr;
     {
         std::lock_guard lock(mutex_);
         if (!enabled_ || stopped_)
@@ -180,8 +191,8 @@ bool C4Assistant::updateFrame(std::uint64_t* idle_generation) {
         timer = timer_;
         generation = generation_;
         color = selected_color_;
-        if (const auto it = hex_.find(color); it != hex_.end())
-            marker_bgr = hexToBgr(it->second);
+        if (const auto it = bgr_map_.find(color); it != bgr_map_.end())
+            marker_bgr = it->second;
     }
     if (timer.phase() == C4Phase::Installing && !services_.allowed())
         timer.reset();
@@ -200,7 +211,7 @@ bool C4Assistant::updateFrame(std::uint64_t* idle_generation) {
     if (view.phase == C4Phase::Installing) {
         const double cx = regions_.screenWidth() / 2.;
         const double y = regions_.screenHeight() * .62;
-        cmds = {{OverlayCommand::Type::Text, cx - 135, y, 0, 0, 0, "C4安装中，长按鼠标右键取消", hexToBgr("#F39C12"), 1,
+        cmds = {{OverlayCommand::Type::Text, cx - 135, y, 0, 0, 0, "C4安装中，长按鼠标右键取消", kOrangeBgr, 1,
                  15}};
     } else if (view.phase == C4Phase::Installed)
         cmds = commands(view.countdown, view.speed, view.start_prompt, view.jump_prompt, marker_bgr);
@@ -271,14 +282,21 @@ void C4Assistant::updateLoop() {
 }
 std::vector<OverlayCommand> C4Assistant::commands(double countdown, double recommended_speed, bool start_prompt,
                                                   bool jump_prompt, const cv::Scalar& bgr) {
+    static const cv::Scalar kRedBgr = hexToBgr("#E74C3C");
+    static const cv::Scalar kOrangeBgr = hexToBgr("#F39C12");
+    static const cv::Scalar kYellowBgr = hexToBgr("#F1C40F");
+    static const cv::Scalar kWhiteBgr = hexToBgr("#FFFFFF");
+    static const cv::Scalar kBlueBgr = hexToBgr("#3498DB");
+    static const cv::Scalar kGreenBgr = hexToBgr("#2ECC71");
     const double cx = regions_.screenWidth() / 2.0;
     const double y = regions_.screenHeight() * 0.62;
     std::vector<OverlayCommand> cmds;
+    cmds.reserve(6);
     const int font_size = countdown <= 6.0 ? 48 : 35;
-    const cv::Scalar countdown_color = countdown <= 2.0   ? hexToBgr("#E74C3C")
-                                       : countdown <= 4.0 ? hexToBgr("#F39C12")
-                                       : countdown <= 6.0 ? hexToBgr("#F1C40F")
-                                                          : hexToBgr("#FFFFFF");
+    const cv::Scalar& countdown_color = countdown <= 2.0   ? kRedBgr
+                                        : countdown <= 4.0 ? kOrangeBgr
+                                        : countdown <= 6.0 ? kYellowBgr
+                                                           : kWhiteBgr;
     cmds.push_back({OverlayCommand::Type::Text, cx - 70, y - 60, 0, 0, 0, oneDecimal(std::max(0.0, countdown)) + " s",
                     countdown_color, 1, static_cast<double>(font_size)});
     std::string speed_text = "N/A";
@@ -288,14 +306,14 @@ std::vector<OverlayCommand> C4Assistant::commands(double countdown, double recom
         speed_text = ">160 km/h";
     }
     cmds.push_back(
-        {OverlayCommand::Type::Text, cx - 88, y + 5, 0, 0, 0, "建议车速: " + speed_text, hexToBgr("#3498DB"), 1, 15});
+        {OverlayCommand::Type::Text, cx - 88, y + 5, 0, 0, 0, "建议车速: " + speed_text, kBlueBgr, 1, 15});
     cmds.push_back({OverlayCommand::Type::Text, regions_.screenWidth() / 4.0 - 65.0, y + 40, 0, 0, 0, "当前使用标点：",
                     bgr, 1, 15});
     cmds.push_back({OverlayCommand::Type::Circle, regions_.screenWidth() / 4.0 + 70.0, y + 49, 0, 0, 6.0, "", bgr, 2});
     if (start_prompt)
-        cmds.push_back({OverlayCommand::Type::Text, cx - 55, y + 50, 0, 0, 0, "推荐起步", hexToBgr("#2ECC71"), 1, 15});
+        cmds.push_back({OverlayCommand::Type::Text, cx - 55, y + 50, 0, 0, 0, "推荐起步", kGreenBgr, 1, 15});
     if (jump_prompt)
-        cmds.push_back({OverlayCommand::Type::Text, cx - 55, y + 100, 0, 0, 0, "推荐跳车", hexToBgr("#E74C3C"), 1, 15});
+        cmds.push_back({OverlayCommand::Type::Text, cx - 55, y + 100, 0, 0, 0, "推荐跳车", kRedBgr, 1, 15});
     return cmds;
 }
 

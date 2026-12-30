@@ -216,19 +216,43 @@ public:
         wakeWorker();
     }
 
+    static bool sameActivationState(const ActivationState& a, const ActivationState& b) noexcept {
+        return a.enabled == b.enabled && a.aim_primary == b.aim_primary &&
+               a.aim_secondary == b.aim_secondary && a.lead_boost == b.lead_boost &&
+               a.manual_lead == b.manual_lead && a.paused == b.paused &&
+               a.game_foreground == b.game_foreground &&
+               a.blocking_ui_open == b.blocking_ui_open;
+    }
+
     void updateActivation(ActivationState state) {
         const bool next_allowed = activationAllowsProcessing(state);
         if (next_allowed) {
             bool remained_allowed = false;
+            bool changed = false;
             {
                 std::scoped_lock state_lock(state_mutex_);
                 if (activationAllowsProcessing(activation_)) {
+                    changed = !sameActivationState(activation_, state);
                     activation_ = state;
                     remained_allowed = true;
                 }
             }
             if (remained_allowed) {
-                wakeWorker();
+                if (changed) {
+                    wakeWorker();
+                }
+                return;
+            }
+        } else {
+            bool remained_blocked = false;
+            {
+                std::scoped_lock state_lock(state_mutex_);
+                if (!activationAllowsProcessing(activation_)) {
+                    activation_ = state;
+                    remained_blocked = true;
+                }
+            }
+            if (remained_blocked) {
                 return;
             }
         }

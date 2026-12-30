@@ -70,7 +70,8 @@ private:
     }
     [[nodiscard]] std::string formatWeapon(const WeaponSlotInfo& info) const;
     [[nodiscard]] std::string displayWeaponName(const std::string& name) const;
-    [[nodiscard]] cv::Scalar statusColor(const std::string& name) const;
+    [[nodiscard]] cv::Scalar statusColor(std::string_view name) const;
+    void rebuildMarkerBgrLocked();
     void messageLoop();
 
     Config& config_;
@@ -95,7 +96,7 @@ private:
     bool message_stop_ = false;
     std::chrono::steady_clock::time_point message_deadline_{};
     std::string temporary_message_;
-    std::string temporary_message_color_hex_ = "#F59E0B";
+    cv::Scalar temporary_message_color_bgr_{11, 158, 245};
     std::string equipment_status_ = "closed";
     std::string current_weapon_;
     std::string current_stance_;
@@ -103,6 +104,7 @@ private:
     bool peek_direction_visible_ = false;
     std::string marker_color_ = "Yellow";
     std::unordered_map<std::string, std::string> marker_hex_;
+    std::unordered_map<std::string, cv::Scalar, RegionStringHash, std::equal_to<>> marker_bgr_;
     std::map<int, WeaponSlotInfo> equipment_;
 
     struct CachedDisplayNumbers {

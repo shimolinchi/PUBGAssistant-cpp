@@ -530,21 +530,43 @@ void OverlayWindow::renderLayered() {
                 break;
             case OverlayCommand::Type::Text:
             case OverlayCommand::Type::TextCenter: {
+                if (cmd.text.empty()) {
+                    break;
+                }
                 Gdiplus::Font* font = font_cache.getFont(cmd.font_size);
                 if (!font) {
                     break;
                 }
-                const auto wide = widen(cmd.text);
+                wchar_t stack_wide[256];
+                std::wstring heap_wide;
+                const wchar_t* wide_ptr = nullptr;
+                int wide_len = 0;
+                if (cmd.text.size() < std::size(stack_wide)) {
+                    wide_len = MultiByteToWideChar(
+                        CP_UTF8, 0, cmd.text.data(), static_cast<int>(cmd.text.size()),
+                        stack_wide, static_cast<int>(std::size(stack_wide) - 1));
+                    if (wide_len > 0) {
+                        stack_wide[wide_len] = L'\0';
+                        wide_ptr = stack_wide;
+                    }
+                } else {
+                    heap_wide = widen(cmd.text);
+                    wide_ptr = heap_wide.c_str();
+                    wide_len = static_cast<int>(heap_wide.size());
+                }
+                if (wide_len <= 0 || !wide_ptr) {
+                    break;
+                }
                 Gdiplus::SolidBrush brush(color);
                 if (cmd.type == OverlayCommand::Type::TextCenter) {
                     Gdiplus::RectF rect(static_cast<Gdiplus::REAL>(cmd.x1), static_cast<Gdiplus::REAL>(cmd.y1),
                                         static_cast<Gdiplus::REAL>(cmd.x2 - cmd.x1),
                                         static_cast<Gdiplus::REAL>(cmd.y2 - cmd.y1));
-                    graphics.DrawString(wide.c_str(), static_cast<INT>(wide.size()), font, rect,
+                    graphics.DrawString(wide_ptr, static_cast<INT>(wide_len), font, rect,
                                         font_cache.center_format.get(), &brush);
                 } else {
                     Gdiplus::PointF point(static_cast<Gdiplus::REAL>(cmd.x1), static_cast<Gdiplus::REAL>(cmd.y1));
-                    graphics.DrawString(wide.c_str(), static_cast<INT>(wide.size()), font, point, &brush);
+                    graphics.DrawString(wide_ptr, static_cast<INT>(wide_len), font, point, &brush);
                 }
                 break;
             }

@@ -53,8 +53,14 @@ void HotkeyManager::addStateWatcher(std::string name, int vk, StateCallback cb) 
 }
 
 void HotkeyManager::setPassthroughProcess(std::string exe) {
+    std::wstring wide_lower = widen(exe);
+    for (wchar_t& ch : wide_lower) {
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    }
     std::lock_guard lock(mutex_);
     passthrough_exe_ = std::move(exe);
+    passthrough_exe_lower_wide_ = std::move(wide_lower);
+    ++passthrough_generation_;
 }
 
 void HotkeyManager::start() {
@@ -278,20 +284,24 @@ bool HotkeyManager::foregroundMatches(bool allow_self) {
     GetWindowThreadProcessId(foreground, &pid);
     if (pid == GetCurrentProcessId()) return allow_self;
     if (!pid) return false;
-    std::string target;
+    std::wstring wanted_lower;
+    std::uint64_t target_generation = 0;
     {
         std::lock_guard lock(mutex_);
-        if (passthrough_exe_.empty()) return false;
-        if (foreground == foreground_window_ && pid == foreground_pid_ && passthrough_exe_ == foreground_target_)
+        if (passthrough_exe_lower_wide_.empty()) return false;
+        if (foreground == foreground_window_ && pid == foreground_pid_ &&
+            passthrough_generation_ == foreground_target_generation_) {
             return foreground_match_;
-        target = passthrough_exe_;
+        }
+        wanted_lower = passthrough_exe_lower_wide_;
+        target_generation = passthrough_generation_;
     }
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!process) {
         std::lock_guard lock(mutex_);
         foreground_window_ = foreground;
         foreground_pid_ = pid;
-        foreground_target_ = std::move(target);
+        foreground_target_generation_ = target_generation;
         foreground_match_ = false;
         return false;
     }
@@ -303,22 +313,21 @@ bool HotkeyManager::foregroundMatches(bool allow_self) {
         std::lock_guard lock(mutex_);
         foreground_window_ = foreground;
         foreground_pid_ = pid;
-        foreground_target_ = std::move(target);
+        foreground_target_generation_ = target_generation;
         foreground_match_ = false;
         return false;
     }
-    const std::wstring full(path, size);
+    const std::wstring_view full(path, size);
     const auto slash = full.find_last_of(L"\\/");
-    const std::wstring base = slash == std::wstring::npos ? full : full.substr(slash + 1);
-    const std::wstring wanted = widen(target);
-    const bool matches = base.size() == wanted.size() &&
-        std::equal(base.begin(), base.end(), wanted.begin(), [](wchar_t a, wchar_t b) {
-            return std::towlower(a) == std::towlower(b);
+    const std::wstring_view base = slash == std::wstring_view::npos ? full : full.substr(slash + 1);
+    const bool matches = base.size() == wanted_lower.size() &&
+        std::equal(base.begin(), base.end(), wanted_lower.begin(), [](wchar_t a, wchar_t b) {
+            return static_cast<wchar_t>(std::towlower(a)) == b;
         });
     std::lock_guard lock(mutex_);
     foreground_window_ = foreground;
     foreground_pid_ = pid;
-    foreground_target_ = std::move(target);
+    foreground_target_generation_ = target_generation;
     foreground_match_ = matches;
     return matches;
 }
