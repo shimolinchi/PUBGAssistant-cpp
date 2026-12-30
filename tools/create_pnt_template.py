@@ -118,7 +118,9 @@ def create_template(input_path: Path, mode_config: dict) -> Tuple[Path, int, Tup
     ok, encoded = cv2.imencode(".png", rgba)
     if not ok:
         raise RuntimeError("PNG 编码失败")
-    out_path.write_bytes(encoded.tobytes())
+    tmp_path = out_path.with_suffix(".png.tmp")
+    tmp_path.write_bytes(encoded.tobytes())
+    tmp_path.replace(out_path)
     return out_path, int(cv2.countNonZero(rgba[:, :, 3])), (rgba.shape[1], rgba.shape[0])
 
 

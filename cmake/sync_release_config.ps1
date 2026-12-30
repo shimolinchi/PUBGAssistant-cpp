@@ -44,6 +44,15 @@ $prevMirror = Join-Path $work 'previous-assets-config'
 if (Test-Path -LiteralPath $mirror) {
     Move-Item -LiteralPath $mirror -Destination $prevMirror
 }
+$sha256 = [Security.Cryptography.SHA256]::Create()
+function Get-Sha256Hex([string]$LiteralPath) {
+    $stream = [IO.File]::Open($LiteralPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        return [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+    } finally {
+        $stream.Dispose()
+    }
+}
 try {
     Copy-Item -LiteralPath $snapshot -Destination $mirror -Recurse
     New-Item -ItemType Directory -Path $buildConfig -Force | Out-Null
@@ -54,7 +63,7 @@ try {
         $target = Join-Path $buildConfig $relative
         New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
         Copy-Item -LiteralPath $_.FullName -Destination $target -Force
-        if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath (Join-Path $mirror $relative)).Hash) {
+        if ((Get-Sha256Hex $target) -ne (Get-Sha256Hex (Join-Path $mirror $relative))) {
             throw "Configuration synchronization failed: $relative"
         }
     }
@@ -73,5 +82,7 @@ try {
         Copy-Item -LiteralPath $prevBuild -Destination $buildConfig -Recurse
     }
     throw $failure
+} finally {
+    $sha256.Dispose()
 }
 Write-Output "Synchronized release settings to assets/config and internal build; backup: $work"

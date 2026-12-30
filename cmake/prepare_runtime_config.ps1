@@ -7,17 +7,30 @@ param(
     [switch]$SkipProcessDetection
 )
 $ErrorActionPreference = 'Stop'
+$sha256 = [Security.Cryptography.SHA256]::Create()
+function Get-Sha256Hex([string]$LiteralPath) {
+    $stream = [IO.File]::Open($LiteralPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        return [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+    } finally {
+        $stream.Dispose()
+    }
+}
 $manifestPath = Join-Path $SnapshotDir 'snapshot.json'
 if ($Verify) {
-    $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if (@(Get-ChildItem -LiteralPath $manifest.Source -File -Recurse).Count -ne @($manifest.Files).Count) {
-        throw 'The configuration file set changed during packaging. Retry after saving settings.'
-    }
-    foreach ($entry in $manifest.Files) {
-        if (!(Test-Path -LiteralPath $entry.Source) -or
-            (Get-FileHash -LiteralPath $entry.Source -Algorithm SHA256).Hash -ne $entry.Hash) {
-            throw "Configuration changed during packaging: $($entry.Source). Retry after saving settings."
+    try {
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (@(Get-ChildItem -LiteralPath $manifest.Source -File -Recurse).Count -ne @($manifest.Files).Count) {
+            throw 'The configuration file set changed during packaging. Retry after saving settings.'
         }
+        foreach ($entry in $manifest.Files) {
+            if (!(Test-Path -LiteralPath $entry.Source) -or
+                (Get-Sha256Hex $entry.Source) -ne $entry.Hash) {
+                throw "Configuration changed during packaging: $($entry.Source). Retry after saving settings."
+            }
+        }
+    } finally {
+        $sha256.Dispose()
     }
     exit 0
 }
@@ -54,18 +67,22 @@ New-Item -ItemType Directory -Path $configSnapshot -Force | Out-Null
 $records = @()
 $userRoot = (Resolve-Path -LiteralPath $UserConfigDir).Path.TrimEnd('\','/')
 $files = @(Get-ChildItem -LiteralPath $userRoot -File -Recurse)
-foreach ($file in $files) {
-    $relative = $file.FullName.Substring($userRoot.Length + 1)
-    $target = Join-Path $configSnapshot $relative
-    $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
-    New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($target)) -Force | Out-Null
-    Copy-Item -LiteralPath $file.FullName -Destination $target
-    if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $hash) { throw 'Configuration changed while copying.' }
-    $records += [PSCustomObject]@{Source=$file.FullName; Relative=$relative; Hash=$hash}
-}
-# Verify the entire set again after copying, including changes to earlier files.
-foreach ($entry in $records) {
-    if ((Get-FileHash -LiteralPath $entry.Source -Algorithm SHA256).Hash -ne $entry.Hash) { throw 'Configuration changed while copying.' }
+try {
+    foreach ($file in $files) {
+        $relative = $file.FullName.Substring($userRoot.Length + 1)
+        $target = Join-Path $configSnapshot $relative
+        $hash = Get-Sha256Hex $file.FullName
+        New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($target)) -Force | Out-Null
+        Copy-Item -LiteralPath $file.FullName -Destination $target
+        if ((Get-Sha256Hex $target) -ne $hash) { throw 'Configuration changed while copying.' }
+        $records += [PSCustomObject]@{Source=$file.FullName; Relative=$relative; Hash=$hash}
+    }
+    # Verify the entire set again after copying, including changes to earlier files.
+    foreach ($entry in $records) {
+        if ((Get-Sha256Hex $entry.Source) -ne $entry.Hash) { throw 'Configuration changed while copying.' }
+    }
+} finally {
+    $sha256.Dispose()
 }
 @{ Source=$userRoot; Files=$records } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
 Write-Output "Using user configuration: $userRoot ($($records.Count) files)"
