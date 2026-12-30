@@ -17,6 +17,8 @@ RoundedButton::RoundedButton(const QString& text, QWidget* parent) : QPushButton
     setCursor(Qt::PointingHandCursor);
     setAttribute(Qt::WA_Hover, true);
     setFlat(true);
+    setStyleSheet(QStringLiteral("QPushButton{background:transparent;border:0;}"));
+    updateCachedFonts();
     refresh();
 }
 
@@ -33,21 +35,27 @@ void RoundedButton::setThemeColors(const QString& normal, const QString& hover, 
 void RoundedButton::configure(int width, int height, int radius, int pixel_font_size) {
     resize(width, height);
     radius_ = radius;
-    pixel_font_size_ = pixel_font_size;
+    if (pixel_font_size_ != pixel_font_size) {
+        pixel_font_size_ = pixel_font_size;
+        updateCachedFonts();
+    }
     refresh();
 }
 
 void RoundedButton::setToggleMode(bool toggle) {
+    if (toggle_mode_ == toggle) return;
     toggle_mode_ = toggle;
     refresh();
 }
 
 void RoundedButton::setActive(bool active) {
+    if (active_ == active) return;
     active_ = active;
     refresh();
 }
 
 void RoundedButton::setWarning(bool warning) {
+    if (warning_ == warning) return;
     warning_ = warning;
     update();
 }
@@ -100,25 +108,27 @@ void RoundedButton::paintEvent(QPaintEvent*) {
     const QRectF box = rect().adjusted(0.5, 0.5, -0.5, -0.5);
     painter.drawRoundedRect(box, radius_, radius_);
 
-    static const QFont base_font(QStringLiteral("Microsoft YaHei"));
-    QFont font(base_font);
-    font.setPixelSize(pixel_font_size_);
-    font.setWeight(QFont::Bold);
-    painter.setFont(font);
+    painter.setFont(font_);
     painter.setPen(g_text);
     painter.drawText(rect(), Qt::AlignCenter, text());
     if (warning_) {
-        QFont warn_font(base_font);
-        warn_font.setPixelSize(std::max(10, pixel_font_size_ - 1));
-        warn_font.setWeight(QFont::Black);
-        painter.setFont(warn_font);
+        painter.setFont(warn_font_);
         painter.setPen(QColor("#EF4444"));
         painter.drawText(rect().adjusted(0, 0, -8, 0), Qt::AlignRight | Qt::AlignVCenter, QStringLiteral("!"));
     }
 }
 
+void RoundedButton::updateCachedFonts() {
+    static const QFont base_font(QStringLiteral("Microsoft YaHei"));
+    font_ = base_font;
+    font_.setPixelSize(std::max(1, pixel_font_size_));
+    font_.setWeight(QFont::Bold);
+    warn_font_ = base_font;
+    warn_font_.setPixelSize(std::max(10, pixel_font_size_ - 1));
+    warn_font_.setWeight(QFont::Black);
+}
+
 void RoundedButton::refresh() {
-    setStyleSheet(QStringLiteral("QPushButton{background:transparent;border:0;}"));
     update();
 }
 

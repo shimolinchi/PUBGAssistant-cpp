@@ -184,13 +184,28 @@ void DisplaySettingsWindow::buildUi() {
 
 void DisplaySettingsWindow::loadValues() {
     loading_ = true;
-    const auto ui = config_.read([](const Json& document) {
-        return document.value("ui_state", Json::object());
+    std::vector<double> slider_values(sliders_.size(), 0.0);
+    std::string theme_name = "light";
+    config_.read([&](const Json& document) {
+        const auto ui_it = document.find("ui_state");
+        const Json* display_ptr = nullptr;
+        if (ui_it != document.end() && ui_it->is_object()) {
+            const auto disp_it = ui_it->find("display");
+            if (disp_it != ui_it->end() && disp_it->is_object()) display_ptr = &(*disp_it);
+            const auto theme_it = ui_it->find("theme");
+            if (theme_it != ui_it->end() && theme_it->is_object()) {
+                theme_name = theme_it->value("name", std::string("light"));
+            }
+        }
+        for (std::size_t i = 0; i < sliders_.size(); ++i) {
+            slider_values[i] = display_ptr ? display_ptr->value(sliders_[i].key, sliders_[i].default_value)
+                                           : sliders_[i].default_value;
+        }
     });
-    const Json display = ui.value("display", Json::object());
-    for (const auto& binding : sliders_) {
+    for (std::size_t i = 0; i < sliders_.size(); ++i) {
+        const auto& binding = sliders_[i];
         const QSignalBlocker blocker(binding.slider);
-        double value = display.value(binding.key, binding.default_value);
+        double value = slider_values[i];
         if (!std::isfinite(value)) value = binding.default_value;
         const double ticks = std::clamp(value * binding.divisor,
             static_cast<double>(binding.slider->minimum()), static_cast<double>(binding.slider->maximum()));
@@ -198,7 +213,7 @@ void DisplaySettingsWindow::loadValues() {
         updateValueLabel(binding);
     }
 
-    const QString theme_key = QString::fromStdString(ui.value("theme", Json::object()).value("name", std::string("light")));
+    const QString theme_key = QString::fromStdString(theme_name);
     for (auto* button : findChildren<QPushButton*>()) {
         if (button->property("themeKey").toString() == theme_key) {
             button->setChecked(true);

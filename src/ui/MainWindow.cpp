@@ -243,7 +243,7 @@ QString supportedHotkeyFromEvent(QKeyEvent* event) {
     }
     if (event->key() >= Qt::Key_A && event->key() <= Qt::Key_Z) return QString(QChar('a' + event->key() - Qt::Key_A));
     if (event->key() >= Qt::Key_0 && event->key() <= Qt::Key_9) return QString(QChar('0' + event->key() - Qt::Key_0));
-    if (event->key() >= Qt::Key_F1 && event->key() <= Qt::Key_F12) return QString("<f%1>").arg(event->key() - Qt::Key_F1 + 1);
+    if (event->key() >= Qt::Key_F1 && event->key() <= Qt::Key_F24) return QStringLiteral("<f%1>").arg(event->key() - Qt::Key_F1 + 1);
     if (event->key() == Qt::Key_Tab) return QStringLiteral("tab");
     if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) return QStringLiteral("<enter>");
     if (event->key() == Qt::Key_Space) return QStringLiteral("<space>");
@@ -291,6 +291,7 @@ QString supportedHotkeyFromWindowsMessage(const MSG* msg) {
     }
     if (vk >= 'A' && vk <= 'Z') return QString(QChar('a' + vk - 'A'));
     if (vk >= '0' && vk <= '9') return QString(QChar('0' + vk - '0'));
+    if (vk >= VK_F1 && vk <= VK_F24) return QStringLiteral("<f%1>").arg(vk - VK_F1 + 1);
     if (vk == VK_TAB) return QStringLiteral("tab");
     if (vk == VK_RETURN) return QStringLiteral("<enter>");
     if (vk == VK_SPACE) return QStringLiteral("<space>");
@@ -312,6 +313,7 @@ QString supportedHotkeyFromLowLevelHook(const KBDLLHOOKSTRUCT* kb) {
     const auto vk = static_cast<int>(kb->vkCode);
     if (vk >= 'A' && vk <= 'Z') return QString(QChar('a' + vk - 'A'));
     if (vk >= '0' && vk <= '9') return QString(QChar('0' + vk - '0'));
+    if (vk >= VK_F1 && vk <= VK_F24) return QStringLiteral("<f%1>").arg(vk - VK_F1 + 1);
     if (vk == VK_TAB) return QStringLiteral("tab");
     if (vk == VK_RETURN) return QStringLiteral("<enter>");
     if (vk == VK_SPACE) return QStringLiteral("<space>");
@@ -932,12 +934,15 @@ bool MainWindow::hasMissingRegionCalibration() const {
         "scope_top_edge_6x_region", "weapon1_stock_region", "weapon2_stock_region",
         "scope_top_edge_8x_region", "mortar_mount_region", "compass_region",
     };
+    const auto layout = regions_.layoutSnapshot();
+    if (!layout->error.empty()) return true;
     for (const auto& key : region_keys) {
-        if (!regions_.getRealRegion(key)) {
+        if (!layout->region(key)) {
             return true;
         }
     }
-    return regions_.getRealScale("largemap_1km_px", 0.0) <= 0.0;
+    const auto scale_it = layout->scales.find("largemap_1km_px");
+    return scale_it == layout->scales.end() || scale_it->second <= 0.0;
 }
 
 bool MainWindow::hasMissingScaleCalibration() const {
@@ -1165,13 +1170,23 @@ void MainWindow::openRegionCalibrationWindow() {
     const CalibrationItem default_item{QStringLiteral("默认预览"), "default", false, QStringLiteral("默认预览：移动到左侧按钮查看该区域校准建议。")};
     showPreview(default_item);
 
+    const auto initial_layout = regions_.layoutSnapshot();
     for (int i = 0; i < items.size(); ++i) {
         const auto item = items[i];
         auto* b = new RoundedButton(item.name, left_panel);
         b->configure(138, 28, 12, 12);
         b->setFixedSize(138, 28);
-        b->setWarning(item.scale ? regions_.getRealScale(item.key.toStdString(), 0.0) <= 0.0
-                                 : !regions_.getRealRegion(item.key.toStdString()).has_value());
+        const std::string item_key = item.key.toStdString();
+        bool missing = !initial_layout->error.empty();
+        if (!missing) {
+            if (item.scale) {
+                const auto sc = initial_layout->scales.find(item_key);
+                missing = (sc == initial_layout->scales.end() || sc->second <= 0.0);
+            } else {
+                missing = !initial_layout->region(item_key).has_value();
+            }
+        }
+        b->setWarning(missing);
         button_grid->addWidget(b, i / 2, i % 2);
         b->installEventFilter(new HoverCallbackFilter([showPreview, item] { showPreview(item); }, b));
         QPointer<RoundedButton> button = b;
@@ -1683,7 +1698,11 @@ void MainWindow::openFullHelpWindow() {
     QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdWString(pdf_path.wstring())));
 }
 
-void MainWindow::mousePressEvent(QMouseEvent* event) { drag_offset_ = event->globalPosition().toPoint() - frameGeometry().topLeft(); }
+void MainWindow::mousePressEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton) {
+        drag_offset_ = event->globalPosition().toPoint() - frameGeometry().topLeft();
+    }
+}
 void MainWindow::mouseMoveEvent(QMouseEvent* event) { if (event->buttons() & Qt::LeftButton) move(event->globalPosition().toPoint() - drag_offset_); }
 void MainWindow::keyPressEvent(QKeyEvent* event) {
     if (!capturing_action_.isEmpty()) {
@@ -1733,8 +1752,10 @@ void MainWindow::cancelCaptureHotkey(bool restore_label) {
     const QString action = capturing_action_;
     capturing_action_.clear();
     if (restore_label && hotkey_labels_.contains(action) && hotkey_labels_[action]) {
+        const std::string action_key = action.toStdString();
         const auto stored = config_.read([&](const Json& data) {
-            return data.value("hotkeys", Json::object()).value(action.toStdString(), std::string(""));
+            const auto hk = data.find("hotkeys");
+            return (hk != data.end() && hk->is_object()) ? hk->value(action_key, std::string("")) : std::string("");
         });
         hotkey_labels_[action]->setText(formatHotkey(stored));
     }

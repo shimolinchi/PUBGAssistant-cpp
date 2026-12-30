@@ -9,6 +9,7 @@
 #include <QComboBox>
 #include <QEvent>
 #include <QMouseEvent>
+#include <QPointer>
 #include <QPushButton>
 #include <QSlider>
 #include <QWheelEvent>
@@ -73,8 +74,10 @@ protected:
             return QObject::eventFilter(watched, event);
         }
         if (event->type() == QEvent::Resize) {
-            positionCloseButton();
-            applyNativeRoundedRegion(window_);
+            if (watched == window_) {
+                positionCloseButton();
+                applyNativeRoundedRegion(window_);
+            }
             return QObject::eventFilter(watched, event);
         }
         if (auto* widget = qobject_cast<QWidget*>(watched)) {
@@ -120,9 +123,12 @@ public:
     }
 
     void positionCloseButton() {
-        if (auto* close = window_->findChild<QPushButton*>(QStringLiteral("popupCloseButton"))) {
-            close->move(std::max(8, window_->width() - 25), 11);
-            close->raise();
+        if (!close_button_) {
+            close_button_ = window_->findChild<QPushButton*>(QStringLiteral("popupCloseButton"));
+        }
+        if (close_button_) {
+            close_button_->move(std::max(8, window_->width() - 25), 11);
+            close_button_->raise();
         }
     }
 
@@ -239,6 +245,7 @@ private:
     }
 
     QWidget* window_ = nullptr;
+    QPointer<QPushButton> close_button_;
     bool resizing_ = false;
     bool dragging_ = false;
     int resize_edges_ = 0;
@@ -272,19 +279,25 @@ UiTheme uiThemeFromName(const std::string& name) {
 }
 
 UiTheme currentUiTheme(Config& config) {
-    const auto name = config.read([](const Json& data) {
-        return data.value("ui_state", Json::object()).value("theme", Json::object()).value("name", std::string("navy"));
+    const auto name = config.read([](const Json& data) -> std::string {
+        const auto ui_it = data.find("ui_state");
+        if (ui_it == data.end() || !ui_it->is_object()) return "navy";
+        const auto theme_it = ui_it->find("theme");
+        if (theme_it == ui_it->end() || !theme_it->is_object()) return "navy";
+        return theme_it->value("name", std::string("navy"));
     });
     return uiThemeFromName(name);
 }
 
 double themedWindowOpacity(Config& config) {
     const double opacity = config.read([](const Json& data) {
-        return data.value("ui_state", Json::object())
-            .value("display", Json::object())
-            .value("window_opacity", 0.60);
+        const auto ui_it = data.find("ui_state");
+        if (ui_it == data.end() || !ui_it->is_object()) return 0.60;
+        const auto disp_it = ui_it->find("display");
+        if (disp_it == ui_it->end() || !disp_it->is_object()) return 0.60;
+        return disp_it->value("window_opacity", 0.60);
     });
-    return std::clamp(opacity, 0.30, 1.0);
+    return std::clamp(std::isfinite(opacity) ? opacity : 0.60, 0.30, 1.0);
 }
 
 QString themedWidgetStyle(const UiTheme& theme, const QString& root_selector) {

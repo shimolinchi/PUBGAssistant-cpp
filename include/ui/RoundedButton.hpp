@@ -36,6 +36,7 @@ protected:
 
 private:
     void refresh();
+    void updateCachedFonts();
 
     bool toggle_mode_ = false;
     bool active_ = false;
@@ -44,6 +45,8 @@ private:
     bool warning_ = false;
     int radius_ = 18;
     int pixel_font_size_ = 13;
+    QFont font_;
+    QFont warn_font_;
 };
 
 } // namespace pubg::ui
