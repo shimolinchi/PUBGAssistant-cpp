@@ -114,6 +114,11 @@ bool RecoilControl::shouldShowSgPeekDirection() const {
     return sg_peek_visible_;
 }
 
+std::pair<int, bool> RecoilControl::sgPeekHudState() const {
+    std::lock_guard lock(mutex_);
+    return {sg_peek_direction_, sg_peek_visible_};
+}
+
 void RecoilControl::hideSgPeekDirection() {
     std::lock_guard lock(mutex_);
     sg_peek_direction_ = 0;

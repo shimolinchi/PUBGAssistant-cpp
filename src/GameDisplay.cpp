@@ -75,11 +75,22 @@ RegionManager::DisplayInfo displayInfoFromScreen(QScreen* screen) {
 RegionManager::DisplayInfo resolveGameDisplay(Config& config, const ResourcePaths& paths) {
     const QList<QScreen*> screens = QGuiApplication::screens();
     const Json current_snapshot = screenSnapshot();
-    const Json saved = config.read([](const Json& data) { return data.value("display_config", Json::object()); });
-    const bool has_saved = saved.is_object() && saved.contains("selected_screen");
-    const bool changed = has_saved && !sameScreenSnapshot(saved.value("screens", Json::array()), current_snapshot);
-
-    int selected_index = saved.value("selected_screen", Json::object()).value("index", 0);
+    bool has_saved = false;
+    bool changed = false;
+    int selected_index = 0;
+    config.read([&](const Json& data) {
+        const auto dc = data.find("display_config");
+        if (dc == data.end() || !dc->is_object()) {
+            return;
+        }
+        const auto sel = dc->find("selected_screen");
+        has_saved = sel != dc->end() && sel->is_object();
+        if (has_saved) {
+            selected_index = sel->value("index", 0);
+            const auto sc = dc->find("screens");
+            changed = sc == dc->end() || !sc->is_array() || !sameScreenSnapshot(*sc, current_snapshot);
+        }
+    });
     const bool need_choose = screens.size() > 1 && (!has_saved || changed);
 
     if (need_choose) {
@@ -151,7 +162,11 @@ RegionManager::DisplayInfo resolveGameDisplay(Config& config, const ResourcePath
             {"device_pixel_ratio", display.device_pixel_ratio},
         }},
     };
-    if (!saved.is_object() || saved != next_display) {
+    const bool already_saved = config.read([&](const Json& data) {
+        const auto dc = data.find("display_config");
+        return dc != data.end() && dc->is_object() && *dc == next_display;
+    });
+    if (!already_saved) {
         config.write([&](Json& data) {
             data["display_config"] = std::move(next_display);
         });

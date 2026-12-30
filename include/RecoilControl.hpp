@@ -32,6 +32,7 @@ public:
     void setSgPeekDirection(int direction);
     [[nodiscard]] int sgPeekDirection() const;
     [[nodiscard]] bool shouldShowSgPeekDirection() const;
+    [[nodiscard]] std::pair<int, bool> sgPeekHudState() const;
     void hideSgPeekDirection();
     [[nodiscard]] bool isFiring() const;
     [[nodiscard]] bool supportsWeapon(const std::string& weapon) const;

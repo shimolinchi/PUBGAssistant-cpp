@@ -70,6 +70,49 @@ void heapProbe(const char* where) {
 #endif
 
 namespace pubg {
+namespace {
+
+int parseHotkeyVkFromMap(const std::unordered_map<std::string, std::string>& hotkeys,
+                         const std::string& name,
+                         const std::string& fallback) {
+    const auto it = hotkeys.find(name);
+    const auto& value = it != hotkeys.end() ? it->second : fallback;
+    const int vk = InputController::parseVirtualKey(value);
+    return vk ? vk : InputController::parseVirtualKey(fallback);
+}
+
+HotkeyManager::HotkeyCombo parseHotkeyComboFromMap(
+    const std::unordered_map<std::string, std::string>& hotkeys,
+    const std::string& name,
+    const std::string& fallback) {
+    const auto it = hotkeys.find(name);
+    const std::string& value = it != hotkeys.end() ? it->second : fallback;
+    HotkeyManager::HotkeyCombo combo;
+    auto parse = [](std::string part) {
+        part.erase(std::remove_if(part.begin(), part.end(), [](unsigned char c) { return std::isspace(c) != 0; }), part.end());
+        return InputController::parseVirtualKey(part);
+    };
+    size_t start = 0;
+    while (start <= value.size()) {
+        const size_t plus = value.find('+', start);
+        const std::string part = value.substr(start, plus == std::string::npos ? std::string::npos : plus - start);
+        const int vk = parse(part);
+        if (vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU) {
+            combo.modifiers.push_back(vk);
+        } else if (vk) {
+            combo.key = vk;
+        }
+        if (plus == std::string::npos) break;
+        start = plus + 1;
+    }
+    if (!combo.key) {
+        combo.key = InputController::parseVirtualKey(fallback);
+        combo.modifiers.clear();
+    }
+    return combo;
+}
+
+} // namespace
 
 App::App(ResourcePaths paths)
     : paths_(std::move(paths)),
@@ -221,14 +264,21 @@ std::string App::currentMarkerColor() const {
 }
 
 void App::registerHotkeys() {
-    hip_aim_key_ = hotkeyVk("hip_aim_key", "mouse_right");
-    input_.physical.setPassthroughProcess(config_.read([](const Json& data) {
-        return data.value("game_process", std::string("TslGame.exe"));
-    }));
     const auto configured_hotkeys = config_.hotkeys();
+    auto vkOf = [&](const char* name, const char* fallback) {
+        return parseHotkeyVkFromMap(configured_hotkeys, name, fallback);
+    };
+    auto comboOf = [&](const char* name, const char* fallback) {
+        return parseHotkeyComboFromMap(configured_hotkeys, name, fallback);
+    };
+    hip_aim_key_ = vkOf("hip_aim_key", "mouse_right");
+    input_.physical.setPassthroughProcess(config_.read([](const Json& data) {
+        const auto it = data.find("game_process");
+        return (it != data.end() && it->is_string()) ? it->get<std::string>() : std::string("TslGame.exe");
+    }));
     auto addPrimaryHotkey = [&](const char* action, auto callback) {
         if (configured_hotkeys.contains(action)) {
-            input_.physical.addHotkey(action, hotkeyCombo(action, ""), std::move(callback));
+            input_.physical.addHotkey(action, comboOf(action, ""), std::move(callback));
         }
     };
     addPrimaryHotkey("toggle_weapon_detection", [this] { toggleWeaponDetection(); });
@@ -240,7 +290,7 @@ void App::registerHotkeys() {
     addPrimaryHotkey("measure_map", [this] {
         handleMeasureMapHotkey();
     });
-    input_.physical.addStateWatcher("mortar_auto_aim", hotkeyVk("mortar_auto_aim", "mouse_right"), [this](bool pressed) {
+    input_.physical.addStateWatcher("mortar_auto_aim", vkOf("mortar_auto_aim", "mouse_right"), [this](bool pressed) {
         if (!pressed) {
             ++mortar_auto_aim_hold_session_;
             joinMortarAutoAimHoldWorker();
@@ -287,7 +337,7 @@ void App::registerHotkeys() {
             });
         }
     });
-    input_.physical.addHotkey("toggle_window", hotkeyCombo("toggle_window", "<home>"), [this] {
+    input_.physical.addHotkey("toggle_window", comboOf("toggle_window", "<home>"), [this] {
         if (auto* window = main_window_.load(std::memory_order_acquire)) {
             QMetaObject::invokeMethod(window, [this] {
                 if (auto* current = main_window_.load(std::memory_order_acquire)) {
@@ -296,7 +346,7 @@ void App::registerHotkeys() {
             }, Qt::QueuedConnection);
         }
     });
-    input_.physical.addHotkey("toggle_equipment", hotkeyCombo("toggle_equipment", ""), [this] {
+    input_.physical.addHotkey("toggle_equipment", comboOf("toggle_equipment", ""), [this] {
         const bool enabled = [this] {
             std::lock_guard lock(state_mutex_);
             return weapon_detection_enabled_;
@@ -310,8 +360,8 @@ void App::registerHotkeys() {
         if (auto* window = main_window_.load(std::memory_order_acquire))
             QMetaObject::invokeMethod(window, &ui::MainWindow::toggleIconCollection, Qt::QueuedConnection);
     });
-    input_.physical.addHotkey("marker_prev", hotkeyCombo("marker_prev", "<up>"), [this] { cycleMarkerColor(-1); });
-    input_.physical.addHotkey("marker_next", hotkeyCombo("marker_next", "<down>"), [this] { cycleMarkerColor(1); });
+    input_.physical.addHotkey("marker_prev", comboOf("marker_prev", "<up>"), [this] { cycleMarkerColor(-1); });
+    input_.physical.addHotkey("marker_next", comboOf("marker_next", "<down>"), [this] { cycleMarkerColor(1); });
     input_.physical.addStateWatcher("sg_peek_left", InputController::parseVirtualKey("q"), [this](bool pressed) {
         {
             std::lock_guard lock(state_mutex_);
@@ -334,7 +384,7 @@ void App::registerHotkeys() {
         }
         publishAiCombatContext();
     });
-    input_.physical.addStateWatcher("throw", hotkeyVk("throw", "b"), [this](bool pressed) {
+    input_.physical.addStateWatcher("throw", vkOf("throw", "b"), [this](bool pressed) {
         const bool should_throw = [this] {
             std::lock_guard lock(state_mutex_);
             return display_enabled_ && current_weapon_ == "Grenade";
@@ -412,14 +462,14 @@ void App::registerHotkeys() {
         publishAiCombatContext();
         publishAiActivation(input_.physical.isGameForeground());
     });
-    input_.physical.addStateWatcher("ai_aim_hold", hotkeyVk("ai_aim_hold", "mouse_right"), [this](bool pressed) {
+    input_.physical.addStateWatcher("ai_aim_hold", vkOf("ai_aim_hold", "mouse_right"), [this](bool pressed) {
         {
             std::lock_guard lock(state_mutex_);
             ai_aim_hold_pressed_ = pressed;
         }
         publishAiActivation(input_.physical.isGameForeground());
     });
-    input_.physical.addStateWatcher("cancel_map_helpers", hotkeyVk("open_large_map", "m"), [this](bool pressed) {
+    input_.physical.addStateWatcher("cancel_map_helpers", vkOf("open_large_map", "m"), [this](bool pressed) {
         if (!pressed) {
             return;
         }
@@ -439,7 +489,7 @@ void App::registerHotkeys() {
     input_.physical.addStateWatcher("mortar_interact", InputController::parseVirtualKey("f"), [this](bool pressed) {
         handleMortarInteractKey(pressed);
     });
-    input_.physical.addStateWatcher("manual_game_minimap", hotkeyVk("game_minimap", "n"), [this](bool pressed) {
+    input_.physical.addStateWatcher("manual_game_minimap", vkOf("game_minimap", "n"), [this](bool pressed) {
         handleManualGameMinimapToggle(pressed);
     });
     input_.physical.addStateWatcher("game_menu_escape", VK_ESCAPE, [this](bool pressed) {
@@ -615,40 +665,11 @@ void App::shutdown() noexcept {
 }
 
 int App::hotkeyVk(const std::string& name, const std::string& fallback) const {
-    const auto hotkeys = config_.hotkeys();
-    const auto it = hotkeys.find(name);
-    const auto& value = it != hotkeys.end() ? it->second : fallback;
-    const int vk = InputController::parseVirtualKey(value);
-    return vk ? vk : InputController::parseVirtualKey(fallback);
+    return parseHotkeyVkFromMap(config_.hotkeys(), name, fallback);
 }
 
 HotkeyManager::HotkeyCombo App::hotkeyCombo(const std::string& name, const std::string& fallback) const {
-    const auto hotkeys = config_.hotkeys();
-    const auto it = hotkeys.find(name);
-    const std::string value = it != hotkeys.end() ? it->second : fallback;
-    HotkeyManager::HotkeyCombo combo;
-    auto parse = [](std::string part) {
-        part.erase(std::remove_if(part.begin(), part.end(), [](unsigned char c) { return std::isspace(c) != 0; }), part.end());
-        return InputController::parseVirtualKey(part);
-    };
-    size_t start = 0;
-    while (start <= value.size()) {
-        const size_t plus = value.find('+', start);
-        const std::string part = value.substr(start, plus == std::string::npos ? std::string::npos : plus - start);
-        const int vk = parse(part);
-        if (vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU) {
-            combo.modifiers.push_back(vk);
-        } else if (vk) {
-            combo.key = vk;
-        }
-        if (plus == std::string::npos) break;
-        start = plus + 1;
-    }
-    if (!combo.key) {
-        combo.key = InputController::parseVirtualKey(fallback);
-        combo.modifiers.clear();
-    }
-    return combo;
+    return parseHotkeyComboFromMap(config_.hotkeys(), name, fallback);
 }
 
 void App::migrateLegacyDefaultHotkeys() {
@@ -748,27 +769,38 @@ void App::syncMarkerColorsFromConfig() {
 }
 
 void App::loadUiState() {
-    const Json ui = config_.read([](const Json& data) {
-        return data.value("ui_state", Json::object());
-    });
-    const Json switches = ui.value("switches", Json::object());
     std::string marker_color;
-    {
+    config_.read([&](const Json& data) {
         std::lock_guard lock(state_mutex_);
-        weapon_detection_enabled_ = switches.value("weapon_detection", true);
-        display_enabled_ = switches.value("display", false);
-        recoil_enabled_ = switches.value("recoil", false);
+        const auto ui = data.find("ui_state");
+        const Json* switches = nullptr;
+        const Json* assistants = nullptr;
+        if (ui != data.end() && !ui->is_null()) {
+            if (!ui->is_object()) {
+                throw std::invalid_argument("ui_state must be a JSON object");
+            }
+            if (const auto sw = ui->find("switches"); sw != ui->end() && !sw->is_null()) {
+                switches = &*sw;
+            }
+            if (const auto as = ui->find("assistants"); as != ui->end() && !as->is_null()) {
+                assistants = &*as;
+            }
+            if (const auto mc = ui->find("current_marker_color"); mc != ui->end() && mc->is_string()) {
+                current_marker_color_ = mc->get<std::string>();
+            }
+        }
+        weapon_detection_enabled_ = switches ? switches->value("weapon_detection", true) : true;
+        display_enabled_ = switches ? switches->value("display", false) : false;
+        recoil_enabled_ = switches ? switches->value("recoil", false) : false;
         // AI 瞄准每次进程启动均要求用户重新手动开启，不恢复上次运行态。
         ai_aim_enabled_ = false;
-        if (ui.contains("current_marker_color") && ui["current_marker_color"].is_string()) {
-            current_marker_color_ = ui["current_marker_color"].get<std::string>();
-        }
         marker_color = current_marker_color_;
-        const Json assistants = ui.value("assistants", Json::object());
-        for (auto& [key, value] : assistant_enabled_) {
-            value = assistants.value(key, value);
+        if (assistants) {
+            for (auto& [key, value] : assistant_enabled_) {
+                value = assistants->value(key, value);
+            }
         }
-    }
+    });
     if (throwables_) {
         throwables_->setSelectedColor(marker_color);
     }
@@ -1651,22 +1683,13 @@ bool App::canShowMapPointsNow() const {
 
 void App::updateAssistantRouting() {
     const auto revision = routing_publication_.issue();
-    bool display_enabled = false;
-    std::string current_weapon;
-    std::unordered_map<std::string, bool> assistant_enabled;
-    bool mortar_mounted = false;
-    bool special_display_active = false;
+    const bool c4_active = c4_->active();
+    AssistantRoute route;
     {
         std::lock_guard lock(state_mutex_);
-        display_enabled = display_enabled_;
-        current_weapon = current_weapon_;
-        assistant_enabled = assistant_enabled_;
-        mortar_mounted = mortar_mounted_;
-        special_display_active = special_display_active_;
+        route = routeAssistants(display_enabled_, special_display_active_, current_weapon_,
+                                assistant_enabled_, mortar_mounted_, c4_active);
     }
-
-    const auto route = routeAssistants(display_enabled, special_display_active, current_weapon,
-                                       assistant_enabled, mortar_mounted, c4_->active());
     routing_publication_.publishIfLatest(revision, [&] {
         c4_->setEnabled(route.c4);
         for (std::size_t i = 0; i < kScopedAssistants.size(); ++i)
@@ -1736,18 +1759,20 @@ void App::publishAiCombatContext() {
         std::lock_guard lock(state_mutex_);
         host.weapon = current_weapon_;
         host.stance = current_stance_;
-        host.equipment = equipment_;
+        if (const auto matched = recognizedEquipmentForWeapon(equipment_, host.weapon)) {
+            host.equipment.emplace(1, *matched);
+        }
         host.firing = left_pressed_;
         host.ads = right_pressed_;
         host.lean_left = lean_left_pressed_;
         host.lean_right = lean_right_pressed_;
+        host.disable_variable_high_zoom = !ai_aim_settings_.valid() ||
+            ai_aim_settings_.activation.disable_variable_high_zoom;
         ai_context_valid_ = false;
         source_revision = ++ai_context_source_revision_;
     }
 
-    host.weapon_supported = isAiAimWeapon(host.weapon);
-    host.disable_variable_high_zoom = !ai_aim_settings_.valid() ||
-        ai_aim_settings_.activation.disable_variable_high_zoom;
+    host.weapon_supported = !host.weapon.empty() && isAiAimWeapon(host.weapon);
     auto context = buildAiAimCombatContext(host);
     const bool context_valid = !context.weapon.empty();
     ai_aim_->updateCombatContext(std::move(context), source_revision);
@@ -1781,11 +1806,11 @@ void App::publishAiActivation(bool game_foreground) {
                       nowSeconds() < game_menu_input_suppress_until_;
         paused = shutting_down_.load(std::memory_order_acquire) || mortar_mounted_;
         context_valid = ai_context_valid_;
-        if (!paused && context_valid) {
+        if (enabled && !paused && context_valid) {
             weapon = current_weapon_;
         }
     }
-    paused = paused || !context_valid || !isAiAimWeapon(weapon);
+    paused = paused || !context_valid || (enabled && !isAiAimWeapon(weapon));
 
     pubg::ai_aim::ActivationState activation;
     activation.enabled = enabled;
@@ -2004,10 +2029,11 @@ void App::updateStatusHud() {
         marker = display && special_display_active_;
     }
     hud_publication_.publishIfLatest(revision, [&] {
+        const auto [peek_dir, peek_vis] = recoil_ ? recoil_->sgPeekHudState() : std::pair{0, false};
         status_hud_->updateState(weapon_detection, display, recoil, ai_aim,
                                  weapon, stance, color,
-                                 recoil_ ? recoil_->sgPeekDirection() : 0,
-                                 recoil_ && recoil_->shouldShowSgPeekDirection(),
+                                 peek_dir,
+                                 peek_vis,
                                  marker);
     });
 }
