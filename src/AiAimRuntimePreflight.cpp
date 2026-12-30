@@ -417,7 +417,7 @@ bool sha256File(
         error = "Cannot read AI runtime file for SHA-256: " + utf8Path(path);
         return false;
     }
-    std::vector<unsigned char> buffer(1024U * 1024U);
+    thread_local std::vector<unsigned char> buffer(1024U * 1024U);
     while (input) {
         if (stop.stop_requested()) {
             error = "AI runtime validation was cancelled";
@@ -443,12 +443,13 @@ bool sha256File(
         return false;
     }
 
-    std::ostringstream formatted;
-    formatted << std::uppercase << std::hex << std::setfill('0');
-    for (const unsigned char value : hash_bytes) {
-        formatted << std::setw(2) << static_cast<unsigned>(value);
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    digest.resize(hash_bytes.size() * 2);
+    for (std::size_t i = 0; i < hash_bytes.size(); ++i) {
+        const unsigned char value = hash_bytes[i];
+        digest[i * 2] = kHex[(value >> 4U) & 0x0FU];
+        digest[i * 2 + 1] = kHex[value & 0x0FU];
     }
-    digest = formatted.str();
     return true;
 }
 

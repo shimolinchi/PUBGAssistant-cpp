@@ -234,10 +234,15 @@ private:
             OrtArenaAllocator, OrtMemTypeDefault, &memory_info_));
     }
 
-    void createBaseSessionOptions() {
+    void createBaseSessionOptions(bool for_dml) {
         check(api_->CreateSessionOptions(&session_options_));
-        check(api_->SetSessionGraphOptimizationLevel(session_options_, ORT_ENABLE_BASIC));
-        check(api_->DisableMemPattern(session_options_));
+        check(api_->SetSessionGraphOptimizationLevel(session_options_, ORT_ENABLE_ALL));
+        if (for_dml) {
+            check(api_->DisableMemPattern(session_options_));
+            check(api_->SetSessionExecutionMode(session_options_, ORT_SEQUENTIAL));
+        } else {
+            check(api_->EnableMemPattern(session_options_));
+        }
     }
 
     void configureSessionOptions(bool request_dml) {
@@ -246,7 +251,7 @@ private:
             session_options_ = nullptr;
         }
         dml_enabled_ = false;
-        createBaseSessionOptions();
+        createBaseSessionOptions(request_dml);
         if (!request_dml) {
             return;
         }
@@ -254,6 +259,9 @@ private:
             if (!config_.allow_cpu_fallback) {
                 throw std::runtime_error("ONNX Runtime does not export the DirectML provider");
             }
+            api_->ReleaseSessionOptions(session_options_);
+            session_options_ = nullptr;
+            createBaseSessionOptions(false);
             return;
         }
         if (OrtStatus* status = append_dml_(session_options_, config_.dml_device_index)) {
@@ -265,7 +273,7 @@ private:
             }
             api_->ReleaseSessionOptions(session_options_);
             session_options_ = nullptr;
-            createBaseSessionOptions();
+            createBaseSessionOptions(false);
             return;
         }
         dml_enabled_ = true;
@@ -328,24 +336,42 @@ private:
         }
 
         const bool is_rgbOrder = frame.format == PixelFormat::Rgb8;
-        x_byte_offsets_.resize(static_cast<std::size_t>(output_width));
-        for (int x = 0; x < output_width; ++x) {
-            const int source_x = std::min(
-                frame.width - 1,
-                static_cast<int>((static_cast<std::int64_t>(x) * frame.width) / output_width));
-            x_byte_offsets_[static_cast<std::size_t>(x)] =
-                static_cast<std::size_t>(source_x) * static_cast<std::size_t>(channels);
+        if (cached_src_w_ != frame.width || cached_dst_w_ != output_width ||
+            cached_channels_ != channels) {
+            x_byte_offsets_.resize(static_cast<std::size_t>(output_width));
+            for (int x = 0; x < output_width; ++x) {
+                const int source_x = std::min(
+                    frame.width - 1,
+                    static_cast<int>((static_cast<std::int64_t>(x) * frame.width) / output_width));
+                x_byte_offsets_[static_cast<std::size_t>(x)] =
+                    static_cast<std::size_t>(source_x) * static_cast<std::size_t>(channels);
+            }
+            cached_src_w_ = frame.width;
+            cached_dst_w_ = output_width;
+            cached_channels_ = channels;
+        }
+        if (cached_src_h_ != frame.height || cached_dst_h_ != output_height ||
+            cached_stride_ != frame.stride) {
+            y_row_offsets_.resize(static_cast<std::size_t>(output_height));
+            for (int y = 0; y < output_height; ++y) {
+                const int source_y = std::min(
+                    frame.height - 1,
+                    static_cast<int>((static_cast<std::int64_t>(y) * frame.height) / output_height));
+                y_row_offsets_[static_cast<std::size_t>(y)] =
+                    static_cast<std::size_t>(source_y) * static_cast<std::size_t>(frame.stride);
+            }
+            cached_src_h_ = frame.height;
+            cached_dst_h_ = output_height;
+            cached_stride_ = frame.stride;
         }
         float* r_plane = input_tensor_.data();
         float* g_plane = r_plane + plane;
         float* b_plane = g_plane + plane;
         const std::size_t* x_offsets = x_byte_offsets_.data();
+        const std::size_t* y_offsets = y_row_offsets_.data();
         if (is_rgbOrder) {
             for (int y = 0; y < output_height; ++y) {
-                const int source_y = std::min(
-                    frame.height - 1,
-                    static_cast<int>((static_cast<std::int64_t>(y) * frame.height) / output_height));
-                const auto* row = bytes + static_cast<std::size_t>(source_y) * frame.stride;
+                const auto* row = bytes + y_offsets[y];
                 const std::size_t row_base = static_cast<std::size_t>(y) * output_width;
                 for (int x = 0; x < output_width; ++x) {
                     const auto* pixel = row + x_offsets[x];
@@ -356,10 +382,7 @@ private:
             }
         } else {
             for (int y = 0; y < output_height; ++y) {
-                const int source_y = std::min(
-                    frame.height - 1,
-                    static_cast<int>((static_cast<std::int64_t>(y) * frame.height) / output_height));
-                const auto* row = bytes + static_cast<std::size_t>(source_y) * frame.stride;
+                const auto* row = bytes + y_offsets[y];
                 const std::size_t row_base = static_cast<std::size_t>(y) * output_width;
                 for (int x = 0; x < output_width; ++x) {
                     const auto* pixel = row + x_offsets[x];
@@ -409,6 +432,13 @@ private:
     bool dml_enabled_ = false;
     std::vector<float> input_tensor_;
     std::vector<std::size_t> x_byte_offsets_;
+    std::vector<std::size_t> y_row_offsets_;
+    int cached_src_w_ = 0;
+    int cached_src_h_ = 0;
+    int cached_dst_w_ = 0;
+    int cached_dst_h_ = 0;
+    int cached_channels_ = 0;
+    int cached_stride_ = 0;
 };
 
 } // namespace

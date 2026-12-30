@@ -13,11 +13,14 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace pubg::ai_aim {
 namespace {
@@ -49,6 +52,61 @@ float fp16ToFloat(std::uint16_t h) noexcept {
     float out = 0.0f;
     std::memcpy(&out, &bits, sizeof(out));
     return out;
+}
+
+const std::vector<float>& fp16FloatLut() {
+    static const auto lut = [] {
+        std::vector<float> table(65536);
+        for (std::size_t i = 0; i < table.size(); ++i) {
+            table[i] = fp16ToFloat(static_cast<std::uint16_t>(i));
+        }
+        return table;
+    }();
+    return lut;
+}
+
+float querySdrWhiteScale(const WCHAR* device_name) noexcept {
+    if (!device_name || device_name[0] == L'\0') {
+        return 1.0f;
+    }
+    UINT32 path_count = 0;
+    UINT32 mode_count = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS ||
+        path_count == 0) {
+        return 1.0f;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+    if (QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr) !=
+        ERROR_SUCCESS) {
+        return 1.0f;
+    }
+    for (UINT32 i = 0; i < path_count; ++i) {
+        const auto& path = paths[i];
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header = {
+            DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            sizeof(source),
+            path.sourceInfo.adapterId,
+            path.sourceInfo.id,
+        };
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS ||
+            _wcsicmp(source.viewGdiDeviceName, device_name) != 0) {
+            continue;
+        }
+        DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
+        white.header = {
+            DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+            sizeof(white),
+            path.targetInfo.adapterId,
+            path.targetInfo.id,
+        };
+        if (DisplayConfigGetDeviceInfo(&white.header) == ERROR_SUCCESS && white.SDRWhiteLevel > 0) {
+            return static_cast<float>(white.SDRWhiteLevel) / 1000.0f;
+        }
+    }
+    return 1.0f;
 }
 
 const std::array<std::uint8_t, 4097>& srgbLut() noexcept {
@@ -197,11 +255,18 @@ public:
         auto* dst_base = reinterpret_cast<std::uint8_t*>(frame.pixels.data());
         if (desktop_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
             desktop_desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM) {
-            for (int row = 0; row < frame.height; ++row) {
+            if (mapped.RowPitch == static_cast<UINT>(frame.stride)) {
                 std::memcpy(
-                    dst_base + static_cast<std::size_t>(row) * frame.stride,
-                    source + static_cast<std::size_t>(row) * mapped.RowPitch,
-                    static_cast<std::size_t>(frame.stride));
+                    dst_base,
+                    source,
+                    static_cast<std::size_t>(frame.stride) * static_cast<std::size_t>(frame.height));
+            } else {
+                for (int row = 0; row < frame.height; ++row) {
+                    std::memcpy(
+                        dst_base + static_cast<std::size_t>(row) * frame.stride,
+                        source + static_cast<std::size_t>(row) * mapped.RowPitch,
+                        static_cast<std::size_t>(frame.stride));
+                }
             }
         } else if (desktop_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
             for (int row = 0; row < frame.height; ++row) {
@@ -231,20 +296,27 @@ public:
                 }
             }
         } else if (desktop_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+            if (acquired_at >= next_white_refresh_) {
+                sdr_white_scale_ = std::max(0.1f, querySdrWhiteScale(output_desc_.DeviceName));
+                next_white_refresh_ = acquired_at + std::chrono::seconds(2);
+            }
+            const float inv_white = 1.0f / sdr_white_scale_;
+            const float* fp16_lut = fp16FloatLut().data();
             const auto& lut = srgbLut();
             for (int row = 0; row < frame.height; ++row) {
                 const auto* src_row = reinterpret_cast<const std::uint16_t*>(
                     source + static_cast<std::size_t>(row) * mapped.RowPitch);
                 auto* dst_row = dst_base + static_cast<std::size_t>(row) * frame.stride;
                 for (int col = 0; col < frame.width; ++col) {
-                    const float r = fp16ToFloat(src_row[col * 4 + 0]);
-                    const float g = fp16ToFloat(src_row[col * 4 + 1]);
-                    const float b = fp16ToFloat(src_row[col * 4 + 2]);
+                    const float r = fp16_lut[src_row[col * 4 + 0]] * inv_white;
+                    const float g = fp16_lut[src_row[col * 4 + 1]] * inv_white;
+                    const float b = fp16_lut[src_row[col * 4 + 2]] * inv_white;
                     const float peak = std::max({r, g, b});
                     const float gain = peak > 0.9f ? (1.0f - 0.01f / (peak - 0.8f)) / peak : 1.0f;
-                    const auto toSrgb = [&](float v) -> std::uint8_t {
-                        const float clamped = std::isfinite(v) ? std::clamp(v * gain, 0.0f, 1.0f) : 0.0f;
-                        return lut[static_cast<std::size_t>(std::lround(clamped * 4096.0f))];
+                    const auto toSrgb = [&](float v) noexcept -> std::uint8_t {
+                        const float scaled = v * gain;
+                        const float clamped = std::isfinite(scaled) ? std::clamp(scaled, 0.0f, 1.0f) : 0.0f;
+                        return lut[static_cast<std::size_t>(clamped * 4096.0f + 0.5f)];
                     };
                     dst_row[col * 4 + 0] = toSrgb(b);
                     dst_row[col * 4 + 1] = toSrgb(g);
@@ -267,7 +339,8 @@ private:
         if (!selectOutput(factory.Get())) {
             return false;
         }
-        if (output_desc_.Rotation != DXGI_MODE_ROTATION_IDENTITY) {
+        if (output_desc_.Rotation != DXGI_MODE_ROTATION_IDENTITY &&
+            output_desc_.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
             return false;
         }
 
@@ -437,6 +510,8 @@ private:
         roi_left_ = 0;
         roi_top_ = 0;
         staging_format_ = DXGI_FORMAT_UNKNOWN;
+        sdr_white_scale_ = 1.0f;
+        next_white_refresh_ = {};
     }
 
     DxgiFrameSourceConfig config_;
@@ -452,6 +527,8 @@ private:
     int roi_left_ = 0;
     int roi_top_ = 0;
     DXGI_FORMAT staging_format_ = DXGI_FORMAT_UNKNOWN;
+    float sdr_white_scale_ = 1.0f;
+    Clock::time_point next_white_refresh_{};
     std::uint64_t sequence_ = 0;
 };
 

@@ -44,6 +44,17 @@ float halfToFloat(std::uint16_t h) noexcept {
     std::memcpy(&out, &bits, sizeof(out));
     return out;
 }
+
+const std::vector<float>& halfFloatLut() {
+    static const auto lut = [] {
+        std::vector<float> table(65536);
+        for (std::size_t i = 0; i < table.size(); ++i) {
+            table[i] = halfToFloat(static_cast<std::uint16_t>(i));
+        }
+        return table;
+    }();
+    return lut;
+}
 } // namespace
 
 cv::Mat iconSrgbFromScRgb(const cv::Mat& rgbaHalf, float sdrWhiteScale) {
@@ -56,22 +67,24 @@ cv::Mat iconSrgbFromScRgb(const cv::Mat& rgbaHalf, float sdrWhiteScale) {
         }
         return lut;
     }();
+    const float* fp16_lut = halfFloatLut().data();
     const float invWhite = 1.0f / sdrWhiteScale;
     cv::Mat bgr(rgbaHalf.size(), CV_8UC3);
     for (int y = 0; y < rgbaHalf.rows; ++y) {
         const auto* src = reinterpret_cast<const std::uint16_t*>(rgbaHalf.ptr(y));
         auto* out = bgr.ptr<cv::Vec3b>(y);
         for (int x = 0; x < rgbaHalf.cols; ++x) {
-            const float r = halfToFloat(src[x * 4 + 0]) * invWhite;
-            const float g = halfToFloat(src[x * 4 + 1]) * invWhite;
-            const float b = halfToFloat(src[x * 4 + 2]) * invWhite;
+            const float r = fp16_lut[src[x * 4 + 0]] * invWhite;
+            const float g = fp16_lut[src[x * 4 + 1]] * invWhite;
+            const float b = fp16_lut[src[x * 4 + 2]] * invWhite;
             const float rgb[3] = {r, g, b};
             // Preserve SDR midtones and hue. Roll off only the brightest tenth and HDR highlights.
             const float peak = std::max({r, g, b});
             const float gain = peak > 0.9f ? (1.f - 0.01f / (peak - 0.8f)) / peak : 1.f;
             for (int c = 0; c < 3; ++c) {
                 const float v = rgb[2 - c] * gain;
-                out[x][c] = srgb[cvRound((std::isfinite(v) ? std::clamp(v, 0.f, 1.f) : 0.f) * 8192)];
+                const float clamped = std::isfinite(v) ? std::clamp(v, 0.f, 1.f) : 0.f;
+                out[x][c] = srgb[static_cast<std::size_t>(clamped * 8192.f + 0.5f)];
             }
         }
     }

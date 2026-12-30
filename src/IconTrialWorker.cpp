@@ -51,8 +51,12 @@ bool IconTrialWorker::gameForeground() {
         DWORD size = static_cast<DWORD>(std::size(name));
         const bool ok = QueryFullProcessImageNameW(handle, 0, name, &size);
         CloseHandle(handle);
-        is_game = ok && QString::fromWCharArray(name, static_cast<qsizetype>(size))
-                            .endsWith("\\TslGame.exe", Qt::CaseInsensitive);
+        if (ok && size > 0) {
+            const QString full = QString::fromWCharArray(name, static_cast<qsizetype>(size));
+            const qsizetype slash = std::max(full.lastIndexOf(QLatin1Char('\\')), full.lastIndexOf(QLatin1Char('/')));
+            const QStringView base = slash >= 0 ? QStringView(full).mid(slash + 1) : QStringView(full);
+            is_game = base.compare(QLatin1StringView("TslGame.exe"), Qt::CaseInsensitive) == 0;
+        }
     }
     {
         std::lock_guard lock(cache_mutex);

@@ -46,7 +46,7 @@ if(WIN32 AND PUBG_AI_AIM_ENABLE_WINDOWS_BACKENDS)
         UNICODE
         _UNICODE
     )
-    target_link_libraries(pubg_ai_aim PRIVATE d3d11 dxgi)
+    target_link_libraries(pubg_ai_aim PRIVATE d3d11 dxgi user32)
 else()
     target_sources(pubg_ai_aim PRIVATE src/WindowsAdaptersStub.cpp)
 endif()
