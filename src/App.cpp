@@ -1066,9 +1066,28 @@ void App::applyWeaponUpdate(const WeaponReading& reading) {
 }
 
 void App::updateEquipment(const std::map<int, WeaponSlotInfo>& equipment_slots) {
+    auto sameSlotSemantics = [](const WeaponSlotInfo& a, const WeaponSlotInfo& b) {
+        return a.name == b.name && a.scope == b.scope && a.grip == b.grip &&
+               a.muzzle == b.muzzle && a.stock == b.stock;
+    };
+    bool semantics_changed = false;
     {
         std::lock_guard lock(state_mutex_);
+        if (equipment_.size() != equipment_slots.size()) {
+            semantics_changed = true;
+        } else {
+            for (const auto& [slot, info] : equipment_slots) {
+                const auto existing = equipment_.find(slot);
+                if (existing == equipment_.end() || !sameSlotSemantics(existing->second, info)) {
+                    semantics_changed = true;
+                    break;
+                }
+            }
+        }
         equipment_ = equipment_slots;
+    }
+    if (!semantics_changed) {
+        return;
     }
     if (status_hud_) {
         status_hud_->setEquipment(equipment_slots);

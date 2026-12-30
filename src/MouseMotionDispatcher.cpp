@@ -94,6 +94,12 @@ public:
     void closeAndFence(MotionSource source) noexcept {
         std::unique_lock lock(mutex_);
         SourceState& state = sources_[sourceIndex(source)];
+        const std::uint32_t bit = sourceBit(source);
+        if (!state.open && !state.pending.present && (in_flight_sources_ & bit) == 0) {
+            state.residual_x = 0.0;
+            state.residual_y = 0.0;
+            return;
+        }
         const std::uint64_t closing_epoch = state.epoch;
         ++state.epoch;
         state.open = false;
@@ -101,9 +107,8 @@ public:
         state.residual_x = 0.0;
         state.residual_y = 0.0;
         cv_.notify_all();
-        const std::uint32_t bit = sourceBit(source);
         const std::size_t index = sourceIndex(source);
-        fence_cv_.wait(lock, [&] {
+        waitFenceLocked(lock, [&] {
             // A concurrent open() starts a strictly newer epoch. Its work is not
             // part of this fence and must neither delay nor be reset by it.
             return (in_flight_sources_ & bit) == 0 ||
@@ -172,7 +177,7 @@ public:
             sources_[index].pending = {};
         }
         cv_.notify_all();
-        fence_cv_.wait(lock, [&] { return (in_flight_sources_ & ~allowed) == 0; });
+        waitFenceLocked(lock, [&] { return (in_flight_sources_ & ~allowed) == 0; });
         for (std::size_t index = 0; index < sources_.size(); ++index) {
             if (index == sourceIndex(source)) {
                 continue;
@@ -216,7 +221,7 @@ public:
             }
             cv_.notify_all();
             exclusive_cv_.notify_all();
-            fence_cv_.wait(lock, [&] { return in_flight_sources_ == 0; });
+            waitFenceLocked(lock, [&] { return in_flight_sources_ == 0; });
         }
         std::lock_guard join_lock(join_mutex_);
         if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
@@ -256,6 +261,19 @@ private:
         double residual_x = 0.0;
         double residual_y = 0.0;
     };
+
+    template <typename Predicate>
+    void waitFenceLocked(std::unique_lock<std::mutex>& lock, Predicate&& predicate) {
+        if (predicate()) {
+            return;
+        }
+        ++fence_waiters_;
+        struct WaiterGuard {
+            std::uint32_t& count;
+            ~WaiterGuard() noexcept { --count; }
+        } guard{fence_waiters_};
+        fence_cv_.wait(lock, std::forward<Predicate>(predicate));
+    }
 
     bool hasPendingLocked() const noexcept {
         for (std::size_t index = 0; index < sources_.size(); ++index) {
@@ -331,7 +349,7 @@ private:
             const int output_x = clampedToInt(combined_x);
             const int output_y = clampedToInt(combined_y);
             in_flight_sources_ = batch_sources;
-            const std::shared_ptr<IMouseMotionBackend> backend = backend_;
+            IMouseMotionBackend* const backend = backend_.get();
             lock.unlock();
 
             std::uint32_t error_code = 0;
@@ -347,11 +365,15 @@ private:
                 ++snapshot_.backend_failures;
                 snapshot_.last_error_code = error_code;
             }
-            fence_cv_.notify_all();
+            if (fence_waiters_ != 0) {
+                fence_cv_.notify_all();
+            }
         }
         in_flight_sources_ = 0;
         in_flight_epochs_.fill(0);
-        fence_cv_.notify_all();
+        if (fence_waiters_ != 0) {
+            fence_cv_.notify_all();
+        }
     }
 
     mutable std::mutex mutex_;
@@ -364,8 +386,9 @@ private:
     std::optional<MotionSource> exclusive_source_;
     std::uint64_t last_lease_id_ = 0;
     std::uint32_t in_flight_sources_ = 0;
+    std::uint32_t fence_waiters_ = 0;
     std::array<std::uint64_t, kSourceCount> in_flight_epochs_{};
-    std::shared_ptr<IMouseMotionBackend> backend_;
+    const std::shared_ptr<IMouseMotionBackend> backend_;
     MouseMotionDispatcherSnapshot snapshot_{};
     std::thread worker_;
 };

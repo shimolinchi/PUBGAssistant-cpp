@@ -229,14 +229,21 @@ bool EquipmentDetector::detectWeaponNumber(IFrameCapture& capture, int slot, con
     thread_local cv::Mat resized, gray, res;
     cv::resize(bgr, resized, {32, 32});
     cv::cvtColor(resized, gray, cv::COLOR_BGR2GRAY);
-    for (const auto& [_, tpl] : number_templates_) {
+    auto matchesTemplate = [&](const cv::Mat& tpl) {
         if (tpl.rows > gray.rows || tpl.cols > gray.cols) {
-            continue;
+            return false;
         }
         cv::matchTemplate(gray, tpl, res, cv::TM_CCOEFF_NORMED);
         double max_val = 0.0;
         cv::minMaxLoc(res, nullptr, &max_val);
-        if (max_val >= 0.5) {
+        return max_val >= 0.5;
+    };
+    if (const auto preferred = number_templates_.find(slot);
+        preferred != number_templates_.end() && matchesTemplate(preferred->second)) {
+        return true;
+    }
+    for (const auto& [tpl_slot, tpl] : number_templates_) {
+        if (tpl_slot != slot && matchesTemplate(tpl)) {
             return true;
         }
     }

@@ -17,17 +17,27 @@ namespace pubg {
 #ifdef _WIN32
 namespace {
 ULONG_PTR g_gdiplus_token = 0;
+std::atomic_bool g_gdiplus_ready{false};
 std::mutex g_gdiplus_mutex;
 constexpr UINT kOverlayRenderMessage = WM_APP + 0x431;
 constexpr UINT kOverlayShowMessage = WM_APP + 0x432;
 
-void ensureGdiplus() {
-    std::lock_guard lock(g_gdiplus_mutex);
+void ensureGdiplusLocked() {
     if (g_gdiplus_token) {
         return;
     }
     Gdiplus::GdiplusStartupInput input;
-    Gdiplus::GdiplusStartup(&g_gdiplus_token, &input, nullptr);
+    if (Gdiplus::GdiplusStartup(&g_gdiplus_token, &input, nullptr) == Gdiplus::Ok && g_gdiplus_token) {
+        g_gdiplus_ready.store(true, std::memory_order_release);
+    }
+}
+
+void ensureGdiplus() {
+    if (g_gdiplus_ready.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard lock(g_gdiplus_mutex);
+    ensureGdiplusLocked();
 }
 
 Gdiplus::Color gdipColor(const cv::Scalar& bgr, int alpha) {
@@ -211,7 +221,8 @@ struct CachedGdipFonts {
         int tenths = 0;
         std::unique_ptr<Gdiplus::Font> font;
     };
-    Slot slots[2]{};
+    static constexpr int kSlotCount = 8;
+    Slot slots[kSlotCount]{};
     int next_slot = 0;
 
     Gdiplus::Font* getFont(double font_size) {
@@ -236,7 +247,7 @@ struct CachedGdipFonts {
             return nullptr;
         }
         auto& target = slots[next_slot];
-        next_slot = (next_slot + 1) % 2;
+        next_slot = (next_slot + 1) % kSlotCount;
         target.tenths = tenths;
         target.font = std::move(candidate);
         return target.font.get();
@@ -433,8 +444,8 @@ void OverlayWindow::renderLayered() {
     if (!hwnd_ || destroying_.load() || width_ <= 0 || height_ <= 0) {
         return;
     }
-    ensureGdiplus();
     std::lock_guard render_lock(g_gdiplus_mutex);
+    ensureGdiplusLocked();
 
     std::vector<OverlayCommand> commands;
     {

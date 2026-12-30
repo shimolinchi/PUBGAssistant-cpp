@@ -72,7 +72,7 @@ KeyResult KeyOutput::release(KeySource source, int key, bool existing) {
 }
 
 void KeyOutput::retryReleases() {
-    if (!retry_needed_.exchange(false)) return;
+    if (!retry_needed_.load(std::memory_order_acquire) || !retry_needed_.exchange(false)) return;
     std::lock_guard lock(mutex_);
     for (int key = 1; key < 256; ++key) {
         auto& k = keys_[key];
