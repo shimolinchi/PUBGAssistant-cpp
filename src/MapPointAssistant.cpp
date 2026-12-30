@@ -1,5 +1,6 @@
 #include "MapPointAssistant.hpp"
 #include "MapGeometry.hpp"
+#include <array>
 
 namespace pubg {
 
@@ -126,8 +127,9 @@ void MapPointAssistant::render() {
             }
             has_map_object = true;
             const Json& data = *data_ptr;
-            const std::vector<std::string> group_order{"vehicles", "planes", "rooms", "other"};
-            for (const auto& group : group_order) {
+            static constexpr std::array<const char*, 4> group_order{"vehicles", "planes", "rooms", "other"};
+            for (const char* group_name : group_order) {
+                const std::string group(group_name);
                 const auto enabled_it = groups.find(group);
                 if (enabled_it == groups.end() || !enabled_it->second) {
                     continue;

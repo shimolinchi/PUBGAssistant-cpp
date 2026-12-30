@@ -159,7 +159,9 @@ void MinimapRadar::run() {
             for (auto item : candidates) {
                 bool too_close = false;
                 for (const auto& existing : nms) {
-                    if (std::hypot(item.x - existing.x, item.y - existing.y) < 8.0) {
+                    const double dx = item.x - existing.x;
+                    const double dy = item.y - existing.y;
+                    if (dx * dx + dy * dy < 64.0) {
                         too_close = true;
                         break;
                     }

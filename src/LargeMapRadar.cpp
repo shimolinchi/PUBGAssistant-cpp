@@ -56,15 +56,22 @@ void LargeMapRadar::setDisplay(bool visible) {
 
 void LargeMapRadar::setMarkerColors(std::vector<MarkerColor> colors) {
     std::string prompt;
+    bool requeue = false;
     {
         std::lock_guard lock(mutex_);
         colors_ = std::move(colors);
         ++epoch_;
-        if (calculating_) { job_epoch_ = epoch_.load(); job_pending_ = true; }
+        if (calculating_) {
+            job_epoch_ = epoch_.load();
+            job_pending_ = true;
+            requeue = true;
+        }
         prompt = waiting_click_ ? "点击大地图中的自己位置"
                                 : (calculating_ ? "计算中..." : active_prompt_);
     }
-    cv_.notify_one();
+    if (requeue) {
+        cv_.notify_one();
+    }
     renderHud(prompt);
 }
 
@@ -258,7 +265,7 @@ void LargeMapRadar::processSingleFrame(int player_x, int player_y, std::uint64_t
         renderHud("截图失败", epoch);
         return;
     }
-    cv::Mat hsv;
+    thread_local cv::Mat hsv;
     cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
     DistanceMap next;
     const auto scale = layout->scales.find("largemap_1km_px");
@@ -272,7 +279,7 @@ void LargeMapRadar::processSingleFrame(int player_x, int player_y, std::uint64_t
         std::lock_guard lock(mutex_);
         colors = colors_;
     }
-    cv::Mat mask;
+    thread_local cv::Mat mask;
     for (const auto& color : colors) {
         cv::inRange(hsv, color.lower_hsv, color.upper_hsv, mask);
         double best_score = 0;
