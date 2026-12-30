@@ -96,13 +96,13 @@ WeaponDetector::Match WeaponDetector::identifyOnce(IFrameCapture& capture, IconM
         if (worker_.stopRequested() || method != model_requested_.load() || layout != regions_.layoutSnapshot()) return {};
         return {allowed(name) ? name : std::string{}, score, true};
     }
-    thread_local cv::Mat resized, res;
+    thread_local cv::Mat resized, gray_scratch, current, res;
     const cv::Mat* source = &bgr;
     if (bgr.cols != target_w_ || bgr.rows != target_h_) {
         cv::resize(bgr, resized, {target_w_, target_h_});
         source = &resized;
     }
-    cv::Mat current = TemplateMatcher::preprocessWeapon(*source);
+    TemplateMatcher::preprocessWeapon(*source, gray_scratch, current);
     if (cv::countNonZero(current) < 5) {
         return {"", 0.0, layout == regions_.layoutSnapshot()};
     }
@@ -227,8 +227,7 @@ void WeaponDetector::run() {
             reset_rate();
             if (resetObservation()) if (auto cb = callbackCopy()) cb("", 0.0);
         });
-        if (worker_.stopRequested()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(model_mode == IconMethod::Hosted ? 1 : model_mode != IconMethod::Template ? std::min(10, fps_) : fps_, nowSeconds() - start)));
+        if (!worker_.waitFor(std::chrono::milliseconds(sleepMsForFps(model_mode == IconMethod::Hosted ? 1 : model_mode != IconMethod::Template ? std::min(10, fps_) : fps_, nowSeconds() - start)))) break;
     }
     reset_rate();
 }

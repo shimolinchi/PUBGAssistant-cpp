@@ -113,15 +113,14 @@ void ElevationRadar::run() {
             std::lock_guard lock(mutex_);
             if (colors_revision != colors_revision_ || layout != regions_.layoutSnapshot()) return;
             published_layout_ = layout;
-            elevations_ = next;
+            elevations_ = std::move(next);
         }
         if (display_) {
             overlay_.setCommands(std::move(cmds));
         }
         overlay_.pumpMessages();
         }, [&] { capture.reset(); clearObservation(); });
-        if (worker_.stopRequested()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)));
+        if (!worker_.waitFor(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)))) break;
     }
 }
 

@@ -200,13 +200,12 @@ void MinimapRadar::run() {
             if (colors_revision != colors_revision_ || layout != regions_.layoutSnapshot()) return;
             published_layout_ = layout;
             latest_ = found;
-            distances_ = distances;
+            distances_ = std::move(distances);
         }
         draw(found, *rect);
         overlay_.pumpMessages();
         }, [&] { capture.reset(); clearObservation(); });
-        if (worker_.stopRequested()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)));
+        if (!worker_.waitFor(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)))) break;
     }
 }
 

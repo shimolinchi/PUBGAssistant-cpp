@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
@@ -140,18 +141,24 @@ std::pair<std::string, double> WeaponIconModel::classify(const cv::Mat& bgr) con
     const float* bias_ptr = offsets_.ptr<float>(0);
     constexpr int pooled_cols = width / pool;
     constexpr int pooled_rows = height / pool;
-    for (int channel = 0; channel < channels; ++channel) {
-        const float bias = bias_ptr[channel];
-        for (int py = 0; py < pooled_rows; ++py) {
-            for (int px = 0; px < pooled_cols; ++px) {
-                float peak = 0.0f;
-                for (int dy = 0; dy < pool; ++dy) {
-                    const int row_base = (py * pool + dy) * width + px * pool;
-                    for (int dx = 0; dx < pool; ++dx) {
-                        peak = std::max(peak, conv_out.ptr<float>(row_base + dx)[channel] + bias);
+    for (int py = 0; py < pooled_rows; ++py) {
+        for (int px = 0; px < pooled_cols; ++px) {
+            std::array<float, channels> peaks;
+            peaks.fill(-std::numeric_limits<float>::infinity());
+            for (int dy = 0; dy < pool; ++dy) {
+                const int row_base = (py * pool + dy) * width + px * pool;
+                for (int dx = 0; dx < pool; ++dx) {
+                    const float* row = conv_out.ptr<float>(row_base + dx);
+                    for (int c = 0; c < channels; ++c) {
+                        peaks[static_cast<std::size_t>(c)] =
+                            std::max(peaks[static_cast<std::size_t>(c)], row[c]);
                     }
                 }
-                *dst++ = peak;
+            }
+            const int cell_index = py * pooled_cols + px;
+            for (int c = 0; c < channels; ++c) {
+                dst[c * pooled_area + cell_index] =
+                    std::max(0.0f, peaks[static_cast<std::size_t>(c)] + bias_ptr[c]);
             }
         }
     }

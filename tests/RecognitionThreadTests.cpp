@@ -58,9 +58,22 @@ void testConcurrentControlAndRecovery() {
     worker.stop();const auto health=worker.health();
     require(health.failures==2 && health.last_failure=="injected callback error","failure diagnostics lost errors");
 }
+void testInterruptibleWaitFor() {
+    pubg::RecognitionThread worker("test-waitfor");
+    std::atomic_bool sleeping{false};
+    require(worker.setEnabled(true,[&] {
+        sleeping.store(true, std::memory_order_release);
+        (void)worker.waitFor(5s);
+    },[] {}),"waitFor worker failed to start");
+    require(wait([&]{return sleeping.load(std::memory_order_acquire);}),"worker did not enter waitFor");
+    const auto t0=std::chrono::steady_clock::now();
+    worker.stop();
+    const auto elapsed=std::chrono::steady_clock::now()-t0;
+    require(elapsed<250ms && !worker.enabled(),"waitFor was not interrupted promptly by stop()");
+}
 }
 int main() {
-    try {testStopFencesWorker();testCallbackStopAndHostRestart();testConcurrentControlAndRecovery();
+    try {testStopFencesWorker();testCallbackStopAndHostRestart();testConcurrentControlAndRecovery();testInterruptibleWaitFor();
         std::cout<<"Recognition lifecycle fences, callback stop, restart, concurrency and exception recovery passed\n";return 0;
     } catch(const std::exception& error) {std::cerr<<error.what()<<'\n';return 1;}
 }

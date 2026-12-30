@@ -108,8 +108,7 @@ void GestureIdentifier::run() {
             capture.reset();
             if (resetObservation()) if (auto cb = callbackCopy()) cb("", 0.0);
         });
-        if (worker_.stopRequested()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)));
+        if (!worker_.waitFor(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)))) break;
     }
 }
 

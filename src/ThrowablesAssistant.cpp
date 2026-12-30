@@ -152,8 +152,28 @@ void ThrowablesAssistant::onThrowKey(bool pressed) {
             return;
         }
         const double distance = found->second;
-        const auto cfg = config_.read([](const Json& root) { return root.value("throwables_config", Json::object()); });
-        const auto settings = parseThrowableSettings(cfg);
+        struct ThrowActionConfig {
+            ThrowableSettings settings;
+            std::array<bool, 3> mode_configured{};
+        };
+        const auto action_cfg = config_.read([](const Json& root) {
+            ThrowActionConfig out;
+            const auto it = root.find("throwables_config");
+            const Json empty = Json::object();
+            const Json& cfg = (it != root.end() && it->is_object()) ? *it : empty;
+            out.settings = parseThrowableSettings(cfg);
+            constexpr const char* x[] = {"calib_dists", "jump_calib_dists", "run_jump_calib_dists"};
+            constexpr const char* y[] = {"calib_times", "jump_calib_times", "run_jump_calib_times"};
+            for (int m = 0; m < 3; ++m) {
+                const auto x_it = cfg.find(x[m]);
+                const auto y_it = cfg.find(y[m]);
+                out.mode_configured[static_cast<std::size_t>(m)] =
+                    x_it != cfg.end() && x_it->is_array() && !x_it->empty() &&
+                    y_it != cfg.end() && y_it->is_array() && !y_it->empty();
+            }
+            return out;
+        });
+        const auto& settings = action_cfg.settings;
         if (distance < settings.normal_min) {
             showWarning("距离太近，无法瞬爆");
             return;
@@ -163,9 +183,7 @@ void ThrowablesAssistant::onThrowKey(bool pressed) {
             return;
         }
         const int mode = throwableMode(distance, settings);
-        const char* x[] = {"calib_dists", "jump_calib_dists", "run_jump_calib_dists"};
-        const char* y[] = {"calib_times", "jump_calib_times", "run_jump_calib_times"};
-        if (cfg.value(x[mode], Json::array()).empty() || cfg.value(y[mode], Json::array()).empty()) {
+        if (!action_cfg.mode_configured[static_cast<std::size_t>(mode)]) {
             showWarning("投掷参数未配置");
             return;
         }
@@ -271,10 +289,26 @@ void ThrowablesAssistant::render() {
         });
         return;
     }
-    const auto cfg = config_.read([](const Json& root) { return root.value("throwables_config", Json::object()); });
-    const auto settings = parseThrowableSettings(cfg);
-    const double total_time = std::max(0.1, cfg.value("grenade_total_time", 5.0));
-    const double arc_radius = regions_.screenWidth() * cfg.value("arc_radius_ratio", 0.097);
+    struct ThrowRenderConfig {
+        ThrowableSettings settings;
+        double total_time = 5.0;
+        double arc_radius_ratio = 0.097;
+    };
+    const auto render_cfg = config_.read([](const Json& root) {
+        ThrowRenderConfig out;
+        const auto it = root.find("throwables_config");
+        if (it != root.end() && it->is_object()) {
+            out.settings = parseThrowableSettings(*it);
+            out.total_time = std::max(0.1, it->value("grenade_total_time", 5.0));
+            out.arc_radius_ratio = it->value("arc_radius_ratio", 0.097);
+        } else {
+            out.settings = parseThrowableSettings(Json::object());
+        }
+        return out;
+    });
+    const auto& settings = render_cfg.settings;
+    const double total_time = render_cfg.total_time;
+    const double arc_radius = regions_.screenWidth() * render_cfg.arc_radius_ratio;
     const double cx = regions_.screenWidth() / 2.0;
     const double cy = regions_.screenHeight() / 2.0;
     std::vector<OverlayCommand> cmds;

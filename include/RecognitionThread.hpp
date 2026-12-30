@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <iostream>
@@ -40,6 +41,7 @@ public:
             if (enabled) return this->enabled();
             stop_ = true;
             enabled_ = false;
+            wakeSleepers();
             reset();
             return true;
         }
@@ -47,6 +49,7 @@ public:
         if (enabled && this->enabled()) return true;
         stop_ = true;
         enabled_ = false;
+        wakeSleepers();
         if (thread_.joinable()) thread_.join();
         reset();
         if (!enabled) return true;
@@ -72,6 +75,14 @@ public:
     void stop() noexcept {
         setEnabled(false, [] {}, [] {});
     }
+    bool waitFor(std::chrono::milliseconds duration) {
+        if (stop_.load(std::memory_order_acquire)) return false;
+        if (duration <= std::chrono::milliseconds::zero()) return !stop_.load(std::memory_order_acquire);
+        std::unique_lock lock(sleep_mutex_);
+        return !sleep_cv_.wait_for(lock, duration, [this] {
+            return stop_.load(std::memory_order_acquire);
+        });
+    }
     template<class Step, class Recover>
     void guardedStep(Step&& step, Recover&& recover) noexcept {
         try { step(); return; }
@@ -82,6 +93,10 @@ public:
         catch (...) { report("Unknown recognition recovery failure"); }
     }
 private:
+    void wakeSleepers() noexcept {
+        std::lock_guard lock(sleep_mutex_);
+        sleep_cv_.notify_all();
+    }
     void report(const std::string& error) {
         std::lock_guard lock(error_mutex_);
         const auto now = std::chrono::steady_clock::now();
@@ -98,6 +113,8 @@ private:
     std::thread thread_;
     std::atomic_bool enabled_{false};
     std::atomic_bool stop_{true};
+    std::mutex sleep_mutex_;
+    std::condition_variable sleep_cv_;
     mutable std::mutex error_mutex_;
     std::string last_failure_;
     std::uint64_t failures_ = 0;

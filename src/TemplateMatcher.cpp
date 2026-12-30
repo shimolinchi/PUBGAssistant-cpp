@@ -63,21 +63,24 @@ std::vector<cv::Mat> TemplateMatcher::loadFlatGrayTemplates(const std::filesyste
     return templates;
 }
 
-cv::Mat TemplateMatcher::preprocessWeapon(const cv::Mat& bgr) {
+void TemplateMatcher::preprocessWeapon(const cv::Mat& bgr, cv::Mat& gray_scratch, cv::Mat& edges_out) {
     static const cv::Mat kDilate2x2 = cv::Mat::ones(2, 2, CV_8U);
-    cv::Mat gray;
-    cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
-    cv::GaussianBlur(gray, gray, {3, 3}, 0);
-    cv::Mat edges;
-    cv::Canny(gray, edges, 50, 150);
-    cv::dilate(edges, edges, kDilate2x2, {-1, -1}, 1);
+    cv::cvtColor(bgr, gray_scratch, cv::COLOR_BGR2GRAY);
+    cv::GaussianBlur(gray_scratch, gray_scratch, {3, 3}, 0);
+    cv::Canny(gray_scratch, edges_out, 50, 150);
+    cv::dilate(edges_out, edges_out, kDilate2x2, {-1, -1}, 1);
+}
+
+cv::Mat TemplateMatcher::preprocessWeapon(const cv::Mat& bgr) {
+    cv::Mat gray, edges;
+    preprocessWeapon(bgr, gray, edges);
     return edges;
 }
 
 std::vector<WeaponTemplate> TemplateMatcher::loadWeaponTemplates(const std::filesystem::path& dir) {
     std::vector<WeaponTemplate> out;
     if (!std::filesystem::exists(dir)) {
-        std::cerr << "[templates] missing weapon dir " << dir << "\n";
+        std::cerr << "[templates] missing weapon dir " << utf8Path(dir) << "\n";
         return out;
     }
     static const cv::Mat kDilate5x5 = cv::Mat::ones(5, 5, CV_8U);

@@ -33,6 +33,7 @@ public:
     // 武器图像预处理：BGR -> 灰度 -> 高斯模糊 -> Canny -> 膨胀。
     // 对应 Python WeaponDetector._preprocess_image。
     static cv::Mat preprocessWeapon(const cv::Mat& bgr);
+    static void preprocessWeapon(const cv::Mat& bgr, cv::Mat& gray_scratch, cv::Mat& edges_out);
 
     // 递归读取 templates/weapons/<WeaponName>/*.png，生成武器边缘模板。
     static std::vector<WeaponTemplate> loadWeaponTemplates(const std::filesystem::path& dir);
