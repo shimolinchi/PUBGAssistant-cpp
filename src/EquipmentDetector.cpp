@@ -1,4 +1,5 @@
 #include "EquipmentDetector.hpp"
+#include "TextEncoding.hpp"
 #include "FrameTiming.hpp"
 #include "ScreenCapture.hpp"
 #include <opencv2/imgproc.hpp>
@@ -122,16 +123,10 @@ EquipmentDetector::EquipmentDetector(const std::filesystem::path& templates_root
             continue;
         }
         for (const auto& file : std::filesystem::directory_iterator(dir)) {
-            if (!file.is_regular_file()) {
+            if (!file.is_regular_file() || !hasExtensionIgnoreCase(file.path(), L".png")) {
                 continue;
             }
-            auto ext = file.path().extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(),
-                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-            if (ext != ".png") {
-                continue;
-            }
-            cv::Mat img = cv::imread(file.path().string(), cv::IMREAD_GRAYSCALE);
+            cv::Mat img = TemplateMatcher::imreadUnicode(file.path(), cv::IMREAD_GRAYSCALE);
             if (!img.empty()) {
                 cv::Mat resized;
                 cv::resize(img, resized, {28, 28});

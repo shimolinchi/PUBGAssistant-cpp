@@ -1,5 +1,7 @@
 #include "WeaponIconModel.hpp"
 #include "WeaponDetector.hpp"
+#include "TemplateMatcher.hpp"
+#include "ScopeExit.hpp"
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <chrono>
@@ -65,6 +67,30 @@ int main(int argc, char** argv) {
         }
         require(!pubg::WeaponIconModel::load(assets / "missing-model.xml.gz"), "missing model loaded");
         const auto root = assets / "templates/weapons";
+        {
+            const auto unicode_dir = std::filesystem::temp_directory_path() /
+                (std::wstring(L"pubg_unicode_测试_αβγ_") +
+                 std::to_wstring(std::chrono::steady_clock::now().time_since_epoch().count()));
+            const pubg::ScopeExit cleanup_unicode([&]() noexcept {
+                std::error_code ec;
+                std::filesystem::remove_all(unicode_dir, ec);
+            });
+            std::filesystem::create_directories(unicode_dir / "weapons" / "MK47");
+            std::filesystem::copy_file(assets / "models/weapon_icons.xml.gz",
+                                       unicode_dir / "weapon_icons.xml.gz",
+                                       std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::copy_file(root / "MK47/0.png",
+                                       unicode_dir / "weapons" / "MK47" / "0.png",
+                                       std::filesystem::copy_options::overwrite_existing);
+            const auto unicode_model = pubg::WeaponIconModel::load(unicode_dir / "weapon_icons.xml.gz");
+            require(unicode_model.has_value(), "Unicode path model load failed");
+            const auto unicode_crop = pubg::TemplateMatcher::imreadUnicode(unicode_dir / "weapons" / "MK47" / "0.png");
+            require(!unicode_crop.empty(), "Unicode path image decode failed");
+            require(unicode_model->classify(unicode_crop).first == "MK47", "Unicode model classification mismatch");
+            const auto unicode_templates = pubg::TemplateMatcher::loadWeaponTemplates(unicode_dir / "weapons");
+            require(unicode_templates.size() == 1 && unicode_templates.front().name == "MK47",
+                    "Unicode path weapon template load failed");
+        }
         int passed = 0, total = 0;
         for (const auto& file : std::filesystem::recursive_directory_iterator(root)) {
             if (file.path().extension() != ".png") continue;

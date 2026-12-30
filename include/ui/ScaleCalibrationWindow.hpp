@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "Config.hpp"
+#include "FrameCapture.hpp"
 #include "RegionManager.hpp"
 #include "ScaleCalibration.hpp"
 
@@ -52,6 +53,7 @@ private:
     Config& config_;
     RegionManager& regions_;
     std::shared_ptr<const IRegionScaleCalibrator> calibrator_;
+    std::unique_ptr<IFrameCapture> capture_;
     QComboBox* region_combo_ = nullptr;
     QLineEdit* width_edit_ = nullptr;
     QLineEdit* height_edit_ = nullptr;

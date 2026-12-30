@@ -27,6 +27,8 @@ struct WeaponTemplate {
 // 这个类不保存状态，只把 Python 版多个 detector 中重复的模板处理逻辑集中起来。
 class TemplateMatcher {
 public:
+    // Windows Unicode-safe image decode via wide-path std::ifstream + cv::imdecode.
+    static cv::Mat imreadUnicode(const std::filesystem::path& path, int flags = 1);
     static std::vector<cv::Mat> loadFlatGrayTemplates(const std::filesystem::path& directory, int width, int height);
     // 武器图像预处理：BGR -> 灰度 -> 高斯模糊 -> Canny -> 膨胀。
     // 对应 Python WeaponDetector._preprocess_image。

@@ -1,5 +1,6 @@
 #include "Config.hpp"
 #include "AtomicFile.hpp"
+#include "TextEncoding.hpp"
 
 #include <array>
 #include <fstream>
@@ -387,7 +388,7 @@ bool Config::readAiAimSettingsDocumentUnlocked(
         }
         std::ifstream input(path, std::ios::binary);
         if (!input) {
-            error = "Cannot read AI settings file: " + path.string();
+            error = "Cannot read AI settings file: " + utf8Path(path);
             return false;
         }
         // Parse the entire stream, including rejecting non-whitespace trailing data.

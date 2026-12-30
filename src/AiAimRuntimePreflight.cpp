@@ -1,4 +1,5 @@
 #include "AiAimRuntimePreflight.hpp"
+#include "TextEncoding.hpp"
 
 #include <algorithm>
 #include <array>
@@ -79,12 +80,12 @@ AiAimRuntimePreflightResult success(
 bool isRegularNonEmptyFile(const std::filesystem::path& path, std::string& error) {
     std::error_code filesystem_error;
     if (!std::filesystem::is_regular_file(path, filesystem_error)) {
-        error = "AI runtime file is missing or not regular: " + path.string();
+        error = "AI runtime file is missing or not regular: " + utf8Path(path);
         return false;
     }
     const auto size = std::filesystem::file_size(path, filesystem_error);
     if (filesystem_error || size == 0) {
-        error = "AI runtime file is empty or unreadable: " + path.string();
+        error = "AI runtime file is empty or unreadable: " + utf8Path(path);
         return false;
     }
     return true;
@@ -105,7 +106,7 @@ std::uint16_t readLittleEndian16(const unsigned char* bytes) {
 bool hasExpectedX64DllPeHeaders(const std::filesystem::path& path, std::string& error) {
     std::ifstream input(path, std::ios::binary);
     if (!input) {
-        error = "Cannot read AI runtime DLL: " + path.string();
+        error = "Cannot read AI runtime DLL: " + utf8Path(path);
         return false;
     }
 
@@ -115,7 +116,7 @@ bool hasExpectedX64DllPeHeaders(const std::filesystem::path& path, std::string& 
         static_cast<std::streamsize>(dos_header.size()));
     if (input.gcount() != static_cast<std::streamsize>(dos_header.size()) ||
         dos_header[0] != 'M' || dos_header[1] != 'Z') {
-        error = "AI runtime DLL is not a valid PE file: " + path.string();
+        error = "AI runtime DLL is not a valid PE file: " + utf8Path(path);
         return false;
     }
 
@@ -125,7 +126,7 @@ bool hasExpectedX64DllPeHeaders(const std::filesystem::path& path, std::string& 
     constexpr std::size_t pe_header_bytes = 26;
     if (filesystem_error || pe_offset > file_size ||
         file_size - pe_offset < pe_header_bytes) {
-        error = "AI runtime DLL has an invalid PE header offset: " + path.string();
+        error = "AI runtime DLL has an invalid PE header offset: " + utf8Path(path);
         return false;
     }
 
@@ -137,27 +138,27 @@ bool hasExpectedX64DllPeHeaders(const std::filesystem::path& path, std::string& 
     if (input.gcount() != static_cast<std::streamsize>(pe_header.size()) ||
         pe_header[0] != 'P' || pe_header[1] != 'E' ||
         pe_header[2] != 0 || pe_header[3] != 0) {
-        error = "AI runtime DLL has an invalid PE signature: " + path.string();
+        error = "AI runtime DLL has an invalid PE signature: " + utf8Path(path);
         return false;
     }
 
     constexpr std::uint16_t image_file_machine_amd64 = 0x8664;
     const std::uint16_t machine = readLittleEndian16(pe_header.data() + 4);
     if (machine != image_file_machine_amd64) {
-        error = "AI runtime DLL is not x64: " + path.string();
+        error = "AI runtime DLL is not x64: " + utf8Path(path);
         return false;
     }
 
     const std::uint16_t section_count = readLittleEndian16(pe_header.data() + 6);
     if (section_count == 0 || section_count > 96) {
-        error = "AI runtime DLL has an invalid PE section count: " + path.string();
+        error = "AI runtime DLL has an invalid PE section count: " + utf8Path(path);
         return false;
     }
 
     constexpr std::uint16_t minimum_pe32_plus_optional_header_size = 0x00f0;
     const std::uint16_t optional_header_size = readLittleEndian16(pe_header.data() + 20);
     if (optional_header_size < minimum_pe32_plus_optional_header_size) {
-        error = "AI runtime DLL has a truncated PE32+ optional header: " + path.string();
+        error = "AI runtime DLL has a truncated PE32+ optional header: " + utf8Path(path);
         return false;
     }
 
@@ -166,20 +167,20 @@ bool hasExpectedX64DllPeHeaders(const std::filesystem::path& path, std::string& 
     const std::uintmax_t required_header_bytes = coff_header_bytes +
         optional_header_size + static_cast<std::uintmax_t>(section_count) * section_header_bytes;
     if (file_size - pe_offset < required_header_bytes) {
-        error = "AI runtime DLL has a truncated PE section table: " + path.string();
+        error = "AI runtime DLL has a truncated PE section table: " + utf8Path(path);
         return false;
     }
 
     constexpr std::uint16_t image_file_dll = 0x2000;
     const std::uint16_t characteristics = readLittleEndian16(pe_header.data() + 22);
     if ((characteristics & image_file_dll) == 0) {
-        error = "AI runtime PE file does not have the DLL characteristic: " + path.string();
+        error = "AI runtime PE file does not have the DLL characteristic: " + utf8Path(path);
         return false;
     }
 
     constexpr std::uint16_t pe32_plus_magic = 0x020b;
     if (readLittleEndian16(pe_header.data() + 24) != pe32_plus_magic) {
-        error = "AI runtime DLL is not PE32+: " + path.string();
+        error = "AI runtime DLL is not PE32+: " + utf8Path(path);
         return false;
     }
     return true;
@@ -206,17 +207,17 @@ bool readChecksumManifest(
     std::error_code filesystem_error;
     const auto manifest_size = std::filesystem::file_size(path, filesystem_error);
     if (filesystem_error) {
-        error = "Cannot read AI runtime checksum manifest size: " + path.string();
+        error = "Cannot read AI runtime checksum manifest size: " + utf8Path(path);
         return false;
     }
     if (manifest_size > kMaximumManifestBytes) {
-        error = "AI runtime checksum manifest exceeds the size limit: " + path.string();
+        error = "AI runtime checksum manifest exceeds the size limit: " + utf8Path(path);
         return false;
     }
 
     std::ifstream input(path);
     if (!input) {
-        error = "Cannot read AI runtime checksum manifest: " + path.string();
+        error = "Cannot read AI runtime checksum manifest: " + utf8Path(path);
         return false;
     }
 
@@ -295,7 +296,7 @@ bool readChecksumManifest(
         }
     }
     if (!input.eof()) {
-        error = "Failed while reading AI runtime checksum manifest: " + path.string();
+        error = "Failed while reading AI runtime checksum manifest: " + utf8Path(path);
         return false;
     }
     return true;
@@ -413,7 +414,7 @@ bool sha256File(
 
     std::ifstream input(path, std::ios::binary);
     if (!input) {
-        error = "Cannot read AI runtime file for SHA-256: " + path.string();
+        error = "Cannot read AI runtime file for SHA-256: " + utf8Path(path);
         return false;
     }
     std::vector<unsigned char> buffer(1024U * 1024U);
@@ -428,17 +429,17 @@ bool sha256File(
         const std::streamsize count = input.gcount();
         if (count > 0 && !bcryptSucceeded(BCryptHashData(
                 hash.get(), buffer.data(), static_cast<ULONG>(count), 0))) {
-            error = "Windows SHA-256 failed while reading: " + path.string();
+            error = "Windows SHA-256 failed while reading: " + utf8Path(path);
             return false;
         }
     }
     if (!input.eof()) {
-        error = "Failed while reading AI runtime file: " + path.string();
+        error = "Failed while reading AI runtime file: " + utf8Path(path);
         return false;
     }
     if (!bcryptSucceeded(BCryptFinishHash(
             hash.get(), hash_bytes.data(), hash_length, 0))) {
-        error = "Windows SHA-256 failed to finish: " + path.string();
+        error = "Windows SHA-256 failed to finish: " + utf8Path(path);
         return false;
     }
 
@@ -472,7 +473,7 @@ bool validateAssetIdentity(
     std::error_code filesystem_error;
     const auto actual_size = std::filesystem::file_size(path, filesystem_error);
     if (filesystem_error || actual_size != contract.size) {
-        error = "AI runtime asset size does not match the host contract: " + path.string();
+        error = "AI runtime asset size does not match the host contract: " + utf8Path(path);
         return false;
     }
 
@@ -481,7 +482,7 @@ bool validateAssetIdentity(
         return false;
     }
     if (actual_digest != contract.sha256) {
-        error = "AI runtime SHA-256 does not match the host contract: " + path.string();
+        error = "AI runtime SHA-256 does not match the host contract: " + utf8Path(path);
         return false;
     }
     return true;

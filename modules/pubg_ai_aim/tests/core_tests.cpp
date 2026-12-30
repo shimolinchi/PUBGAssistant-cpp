@@ -207,6 +207,18 @@ void testDecoderLayoutAndRounding() {
     NEAR(scaled[0].box.top, 30.0F, 1e-6F);
     NEAR(scaled[0].box.right, 400.0F, 1e-6F);
     NEAR(scaled[0].box.bottom, 50.0F, 1e-6F);
+
+    // Non-finite class 0 must not suppress a valid higher-index class detection.
+    config.anchor_count = 1;
+    raw.assign(6, 0.0F);
+    setAnchor(raw, 1, 0, 64.0F, 64.0F, 24.0F, 48.0F,
+              std::numeric_limits<float>::quiet_NaN(), 0.85F);
+    const auto nan_class0 = aim::decodeYoloV8(raw, config, aim::CompatibilityMode::Corrected);
+    CHECK(nan_class0.size() == 1);
+    if (nan_class0.size() == 1) {
+        CHECK(nan_class0[0].class_id == 1);
+        NEAR(nan_class0[0].confidence, 0.85F, 1e-6F);
+    }
 }
 
 void testNmsModes() {

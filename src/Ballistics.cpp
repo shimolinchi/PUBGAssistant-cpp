@@ -7,11 +7,16 @@ namespace pubg {
 namespace {
 struct Curve {
     std::vector<double> x, y;
-    double sample(double distance, double fallback = 0) const { return Interpolator::sample(x, y, distance, fallback); }
+    bool valid = false;
+    double sample(double distance, double fallback = 0) const {
+        return valid ? Interpolator::sampleValidated(x, y, distance, fallback) : fallback;
+    }
 };
 Curve curve(const Json& section, const char* x, const char* y) {
     try {
-        return {section.value(x, std::vector<double>{}), section.value(y, std::vector<double>{})};
+        Curve result{section.value(x, std::vector<double>{}), section.value(y, std::vector<double>{}), false};
+        result.valid = Interpolator::validCurve(result.x, result.y);
+        return result;
     } catch (const Json::exception&) { return {}; }
 }
 int modeIndex(int mode) { return mode == 1 || mode == 2 ? mode : 0; }

@@ -1,8 +1,13 @@
 #include "WeaponIconModel.hpp"
+#include "ScopeExit.hpp"
 
 #include <opencv2/imgproc.hpp>
+#include <zlib.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -12,6 +17,56 @@ namespace pubg {
 namespace {
 constexpr int width = 64, height = 20, pool = 4, channels = 24, hidden = 192;
 constexpr int pooled_area = (width / pool) * (height / pool);
+constexpr std::size_t kMaxCompressedModelBytes = 16ULL * 1024ULL * 1024ULL;
+constexpr std::size_t kMaxXmlModelBytes = 32ULL * 1024ULL * 1024ULL;
+
+std::string loadXmlTextUnicode(const std::filesystem::path& path) {
+    std::error_code ec;
+    const auto file_size = std::filesystem::file_size(path, ec);
+    if (ec || file_size == 0 || file_size > kMaxCompressedModelBytes) {
+        throw std::runtime_error("Unreadable or oversized weapon icon model file");
+    }
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        throw std::runtime_error("Cannot open weapon icon model file");
+    }
+    std::string raw(static_cast<std::size_t>(file_size), '\0');
+    input.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+    if (input.gcount() != static_cast<std::streamsize>(raw.size())) {
+        throw std::runtime_error("Truncated read of weapon icon model file");
+    }
+    const bool is_gzip = raw.size() >= 2 &&
+        static_cast<std::uint8_t>(raw[0]) == 0x1FU &&
+        static_cast<std::uint8_t>(raw[1]) == 0x8BU;
+    if (!is_gzip) {
+        return raw;
+    }
+    z_stream stream{};
+    stream.next_in = reinterpret_cast<Bytef*>(raw.data());
+    stream.avail_in = static_cast<uInt>(raw.size());
+    if (inflateInit2(&stream, 16 + MAX_WBITS) != Z_OK) {
+        throw std::runtime_error("Failed to initialize gzip decompressor");
+    }
+    const ScopeExit cleanup([&]() noexcept { inflateEnd(&stream); });
+    std::string xml;
+    xml.reserve(std::min<std::size_t>(raw.size() * 4, kMaxXmlModelBytes));
+    std::array<char, 32768> chunk{};
+    int status = Z_OK;
+    while (status != Z_STREAM_END) {
+        stream.next_out = reinterpret_cast<Bytef*>(chunk.data());
+        stream.avail_out = static_cast<uInt>(chunk.size());
+        status = inflate(&stream, Z_NO_FLUSH);
+        if (status != Z_OK && status != Z_STREAM_END) {
+            throw std::runtime_error("Corrupt gzip weapon icon model");
+        }
+        const std::size_t produced = chunk.size() - stream.avail_out;
+        if (xml.size() + produced > kMaxXmlModelBytes) {
+            throw std::runtime_error("Decompressed weapon icon model exceeds size limit");
+        }
+        xml.append(chunk.data(), produced);
+    }
+    return xml;
+}
 
 cv::Mat matrix(const cv::FileStorage& file, const char* name, int rows, int cols) {
     cv::Mat result;
@@ -24,8 +79,10 @@ cv::Mat matrix(const cv::FileStorage& file, const char* name, int rows, int cols
 
 std::optional<WeaponIconModel> WeaponIconModel::load(const std::filesystem::path& path) {
     try {
-        if (!std::filesystem::is_regular_file(path)) return std::nullopt;
-        cv::FileStorage file(path.string(), cv::FileStorage::READ);
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(path, ec) || ec) return std::nullopt;
+        const std::string xml = loadXmlTextUnicode(path);
+        cv::FileStorage file(xml, cv::FileStorage::READ | cv::FileStorage::MEMORY | cv::FileStorage::FORMAT_XML);
         if (!file.isOpened() || static_cast<int>(file["version"]) != 2)
             throw std::runtime_error("Unsupported weapon icon model");
         WeaponIconModel model;

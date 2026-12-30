@@ -4,6 +4,7 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QSlider>
 #include <QVBoxLayout>
 
@@ -189,48 +190,56 @@ void RecoilDebuggerWindow::buildUi() {
 }
 
 void RecoilDebuggerWindow::reloadOptions() {
-    weapon_combo_->clear();
-    const auto weapons = config_.read([](const Json& data) {
-        return data.value("recoil_settings", Json::object()).value("weapons", Json::object());
-    });
-    for (auto it = weapons.begin(); it != weapons.end(); ++it) {
-        if (it.value().value("type", "ar") == "sr") continue;
-        weapon_combo_->addItem(QString::fromStdString(it.key()));
+    {
+        const QSignalBlocker b_weapon(weapon_combo_);
+        const QSignalBlocker b_scope(scope_combo_);
+        const QSignalBlocker b_grip(grip_combo_);
+        const QSignalBlocker b_muzzle(muzzle_combo_);
+        const QSignalBlocker b_stock(stock_combo_);
+
+        weapon_combo_->clear();
+        const auto weapons = config_.read([](const Json& data) {
+            return data.value("recoil_settings", Json::object()).value("weapons", Json::object());
+        });
+        for (auto it = weapons.begin(); it != weapons.end(); ++it) {
+            if (it.value().value("type", "ar") == "sr") continue;
+            weapon_combo_->addItem(QString::fromStdString(it.key()));
+        }
+
+        scope_combo_->clear();
+        addKeyItem(scope_combo_, QStringLiteral("腰射"), QStringLiteral("hip"));
+        addKeyItem(scope_combo_, QStringLiteral("红点"), QStringLiteral("red_dot"));
+        addKeyItem(scope_combo_, QStringLiteral("全息"), QStringLiteral("holographic"));
+        addKeyItem(scope_combo_, QStringLiteral("2倍镜"), QStringLiteral("2"));
+        addKeyItem(scope_combo_, QStringLiteral("3倍镜"), QStringLiteral("3"));
+        addKeyItem(scope_combo_, QStringLiteral("4倍镜"), QStringLiteral("4"));
+        addKeyItem(scope_combo_, QStringLiteral("6倍镜"), QStringLiteral("6"));
+        addKeyItem(scope_combo_, QStringLiteral("8倍镜"), QStringLiteral("8"));
+
+        grip_combo_->clear();
+        addKeyItem(grip_combo_, QStringLiteral("垂直握把"), QStringLiteral("vertical"));
+        addKeyItem(grip_combo_, QStringLiteral("半截握把"), QStringLiteral("half"));
+        addKeyItem(grip_combo_, QStringLiteral("轻型握把"), QStringLiteral("light"));
+        addKeyItem(grip_combo_, QStringLiteral("拇指握把"), QStringLiteral("thumb"));
+        addKeyItem(grip_combo_, QStringLiteral("斜向握把"), QStringLiteral("tilted"));
+        addKeyItem(grip_combo_, QStringLiteral("激光瞄准器"), QStringLiteral("laser"));
+
+        muzzle_combo_->clear();
+        addKeyItem(muzzle_combo_, QStringLiteral("步枪/连狙补偿器"), QStringLiteral("ar_dmr_compensator"));
+        addKeyItem(muzzle_combo_, QStringLiteral("步枪/连狙消音器"), QStringLiteral("ar_dmr_silencer"));
+        addKeyItem(muzzle_combo_, QStringLiteral("步枪/连狙消焰器"), QStringLiteral("ar_dmr_suppressor"));
+        addKeyItem(muzzle_combo_, QStringLiteral("步枪/连狙制退器"), QStringLiteral("ar_dmr_braker"));
+        addKeyItem(muzzle_combo_, QStringLiteral("连狙/栓狙补偿器"), QStringLiteral("dmr_sr_compensator"));
+        addKeyItem(muzzle_combo_, QStringLiteral("冲锋枪补偿器"), QStringLiteral("smg_compensator"));
+        addKeyItem(muzzle_combo_, QStringLiteral("冲锋枪消焰器"), QStringLiteral("smg_suppressor"));
+        addKeyItem(muzzle_combo_, QStringLiteral("冲锋枪消音器"), QStringLiteral("smg_silencer"));
+
+        stock_combo_->clear();
+        addKeyItem(stock_combo_, QStringLiteral("战术枪托"), QStringLiteral("tactical"));
+        addKeyItem(stock_combo_, QStringLiteral("重型枪托"), QStringLiteral("heavy"));
+        addKeyItem(stock_combo_, QStringLiteral("微冲枪托"), QStringLiteral("uzi"));
+        addKeyItem(stock_combo_, QStringLiteral("托腮板"), QStringLiteral("cheek_pad"));
     }
-
-    scope_combo_->clear();
-    addKeyItem(scope_combo_, QStringLiteral("腰射"), QStringLiteral("hip"));
-    addKeyItem(scope_combo_, QStringLiteral("红点"), QStringLiteral("red_dot"));
-    addKeyItem(scope_combo_, QStringLiteral("全息"), QStringLiteral("holographic"));
-    addKeyItem(scope_combo_, QStringLiteral("2倍镜"), QStringLiteral("2"));
-    addKeyItem(scope_combo_, QStringLiteral("3倍镜"), QStringLiteral("3"));
-    addKeyItem(scope_combo_, QStringLiteral("4倍镜"), QStringLiteral("4"));
-    addKeyItem(scope_combo_, QStringLiteral("6倍镜"), QStringLiteral("6"));
-    addKeyItem(scope_combo_, QStringLiteral("8倍镜"), QStringLiteral("8"));
-
-    grip_combo_->clear();
-    addKeyItem(grip_combo_, QStringLiteral("垂直握把"), QStringLiteral("vertical"));
-    addKeyItem(grip_combo_, QStringLiteral("半截握把"), QStringLiteral("half"));
-    addKeyItem(grip_combo_, QStringLiteral("轻型握把"), QStringLiteral("light"));
-    addKeyItem(grip_combo_, QStringLiteral("拇指握把"), QStringLiteral("thumb"));
-    addKeyItem(grip_combo_, QStringLiteral("斜向握把"), QStringLiteral("tilted"));
-    addKeyItem(grip_combo_, QStringLiteral("激光瞄准器"), QStringLiteral("laser"));
-
-    muzzle_combo_->clear();
-    addKeyItem(muzzle_combo_, QStringLiteral("步枪/连狙补偿器"), QStringLiteral("ar_dmr_compensator"));
-    addKeyItem(muzzle_combo_, QStringLiteral("步枪/连狙消音器"), QStringLiteral("ar_dmr_silencer"));
-    addKeyItem(muzzle_combo_, QStringLiteral("步枪/连狙消焰器"), QStringLiteral("ar_dmr_suppressor"));
-    addKeyItem(muzzle_combo_, QStringLiteral("步枪/连狙制退器"), QStringLiteral("ar_dmr_braker"));
-    addKeyItem(muzzle_combo_, QStringLiteral("连狙/栓狙补偿器"), QStringLiteral("dmr_sr_compensator"));
-    addKeyItem(muzzle_combo_, QStringLiteral("冲锋枪补偿器"), QStringLiteral("smg_compensator"));
-    addKeyItem(muzzle_combo_, QStringLiteral("冲锋枪消焰器"), QStringLiteral("smg_suppressor"));
-    addKeyItem(muzzle_combo_, QStringLiteral("冲锋枪消音器"), QStringLiteral("smg_silencer"));
-
-    stock_combo_->clear();
-    addKeyItem(stock_combo_, QStringLiteral("战术枪托"), QStringLiteral("tactical"));
-    addKeyItem(stock_combo_, QStringLiteral("重型枪托"), QStringLiteral("heavy"));
-    addKeyItem(stock_combo_, QStringLiteral("微冲枪托"), QStringLiteral("uzi"));
-    addKeyItem(stock_combo_, QStringLiteral("托腮板"), QStringLiteral("cheek_pad"));
     reloadCurves();
 }
 
@@ -367,9 +376,15 @@ void RecoilDebuggerWindow::reloadCurves() {
     }
     if (has_curve) {
         if (curve.is_array()) {
-            for (const auto& v : curve) curve_y_.push_back(v.get<double>());
+            for (const auto& v : curve) {
+                if (v.is_number()) {
+                    const double val = v.get<double>();
+                    if (std::isfinite(val)) curve_y_.push_back(val);
+                }
+            }
         } else if (curve.is_number()) {
-            curve_y_.push_back(curve.get<double>());
+            const double val = curve.get<double>();
+            if (std::isfinite(val)) curve_y_.push_back(val);
         }
     }
     if (curve_y_.empty()) curve_y_.push_back(1.0);

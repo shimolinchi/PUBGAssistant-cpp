@@ -20,6 +20,7 @@
 
 #include "ScreenCapture.hpp"
 #include "TemplateMatcher.hpp"
+#include "TextEncoding.hpp"
 #include "ui/Theme.hpp"
 
 namespace pubg::ui {
@@ -84,8 +85,7 @@ std::vector<std::filesystem::path> templateFiles(const std::filesystem::path& ro
             it.increment(ec);
             continue;
         }
-        const auto ext = entry.path().extension().string();
-        if (ext == ".png" || ext == ".PNG") files.push_back(entry.path());
+        if (hasExtensionIgnoreCase(entry.path(), L".png")) files.push_back(entry.path());
         it.increment(ec);
     }
     std::sort(files.begin(), files.end());
@@ -162,13 +162,9 @@ cv::Mat previewForRegion(const cv::Mat& input, const std::string& key) {
 }
 
 QPixmap matToPixmap(const cv::Mat& bgr) {
-    if (bgr.empty()) return {};
-    cv::Mat contiguous = bgr.isContinuous() ? bgr : bgr.clone();
-    cv::Mat rgb;
-    cv::cvtColor(contiguous, rgb, cv::COLOR_BGR2RGB);
-    rgb = rgb.clone();
-    QImage image(rgb.data, rgb.cols, rgb.rows, static_cast<int>(rgb.step), QImage::Format_RGB888);
-    return QPixmap::fromImage(image.copy());
+    if (bgr.empty() || bgr.type() != CV_8UC3) return {};
+    const QImage image(bgr.data, bgr.cols, bgr.rows, static_cast<int>(bgr.step), QImage::Format_BGR888);
+    return QPixmap::fromImage(image);
 }
 
 int scaledValue(int base, int percent) {
@@ -186,7 +182,8 @@ struct BoolGuard {
 ScaleCalibrationWindow::ScaleCalibrationWindow(Config& config, RegionManager& regions, QWidget* parent,
                                                std::shared_ptr<const IRegionScaleCalibrator> calibrator)
     : QWidget(parent), config_(config), regions_(regions),
-      calibrator_(calibrator ? std::move(calibrator) : std::make_shared<TemplateScaleCalibrator>()) {
+      calibrator_(calibrator ? std::move(calibrator) : std::make_shared<TemplateScaleCalibrator>()),
+      capture_(std::make_unique<ScreenCapture>()) {
     setWindowTitle(QStringLiteral("截图区域缩放比例校准"));
     resize(710, 390);
     applyThemedPopupWindow(this, config_);
@@ -196,7 +193,6 @@ ScaleCalibrationWindow::ScaleCalibrationWindow(Config& config, RegionManager& re
     refresh_timer_ = new QTimer(this);
     refresh_timer_->setInterval(220);
     connect(refresh_timer_, &QTimer::timeout, this, &ScaleCalibrationWindow::updatePreview);
-    startRefresh();
 }
 
 void ScaleCalibrationWindow::closeEvent(QCloseEvent* event) {
@@ -430,8 +426,8 @@ void ScaleCalibrationWindow::runAutoSearch() {
     cv::Mat source;
     cv::Mat tpl;
     try {
-        ScreenCapture capture;
-        source = capture.grabBgr(*rect);
+        if (!capture_) capture_ = std::make_unique<ScreenCapture>();
+        source = capture_->grabBgr(*rect);
         tpl = template_image_;
     } catch (...) {
         result_label_->setText(QStringLiteral("截图失败，无法自动校准。"));
@@ -523,8 +519,8 @@ void ScaleCalibrationWindow::updatePreview() {
     std::optional<double> score;
     try {
         if (const auto box = regions_.getRealRegion(key)) {
-            ScreenCapture capture;
-            const auto image = capture.grabBgr(*box);
+            if (!capture_) capture_ = std::make_unique<ScreenCapture>();
+            const auto image = capture_->grabBgr(*box);
             if (!image.empty()) {
                 cv::resize(image, resized, {width, height}, 0, 0, cv::INTER_AREA);
                 score = calibrator_->score(resized, template_image_, key);
@@ -541,7 +537,9 @@ void ScaleCalibrationWindow::updatePreview() {
 }
 
 void ScaleCalibrationWindow::loadTemplatePreview() {
-    template_image_ = current_template_path_.empty() ? cv::Mat{} : cv::imread(current_template_path_.string(), cv::IMREAD_UNCHANGED);
+    template_image_ = current_template_path_.empty()
+        ? cv::Mat{}
+        : TemplateMatcher::imreadUnicode(current_template_path_, cv::IMREAD_UNCHANGED);
     template_outline_ = matToPixmap(previewForRegion(template_image_, currentRegionKey()));
 }
 
@@ -552,7 +550,7 @@ void ScaleCalibrationWindow::stopRefresh() {
 }
 
 void ScaleCalibrationWindow::startRefresh() {
-    if (refresh_timer_ && !refresh_timer_->isActive()) {
+    if (refresh_timer_ && !closing_ && isVisible() && !refresh_timer_->isActive()) {
         refresh_timer_->start();
     }
 }

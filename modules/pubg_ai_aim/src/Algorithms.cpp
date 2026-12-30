@@ -117,27 +117,42 @@ std::vector<Detection> decodeYoloV8(
         return {};
     }
 
+    const float* cx_row = channel_first_output.data();
+    const float* cy_row = cx_row + anchors;
+    const float* w_row = cy_row + anchors;
+    const float* h_row = w_row + anchors;
+    std::array<const float*, 16> stack_class_rows{};
+    std::vector<const float*> heap_class_rows;
+    const float** class_rows = stack_class_rows.data();
+    if (config.class_count > static_cast<int>(stack_class_rows.size())) {
+        heap_class_rows.resize(static_cast<std::size_t>(config.class_count));
+        class_rows = heap_class_rows.data();
+    }
+    for (int class_id = 0; class_id < config.class_count; ++class_id) {
+        class_rows[class_id] = channel_first_output.data() +
+            static_cast<std::size_t>(4 + class_id) * anchors;
+    }
+
     std::vector<Detection> candidates;
     candidates.reserve(128);
     for (std::size_t anchor = 0; anchor < anchors; ++anchor) {
-        int best_class = 0;
-        float best_score = channel_first_output[4 * anchors + anchor];
-        for (int class_id = 1; class_id < config.class_count; ++class_id) {
-            const float score = channel_first_output[
-                static_cast<std::size_t>(4 + class_id) * anchors + anchor];
-            if (score > best_score) {
+        int best_class = -1;
+        float best_score = config.confidence;
+        for (int class_id = 0; class_id < config.class_count; ++class_id) {
+            const float score = class_rows[class_id][anchor];
+            if (score > best_score && std::isfinite(score)) {
                 best_score = score;
                 best_class = class_id;
             }
         }
-        if (!std::isfinite(best_score) || best_score <= config.confidence) {
+        if (best_class < 0) {
             continue;
         }
 
-        float center_x = channel_first_output[anchor];
-        float center_y = channel_first_output[anchors + anchor];
-        float width = channel_first_output[2 * anchors + anchor];
-        float height = channel_first_output[3 * anchors + anchor];
+        float center_x = cx_row[anchor];
+        float center_y = cy_row[anchor];
+        float width = w_row[anchor];
+        float height = h_row[anchor];
         if (!std::isfinite(center_x) || !std::isfinite(center_y) ||
             !std::isfinite(width) || !std::isfinite(height) || width <= 0.0F || height <= 0.0F) {
             continue;

@@ -1,21 +1,19 @@
 #include "TemplateMatcher.hpp"
+#include "TextEncoding.hpp"
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <fstream>
 #include <iostream>
 
 namespace pubg {
 
 namespace {
 bool isPngFile(const std::filesystem::directory_entry& file) {
-    if (!file.is_regular_file()) return false;
-    auto ext = file.path().extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    return ext == ".png";
+    return file.is_regular_file() && hasExtensionIgnoreCase(file.path(), L".png");
 }
 
 cv::Mat ensure8U(const cv::Mat& img) {
@@ -30,12 +28,33 @@ cv::Mat ensure8U(const cv::Mat& img) {
 }
 } // namespace
 
+cv::Mat TemplateMatcher::imreadUnicode(const std::filesystem::path& path, int flags) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        return {};
+    }
+    const auto file_size = std::filesystem::file_size(path, ec);
+    if (ec || file_size == 0 || file_size > 64ULL * 1024ULL * 1024ULL) {
+        return {};
+    }
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return {};
+    }
+    std::vector<uchar> bytes(static_cast<std::size_t>(file_size));
+    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (input.gcount() != static_cast<std::streamsize>(bytes.size())) {
+        return {};
+    }
+    return cv::imdecode(bytes, flags);
+}
+
 std::vector<cv::Mat> TemplateMatcher::loadFlatGrayTemplates(const std::filesystem::path& directory, int width, int height) {
     std::vector<cv::Mat> templates;
     if (width <= 0 || height <= 0 || !std::filesystem::exists(directory)) return templates;
     for (const auto& file : std::filesystem::directory_iterator(directory)) {
         if (!isPngFile(file)) continue;
-        auto image = cv::imread(file.path().string(), cv::IMREAD_GRAYSCALE);
+        auto image = imreadUnicode(file.path(), cv::IMREAD_GRAYSCALE);
         if (image.empty()) continue;
         cv::resize(image, image, {width, height});
         cv::Scalar mean, deviation; cv::meanStdDev(image, mean, deviation);
@@ -66,12 +85,12 @@ std::vector<WeaponTemplate> TemplateMatcher::loadWeaponTemplates(const std::file
         if (!weapon_dir.is_directory()) {
             continue;
         }
-        const std::string weapon = weapon_dir.path().filename().string();
+        const std::string weapon = utf8Path(weapon_dir.path().filename());
         for (const auto& file : std::filesystem::directory_iterator(weapon_dir.path())) {
             if (!isPngFile(file)) {
                 continue;
             }
-            cv::Mat img = cv::imread(file.path().string(), cv::IMREAD_COLOR);
+            cv::Mat img = imreadUnicode(file.path(), cv::IMREAD_COLOR);
             if (img.empty()) {
                 continue;
             }
@@ -97,12 +116,12 @@ std::unordered_map<std::string, std::vector<cv::Mat>> TemplateMatcher::loadGrayT
         if (!item_dir.is_directory()) {
             continue;
         }
-        const std::string name = item_dir.path().filename().string();
+        const std::string name = utf8Path(item_dir.path().filename());
         for (const auto& file : std::filesystem::directory_iterator(item_dir.path())) {
             if (!isPngFile(file)) {
                 continue;
             }
-            cv::Mat img = cv::imread(file.path().string(), cv::IMREAD_UNCHANGED);
+            cv::Mat img = imreadUnicode(file.path(), cv::IMREAD_UNCHANGED);
             if (img.empty()) {
                 continue;
             }
@@ -136,12 +155,12 @@ std::unordered_map<std::string, std::vector<MaskedTemplate>> TemplateMatcher::lo
         if (!item_dir.is_directory()) {
             continue;
         }
-        const std::string name = item_dir.path().filename().string();
+        const std::string name = utf8Path(item_dir.path().filename());
         for (const auto& file : std::filesystem::directory_iterator(item_dir.path())) {
             if (!isPngFile(file)) {
                 continue;
             }
-            cv::Mat img = cv::imread(file.path().string(), cv::IMREAD_UNCHANGED);
+            cv::Mat img = imreadUnicode(file.path(), cv::IMREAD_UNCHANGED);
             if (img.empty()) {
                 continue;
             }
@@ -196,7 +215,7 @@ std::vector<cv::Mat> loadAlphaBinaryTemplatesImpl(const std::filesystem::path& d
             if (!isPngFile(file)) {
                 continue;
             }
-            cv::Mat img = cv::imread(file.path().string(), cv::IMREAD_UNCHANGED);
+            cv::Mat img = TemplateMatcher::imreadUnicode(file.path(), cv::IMREAD_UNCHANGED);
             if (img.empty() || img.channels() != 4) {
                 continue;
             }
