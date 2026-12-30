@@ -427,16 +427,15 @@ double CurveEditor::interpolatedY(const std::vector<double>& xs, const std::vect
     if (n == 0) return 0.0;
     if (n == 1 || x <= xs.front()) return ys.front();
     if (x >= xs[n - 1]) return ys[n - 1];
-    for (size_t i = 1; i < n; ++i) {
-        if (x <= xs[i]) {
-            const double left_x = xs[i - 1];
-            const double right_x = xs[i];
-            if (std::abs(right_x - left_x) < 1e-9) return ys[i];
-            const double t = (x - left_x) / (right_x - left_x);
-            return ys[i - 1] + (ys[i] - ys[i - 1]) * t;
-        }
-    }
-    return ys[n - 1];
+    const auto it = std::lower_bound(xs.begin(), xs.begin() + static_cast<std::ptrdiff_t>(n), x);
+    if (it == xs.begin()) return ys.front();
+    const size_t i = static_cast<size_t>(std::distance(xs.begin(), it));
+    if (i >= n) return ys[n - 1];
+    const double left_x = xs[i - 1];
+    const double right_x = xs[i];
+    if (std::abs(right_x - left_x) < 1e-9) return ys[i];
+    const double t = (x - left_x) / (right_x - left_x);
+    return ys[i - 1] + (ys[i] - ys[i - 1]) * t;
 }
 
 void CurveEditor::deletePoint(int curve_index, int point_index) {
@@ -460,14 +459,19 @@ void CurveEditor::deletePoint(int curve_index, int point_index) {
 
 void CurveEditor::sortSharedAxis(std::vector<double>* shared_xs) {
     if (!shared_xs || shared_xs->size() < 2) return;
+    if (std::is_sorted(shared_xs->begin(), shared_xs->end())) return;
     std::vector<size_t> order(shared_xs->size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
         return (*shared_xs)[a] < (*shared_xs)[b];
     });
+    std::vector<int> new_index_of(order.size(), 0);
     std::vector<double> sorted_xs;
     sorted_xs.reserve(shared_xs->size());
-    for (size_t index : order) sorted_xs.push_back((*shared_xs)[index]);
+    for (size_t new_pos = 0; new_pos < order.size(); ++new_pos) {
+        sorted_xs.push_back((*shared_xs)[order[new_pos]]);
+        new_index_of[order[new_pos]] = static_cast<int>(new_pos);
+    }
     *shared_xs = std::move(sorted_xs);
     for (auto& curve : curves_) {
         if (curve.xs != shared_xs || !curve.ys || curve.ys->size() != order.size()) continue;
@@ -475,6 +479,24 @@ void CurveEditor::sortSharedAxis(std::vector<double>* shared_xs) {
         sorted_ys.reserve(curve.ys->size());
         for (size_t index : order) sorted_ys.push_back((*curve.ys)[index]);
         *curve.ys = std::move(sorted_ys);
+    }
+    if (drag_curve_ >= 0 && drag_curve_ < static_cast<int>(curves_.size()) &&
+        curves_[drag_curve_].xs == shared_xs &&
+        drag_index_ >= 0 && static_cast<size_t>(drag_index_) < new_index_of.size()) {
+        drag_index_ = new_index_of[static_cast<size_t>(drag_index_)];
+    }
+    if (!selected_points_.empty()) {
+        std::set<std::pair<int, int>> remapped;
+        for (const auto& [ci, pi] : selected_points_) {
+            if (ci >= 0 && ci < static_cast<int>(curves_.size()) &&
+                curves_[ci].xs == shared_xs &&
+                pi >= 0 && static_cast<size_t>(pi) < new_index_of.size()) {
+                remapped.insert({ci, new_index_of[static_cast<size_t>(pi)]});
+            } else {
+                remapped.insert({ci, pi});
+            }
+        }
+        selected_points_ = std::move(remapped);
     }
 }
 
@@ -523,7 +545,6 @@ void CurveEditor::mouseMoveEvent(QMouseEvent* event) {
     const double target_x = lock_x ? drag_anchor_x_ : x;
     if (lock_y) y = drag_anchor_y_;
     const double dx = target_x - drag_anchor_x_;
-    const double dy = y - drag_anchor_y_;
     const double screen_dy = event->position().y() - drag_start_pos_.y();
 
     std::vector<std::pair<int, int>> targets;
@@ -561,13 +582,8 @@ void CurveEditor::mouseMoveEvent(QMouseEvent* event) {
     drag_anchor_x_ = target_x;
     drag_anchor_y_ = y;
     normalizeSelection();
-    auto [new_curve, new_index, new_distance] = nearestPoint(event->position());
-    if (new_curve >= 0 && new_distance <= 18.0) {
-        drag_curve_ = new_curve;
-        drag_index_ = new_index;
-        if (selected_points_.empty()) {
-            selected_points_.insert({new_curve, new_index});
-        }
+    if (selected_points_.empty() && drag_curve_ >= 0 && drag_index_ >= 0) {
+        selected_points_.insert({drag_curve_, drag_index_});
     }
     emit curveChanged();
     update();

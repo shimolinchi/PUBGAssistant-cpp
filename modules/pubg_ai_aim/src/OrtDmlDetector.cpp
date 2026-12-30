@@ -17,6 +17,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#if defined(_M_X64)
+#include <immintrin.h>
+#include <intrin.h>
+#endif
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -31,6 +35,32 @@ std::runtime_error windowsError(const char* operation) {
     return std::runtime_error(
         std::string(operation) + " failed with Win32 error " + std::to_string(GetLastError()));
 }
+
+#if defined(_M_X64)
+bool cpuSupportsAvx2() noexcept {
+    int info[4]{};
+    __cpuid(info, 0);
+    if (info[0] < 7) {
+        return false;
+    }
+    __cpuid(info, 1);
+    const bool osxsave = (info[2] & (1 << 27)) != 0;
+    const bool avx = (info[2] & (1 << 28)) != 0;
+    if (!osxsave || !avx) {
+        return false;
+    }
+    if ((_xgetbv(0) & 0x6u) != 0x6u) {
+        return false;
+    }
+    __cpuidex(info, 7, 0);
+    return (info[1] & (1 << 5)) != 0;
+}
+
+bool hasAvx2() noexcept {
+    static const bool supported = cpuSupportsAvx2();
+    return supported;
+}
+#endif
 
 class OrtDmlDetector final : public IObjectDetector {
 public:
@@ -322,6 +352,66 @@ private:
             float* r_plane = input_tensor_.data();
             float* g_plane = r_plane + plane;
             float* b_plane = g_plane + plane;
+#if defined(_M_X64)
+            if (hasAvx2()) {
+                const __m256i mask = _mm256_set1_epi32(0xFF);
+                const __m256 inv255 = _mm256_set1_ps(kInv255);
+                for (int y = 0; y < output_height; ++y) {
+                    const auto* row = bytes + static_cast<std::size_t>(y) * frame.stride;
+                    const std::size_t row_base = static_cast<std::size_t>(y) * output_width;
+                    int x = 0;
+                    for (; x + 8 <= output_width; x += 8) {
+                        const __m256i bgra = _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i*>(row + static_cast<std::size_t>(x) * 4));
+                        const __m256 fb = _mm256_mul_ps(
+                            _mm256_cvtepi32_ps(_mm256_and_si256(bgra, mask)), inv255);
+                        const __m256 fg = _mm256_mul_ps(
+                            _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(bgra, 8), mask)), inv255);
+                        const __m256 fr = _mm256_mul_ps(
+                            _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(bgra, 16), mask)), inv255);
+                        _mm256_storeu_ps(b_plane + row_base + x, fb);
+                        _mm256_storeu_ps(g_plane + row_base + x, fg);
+                        _mm256_storeu_ps(r_plane + row_base + x, fr);
+                    }
+                    for (; x < output_width; ++x) {
+                        const auto* pixel = row + static_cast<std::size_t>(x) * 4;
+                        b_plane[row_base + x] = static_cast<float>(pixel[0]) * kInv255;
+                        g_plane[row_base + x] = static_cast<float>(pixel[1]) * kInv255;
+                        r_plane[row_base + x] = static_cast<float>(pixel[2]) * kInv255;
+                    }
+                }
+                return;
+            }
+            {
+                const __m128i mask = _mm_set1_epi32(0xFF);
+                const __m128 inv255 = _mm_set1_ps(kInv255);
+                for (int y = 0; y < output_height; ++y) {
+                    const auto* row = bytes + static_cast<std::size_t>(y) * frame.stride;
+                    const std::size_t row_base = static_cast<std::size_t>(y) * output_width;
+                    int x = 0;
+                    for (; x + 4 <= output_width; x += 4) {
+                        const __m128i bgra = _mm_loadu_si128(
+                            reinterpret_cast<const __m128i*>(row + static_cast<std::size_t>(x) * 4));
+                        const __m128 fb = _mm_mul_ps(
+                            _mm_cvtepi32_ps(_mm_and_si128(bgra, mask)), inv255);
+                        const __m128 fg = _mm_mul_ps(
+                            _mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(bgra, 8), mask)), inv255);
+                        const __m128 fr = _mm_mul_ps(
+                            _mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(bgra, 16), mask)), inv255);
+                        _mm_storeu_ps(b_plane + row_base + x, fb);
+                        _mm_storeu_ps(g_plane + row_base + x, fg);
+                        _mm_storeu_ps(r_plane + row_base + x, fr);
+                    }
+                    for (; x < output_width; ++x) {
+                        const auto* pixel = row + static_cast<std::size_t>(x) * 4;
+                        b_plane[row_base + x] = static_cast<float>(pixel[0]) * kInv255;
+                        g_plane[row_base + x] = static_cast<float>(pixel[1]) * kInv255;
+                        r_plane[row_base + x] = static_cast<float>(pixel[2]) * kInv255;
+                    }
+                }
+                return;
+            }
+#else
             for (int y = 0; y < output_height; ++y) {
                 const auto* row = bytes + static_cast<std::size_t>(y) * frame.stride;
                 const std::size_t row_base = static_cast<std::size_t>(y) * output_width;
@@ -333,6 +423,7 @@ private:
                 }
             }
             return;
+#endif
         }
 
         const bool is_rgbOrder = frame.format == PixelFormat::Rgb8;

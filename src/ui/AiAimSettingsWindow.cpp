@@ -141,6 +141,7 @@ void AiAimSettingsWindow::addParameter(QFormLayout* form, const AiAimParameterSp
         field.number->setSuffix(QString::fromUtf8(spec.suffix));
         field.number->setMinimumWidth(118);
         field.number->setKeyboardTracking(false);
+        field.number->setFocusPolicy(Qt::StrongFocus);
         input = field.number;
         connect(field.number, &QDoubleSpinBox::valueChanged, this, [this, index] {
             if (!loading_) fields_[index].edited = true;
@@ -174,6 +175,13 @@ void AiAimSettingsWindow::addParameter(QFormLayout* form, const AiAimParameterSp
 }
 
 bool AiAimSettingsWindow::eventFilter(QObject* watched, QEvent* event) {
+    if (event->type() == QEvent::Wheel) {
+        if (qobject_cast<QDoubleSpinBox*>(watched) ||
+            (watched && qobject_cast<QDoubleSpinBox*>(watched->parent()))) {
+            event->ignore();
+            return true;
+        }
+    }
     if (event->type() == QEvent::FocusIn || event->type() == QEvent::MouseButtonPress) {
         const auto index = watched->property("aiParameterIndex");
         if (index.isValid()) showParameterHelp(static_cast<std::size_t>(index.toInt()));

@@ -13,7 +13,8 @@ namespace pubg {
 
 namespace {
 bool isPngFile(const std::filesystem::directory_entry& file) {
-    return file.is_regular_file() && hasExtensionIgnoreCase(file.path(), L".png");
+    std::error_code ec;
+    return file.is_regular_file(ec) && !ec && hasExtensionIgnoreCase(file.path(), L".png");
 }
 
 cv::Mat ensure8U(const cv::Mat& img) {
@@ -51,8 +52,10 @@ cv::Mat TemplateMatcher::imreadUnicode(const std::filesystem::path& path, int fl
 
 std::vector<cv::Mat> TemplateMatcher::loadFlatGrayTemplates(const std::filesystem::path& directory, int width, int height) {
     std::vector<cv::Mat> templates;
-    if (width <= 0 || height <= 0 || !std::filesystem::exists(directory)) return templates;
-    for (const auto& file : std::filesystem::directory_iterator(directory)) {
+    std::error_code ec;
+    if (width <= 0 || height <= 0 || !std::filesystem::exists(directory, ec) || ec) return templates;
+    for (std::filesystem::directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& file = *it;
         if (!isPngFile(file)) continue;
         auto image = imreadUnicode(file.path(), cv::IMREAD_GRAYSCALE);
         if (image.empty()) continue;
@@ -79,17 +82,23 @@ cv::Mat TemplateMatcher::preprocessWeapon(const cv::Mat& bgr) {
 
 std::vector<WeaponTemplate> TemplateMatcher::loadWeaponTemplates(const std::filesystem::path& dir) {
     std::vector<WeaponTemplate> out;
-    if (!std::filesystem::exists(dir)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec) || ec) {
         std::cerr << "[templates] missing weapon dir " << utf8Path(dir) << "\n";
         return out;
     }
     static const cv::Mat kDilate5x5 = cv::Mat::ones(5, 5, CV_8U);
-    for (const auto& weapon_dir : std::filesystem::directory_iterator(dir)) {
-        if (!weapon_dir.is_directory()) {
+    cv::Mat gray_scratch;
+    for (std::filesystem::directory_iterator w_it(dir, ec), w_end; !ec && w_it != w_end; w_it.increment(ec)) {
+        const auto& weapon_dir = *w_it;
+        std::error_code dir_ec;
+        if (!weapon_dir.is_directory(dir_ec) || dir_ec) {
             continue;
         }
         const std::string weapon = utf8Path(weapon_dir.path().filename());
-        for (const auto& file : std::filesystem::directory_iterator(weapon_dir.path())) {
+        for (std::filesystem::directory_iterator f_it(weapon_dir.path(), dir_ec), f_end;
+             !dir_ec && f_it != f_end; f_it.increment(dir_ec)) {
+            const auto& file = *f_it;
             if (!isPngFile(file)) {
                 continue;
             }
@@ -97,13 +106,14 @@ std::vector<WeaponTemplate> TemplateMatcher::loadWeaponTemplates(const std::file
             if (img.empty()) {
                 continue;
             }
-            cv::Mat edges = preprocessWeapon(img);
+            cv::Mat edges;
+            preprocessWeapon(img, gray_scratch, edges);
             cv::Mat mask;
             cv::dilate(edges, mask, kDilate5x5, {-1, -1}, 1);
             if (cv::countNonZero(mask) == 0) {
                 continue;
             }
-            out.push_back({weapon, edges, mask});
+            out.push_back({weapon, std::move(edges), std::move(mask)});
         }
     }
     std::cerr << "[templates] weapon templates: " << out.size() << "\n";
@@ -112,15 +122,20 @@ std::vector<WeaponTemplate> TemplateMatcher::loadWeaponTemplates(const std::file
 
 std::unordered_map<std::string, std::vector<cv::Mat>> TemplateMatcher::loadGrayTemplates(const std::filesystem::path& dir) {
     std::unordered_map<std::string, std::vector<cv::Mat>> out;
-    if (!std::filesystem::exists(dir)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec) || ec) {
         return out;
     }
-    for (const auto& item_dir : std::filesystem::directory_iterator(dir)) {
-        if (!item_dir.is_directory()) {
+    for (std::filesystem::directory_iterator i_it(dir, ec), i_end; !ec && i_it != i_end; i_it.increment(ec)) {
+        const auto& item_dir = *i_it;
+        std::error_code dir_ec;
+        if (!item_dir.is_directory(dir_ec) || dir_ec) {
             continue;
         }
         const std::string name = utf8Path(item_dir.path().filename());
-        for (const auto& file : std::filesystem::directory_iterator(item_dir.path())) {
+        for (std::filesystem::directory_iterator f_it(item_dir.path(), dir_ec), f_end;
+             !dir_ec && f_it != f_end; f_it.increment(dir_ec)) {
+            const auto& file = *f_it;
             if (!isPngFile(file)) {
                 continue;
             }
@@ -135,15 +150,13 @@ std::unordered_map<std::string, std::vector<cv::Mat>> TemplateMatcher::loadGrayT
             } else if (img.channels() == 3) {
                 cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
             } else if (img.channels() == 2) {
-                std::vector<cv::Mat> ch;
-                cv::split(img, ch);
-                gray = ch[0];
+                cv::extractChannel(img, gray, 0);
             } else if (img.channels() == 1) {
                 gray = img;
             } else {
                 continue;
             }
-            out[name].push_back(gray);
+            out[name].push_back(std::move(gray));
         }
     }
     return out;
@@ -151,15 +164,20 @@ std::unordered_map<std::string, std::vector<cv::Mat>> TemplateMatcher::loadGrayT
 
 std::unordered_map<std::string, std::vector<MaskedTemplate>> TemplateMatcher::loadMaskedTemplates(const std::filesystem::path& dir) {
     std::unordered_map<std::string, std::vector<MaskedTemplate>> out;
-    if (!std::filesystem::exists(dir)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec) || ec) {
         return out;
     }
-    for (const auto& item_dir : std::filesystem::directory_iterator(dir)) {
-        if (!item_dir.is_directory()) {
+    for (std::filesystem::directory_iterator i_it(dir, ec), i_end; !ec && i_it != i_end; i_it.increment(ec)) {
+        const auto& item_dir = *i_it;
+        std::error_code dir_ec;
+        if (!item_dir.is_directory(dir_ec) || dir_ec) {
             continue;
         }
         const std::string name = utf8Path(item_dir.path().filename());
-        for (const auto& file : std::filesystem::directory_iterator(item_dir.path())) {
+        for (std::filesystem::directory_iterator f_it(item_dir.path(), dir_ec), f_end;
+             !dir_ec && f_it != f_end; f_it.increment(dir_ec)) {
+            const auto& file = *f_it;
             if (!isPngFile(file)) {
                 continue;
             }
@@ -171,10 +189,9 @@ std::unordered_map<std::string, std::vector<MaskedTemplate>> TemplateMatcher::lo
             cv::Mat bgr;
             cv::Mat mask;
             if (img.channels() == 4) {
-                std::vector<cv::Mat> channels;
-                cv::split(img, channels);
-                cv::merge(std::vector<cv::Mat>{channels[0], channels[1], channels[2]}, bgr);
-                cv::threshold(channels[3], mask, 1, 255, cv::THRESH_BINARY);
+                cv::cvtColor(img, bgr, cv::COLOR_BGRA2BGR);
+                cv::extractChannel(img, mask, 3);
+                cv::threshold(mask, mask, 1, 255, cv::THRESH_BINARY);
                 const int nz = cv::countNonZero(mask);
                 if (nz == 0) {
                     continue;
@@ -185,10 +202,11 @@ std::unordered_map<std::string, std::vector<MaskedTemplate>> TemplateMatcher::lo
             } else if (img.channels() == 3) {
                 bgr = img;
             } else if (img.channels() == 2) {
-                std::vector<cv::Mat> channels;
-                cv::split(img, channels);
-                cv::cvtColor(channels[0], bgr, cv::COLOR_GRAY2BGR);
-                cv::threshold(channels[1], mask, 1, 255, cv::THRESH_BINARY);
+                cv::Mat ch0;
+                cv::extractChannel(img, ch0, 0);
+                cv::cvtColor(ch0, bgr, cv::COLOR_GRAY2BGR);
+                cv::extractChannel(img, mask, 1);
+                cv::threshold(mask, mask, 1, 255, cv::THRESH_BINARY);
                 const int nz = cv::countNonZero(mask);
                 if (nz == 0) {
                     continue;
@@ -201,7 +219,7 @@ std::unordered_map<std::string, std::vector<MaskedTemplate>> TemplateMatcher::lo
             } else {
                 continue;
             }
-            out[name].push_back({name, bgr, mask});
+            out[name].push_back({name, std::move(bgr), std::move(mask)});
         }
     }
     return out;
@@ -211,10 +229,12 @@ namespace {
 std::vector<cv::Mat> loadAlphaBinaryTemplatesImpl(const std::filesystem::path& dir, double scale) {
     std::vector<cv::Mat> out;
     auto loadFrom = [&out, scale](const std::filesystem::path& path) {
-        if (!std::filesystem::exists(path)) {
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec) || ec) {
             return;
         }
-        for (const auto& file : std::filesystem::directory_iterator(path)) {
+        for (std::filesystem::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto& file = *it;
             if (!isPngFile(file)) {
                 continue;
             }
@@ -223,17 +243,16 @@ std::vector<cv::Mat> loadAlphaBinaryTemplatesImpl(const std::filesystem::path& d
                 continue;
             }
             img = ensure8U(img);
-            std::vector<cv::Mat> channels;
-            cv::split(img, channels);
             cv::Mat binary;
-            cv::threshold(channels[3], binary, 128, 255, cv::THRESH_BINARY);
+            cv::extractChannel(img, binary, 3);
+            cv::threshold(binary, binary, 128, 255, cv::THRESH_BINARY);
             if (std::isfinite(scale) && std::abs(scale - 1.0) > 0.01) {
                 const int width = std::max(1, static_cast<int>(std::lround(binary.cols * scale)));
                 const int height = std::max(1, static_cast<int>(std::lround(binary.rows * scale)));
                 cv::resize(binary, binary, cv::Size(width, height), 0.0, 0.0, cv::INTER_NEAREST);
                 cv::threshold(binary, binary, 128, 255, cv::THRESH_BINARY);
             }
-            out.push_back(binary);
+            out.push_back(std::move(binary));
         }
     };
     loadFrom(dir);

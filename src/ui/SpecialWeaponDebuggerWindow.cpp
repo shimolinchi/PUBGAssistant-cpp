@@ -44,17 +44,34 @@ std::pair<double, double> paddedYRange(const std::vector<double>& ys, const std:
     return {min_y - span * 0.1, max_y + span * 0.1};
 }
 
+void appendNumericArrayFromObject(const Json& cfg, const std::string& key, std::vector<double>& out) {
+    const auto it = cfg.find(key);
+    if (it == cfg.end() || !it->is_array()) return;
+    out.reserve(out.size() + it->size());
+    for (const auto& v : *it) {
+        if (!v.is_number()) continue;
+        const double val = v.get<double>();
+        if (std::isfinite(val)) out.push_back(val);
+    }
+}
+
 std::pair<double, double> throwableXRange(const Config& config, int mode_index) {
-    const auto cfg = config.read([](const Json& data) {
-        return data.value("throwables_config", Json::object());
+    return config.read([mode_index](const Json& data) -> std::pair<double, double> {
+        const auto it = data.find("throwables_config");
+        if (it == data.end() || !it->is_object()) {
+            if (mode_index == 2) return {65.0, 90.0};
+            if (mode_index == 1) return {50.0, 65.0};
+            return {20.0, 50.0};
+        }
+        const Json& cfg = *it;
+        if (mode_index == 2) {
+            return {cfg.value("run_jump_min_dist", 65.0), cfg.value("run_jump_max_dist", 90.0)};
+        }
+        if (mode_index == 1) {
+            return {cfg.value("jump_min_dist", 50.0), cfg.value("jump_max_dist", 65.0)};
+        }
+        return {cfg.value("normal_min_dist", 20.0), cfg.value("normal_max_dist", 50.0)};
     });
-    if (mode_index == 2) {
-        return {cfg.value("run_jump_min_dist", 65.0), cfg.value("run_jump_max_dist", 90.0)};
-    }
-    if (mode_index == 1) {
-        return {cfg.value("jump_min_dist", 50.0), cfg.value("jump_max_dist", 65.0)};
-    }
-    return {cfg.value("normal_min_dist", 20.0), cfg.value("normal_max_dist", 50.0)};
 }
 
 } // namespace
@@ -225,23 +242,15 @@ void SpecialWeaponDebuggerWindow::bindCurve(const std::string& config_key, const
     active_label_ = label;
     xs_.clear();
     ys_.clear();
-    const auto cfg = config_.read([&](const Json& data) {
-        return data.value(config_key, Json::object());
+    config_.read([&](const Json& data) {
+        const auto it = data.find(config_key);
+        if (it == data.end() || !it->is_object()) return;
+        appendNumericArrayFromObject(*it, x_key, xs_);
+        appendNumericArrayFromObject(*it, y_key, ys_);
     });
-    auto appendNumericArray = [&](const std::string& key, std::vector<double>& out) {
-        auto it = cfg.find(key);
-        if (it == cfg.end() || !it->is_array()) return;
-        for (const auto& v : *it) {
-            if (!v.is_number()) continue;
-            const double val = v.get<double>();
-            if (std::isfinite(val)) out.push_back(val);
-        }
-    };
-    appendNumericArray(x_key, xs_);
-    appendNumericArray(y_key, ys_);
     const double max_x = xs_.empty() ? 100.0 : std::max(100.0, *std::max_element(xs_.begin(), xs_.end()));
     const auto [min_y, max_y] = paddedYRange(ys_);
-    curve_editor_->setAxisLabels(QStringLiteral("下坠比例"));
+    curve_editor_->setAxisLabels(label);
     curve_editor_->setFixedXRange(0.0, max_x);
     curve_editor_->setFixedYRange(min_y, max_y);
     curve_editor_->clearSelection();
@@ -271,21 +280,13 @@ void SpecialWeaponDebuggerWindow::bindThrowables(int mode_index) {
     ys_.clear();
     ys2_.clear();
 
-    const auto cfg = config_.read([&](const Json& data) {
-        return data.value(active_config_, Json::object());
+    config_.read([&](const Json& data) {
+        const auto it = data.find(active_config_);
+        if (it == data.end() || !it->is_object()) return;
+        appendNumericArrayFromObject(*it, active_x_, xs_);
+        appendNumericArrayFromObject(*it, active_y_, ys_);
+        appendNumericArrayFromObject(*it, active_y2_, ys2_);
     });
-    auto appendNumericArray = [&](const std::string& key, std::vector<double>& out) {
-        auto it = cfg.find(key);
-        if (it == cfg.end() || !it->is_array()) return;
-        for (const auto& v : *it) {
-            if (!v.is_number()) continue;
-            const double val = v.get<double>();
-            if (std::isfinite(val)) out.push_back(val);
-        }
-    };
-    appendNumericArray(active_x_, xs_);
-    appendNumericArray(active_y_, ys_);
-    appendNumericArray(active_y2_, ys2_);
     const auto [min_x, max_x] = throwableXRange(config_, mode_index);
     const auto [min_y, max_y] = paddedYRange(ys_);
     const auto [right_min_y, right_max_y] = paddedYRange(ys2_);
@@ -315,12 +316,19 @@ void SpecialWeaponDebuggerWindow::bindParams(const std::string& config_key, cons
     auto* panel = new QWidget(this);
     panel->setStyleSheet(themedWidgetStyle(currentUiTheme(config_)));
     auto* form = new QFormLayout(panel);
-    const auto cfg = config_.read([&](const Json& data) {
-        return data.value(config_key, Json::object());
+    std::vector<double> values;
+    values.reserve(fields.size());
+    config_.read([&](const Json& data) {
+        const auto it = data.find(config_key);
+        const bool has_obj = it != data.end() && it->is_object();
+        for (const auto& field : fields) {
+            values.push_back(has_obj ? it->value(field.key, field.fallback) : field.fallback);
+        }
     });
-    for (const auto& field : fields) {
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        const auto& field = fields[i];
         auto* edit = new QLineEdit(panel);
-        edit->setText(QString::number(cfg.value(field.key, field.fallback)));
+        edit->setText(QString::number(values[i]));
         param_edits_[field.key] = edit;
         form->addRow(field.label, edit);
     }
@@ -339,7 +347,9 @@ void SpecialWeaponDebuggerWindow::bindParams(const std::string& config_key, cons
 void SpecialWeaponDebuggerWindow::addPoint() {
     if (right_panel_ != curve_editor_) return;
     const bool is_throwable = !active_y2_.empty();
-    const auto [throw_min_x, throw_max_x] = throwableXRange(config_, throw_mode_combo_->currentIndex());
+    const auto [throw_min_x, throw_max_x] = is_throwable
+        ? throwableXRange(config_, throw_mode_combo_->currentIndex())
+        : std::pair{0.0, 100.0};
     if (xs_.empty()) {
         xs_.push_back(is_throwable ? throw_min_x : 50.0);
         ys_.push_back(0.5);

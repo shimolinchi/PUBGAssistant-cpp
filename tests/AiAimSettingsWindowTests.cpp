@@ -153,13 +153,20 @@ void testWheelDoesNotEditAiParameters() {
     AiAimSettingsWindow window(fixture.config);
     for (auto* input : window.findChildren<QDoubleSpinBox*>()) {
         const double original = input->value();
-        for (const int delta : {120, -120}) {
-            const QPoint center = input->rect().center();
-            QWheelEvent wheel(QPointF(center), QPointF(input->mapToGlobal(center)),
-                              QPoint(), QPoint(0, delta), Qt::NoButton, Qt::NoModifier,
-                              Qt::NoScrollPhase, false);
-            QApplication::sendEvent(input, &wheel);
-            require(nearlyEqual(input->value(), original), "wheel edited an AI parameter");
+        for (const bool focused : {false, true}) {
+            if (focused) {
+                input->setFocus(Qt::MouseFocusReason);
+            } else {
+                input->clearFocus();
+            }
+            for (const int delta : {120, -120}) {
+                const QPoint center = input->rect().center();
+                QWheelEvent wheel(QPointF(center), QPointF(input->mapToGlobal(center)),
+                                  QPoint(), QPoint(0, delta), Qt::NoButton, Qt::NoModifier,
+                                  Qt::NoScrollPhase, false);
+                QApplication::sendEvent(input, &wheel);
+                require(nearlyEqual(input->value(), original), "wheel edited an AI parameter");
+            }
         }
     }
     click(window, "aiSettingsSave");
