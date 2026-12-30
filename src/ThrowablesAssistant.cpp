@@ -21,8 +21,28 @@ std::string oneDecimal(double value) {
 
 
 int configuredKey(const Config& config, const char* name, const char* fallback) {
-    return InputController::parseVirtualKey(config.read(
-        [&](const Json& root) { return root.value("hotkeys", Json::object()).value(name, std::string(fallback)); }));
+    return InputController::parseVirtualKey(config.read([&](const Json& root) {
+        const auto hotkeys = root.find("hotkeys");
+        if (hotkeys == root.end() || !hotkeys->is_object())
+            return std::string(fallback);
+        const auto it = hotkeys->find(name);
+        return (it != hotkeys->end() && it->is_string()) ? it->get<std::string>() : std::string(fallback);
+    }));
+}
+
+const std::array<std::string, 4>& throwableColorOrder() {
+    static const std::array<std::string, 4> names{"Yellow", "Orange", "Blue", "Green"};
+    return names;
+}
+
+std::array<cv::Scalar, 4> resolveThrowableColorBgr(const std::unordered_map<std::string, std::string>& hex) {
+    std::array<cv::Scalar, 4> out{};
+    const auto& names = throwableColorOrder();
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        const auto it = hex.find(names[i]);
+        out[i] = hexToBgr(it != hex.end() ? it->second : "#FFFFFF");
+    }
+    return out;
 }
 
 ThrowableSettings parseThrowableSettings(const Json& cfg) {
@@ -53,7 +73,7 @@ ThrowablesAssistant::ThrowablesAssistant(Config& config, RegionManager& regions,
     : config_(config), regions_(regions), ballistics_(config), physical_keys_(services.keys.physical_down),
       services_{std::move(services.distances), sequenceKeys(std::move(services.keys), physical_keys_, KeySource::Throwable),
                 std::move(services.allowed)}, sequence_(services_.keys),
-      hex_(config.markerHex()) {
+      color_bgr_(resolveThrowableColorBgr(config.markerHex())) {
     if (!services_.keys.is_down || !services_.keys.send || !services_.distances)
         throw std::invalid_argument("Incomplete throwable services");
     if (!services_.allowed)
@@ -114,8 +134,9 @@ void ThrowablesAssistant::setSelectedColor(const std::string& color) {
     sequence_.stop();
 }
 void ThrowablesAssistant::setMarkerHex(std::unordered_map<std::string, std::string> hex) {
+    const auto resolved = resolveThrowableColorBgr(hex);
     std::lock_guard lock(mutex_);
-    hex_ = std::move(hex);
+    color_bgr_ = resolved;
 }
 void ThrowablesAssistant::setPhysicalKeyQuery(std::function<bool(int)> query) {
     physical_keys_.set(std::move(query));
@@ -260,44 +281,17 @@ void ThrowablesAssistant::drawWarningBox(const std::string& text) {
     overlay_.pumpMessages();
 }
 
-void ThrowablesAssistant::render() {
-    LatestRenderPublication::Revision ticket;
+ThrowablesAssistant::CachedRenderConfig ThrowablesAssistant::loadRenderConfig() const {
+    const auto current_rev = config_.revision();
     {
-        std::lock_guard control(control_);
-        if (!enabled_ || stopped_)
-            return;
-        ticket = publication_.issue();
+        std::lock_guard cache_lock(render_cache_mutex_);
+        if (render_cache_valid_ && cached_render_revision_ == current_rev)
+            return cached_render_cfg_;
     }
-    const auto dists = services_.distances();
-    std::unordered_map<std::string, std::string> hex;
-    std::string warning;
-    {
-        std::lock_guard lock(mutex_);
-        hex = hex_;
-        if (!warning_text_.empty() && nowSeconds() <= warning_until_) {
-            warning = warning_text_;
-        }
-        if (!warning_text_.empty() && nowSeconds() > warning_until_) {
-            warning_text_.clear();
-        }
-    }
-    if (!warning.empty()) {
-        publication_.publishIfLatest(ticket, [&] {
-            if (!enabled_ || stopped_)
-                return;
-            drawWarningBox(warning);
-        });
-        return;
-    }
-    struct ThrowRenderConfig {
-        ThrowableSettings settings;
-        double total_time = 5.0;
-        double arc_radius_ratio = 0.097;
-        double text_size = 16.0;
-        int text_alpha = 255;
-    };
-    const auto render_cfg = config_.read([](const Json& root) {
-        ThrowRenderConfig out;
+    std::uint64_t loaded_rev = 0;
+    const auto loaded = config_.read([&](const Json& root) {
+        loaded_rev = config_.revision();
+        CachedRenderConfig out;
         const auto it = root.find("throwables_config");
         if (it != root.end() && it->is_object()) {
             out.settings = parseThrowableSettings(*it);
@@ -317,22 +311,64 @@ void ThrowablesAssistant::render() {
         }
         return out;
     });
+    {
+        std::lock_guard cache_lock(render_cache_mutex_);
+        if (!render_cache_valid_ || loaded_rev >= cached_render_revision_) {
+            cached_render_cfg_ = loaded;
+            cached_render_revision_ = loaded_rev;
+            render_cache_valid_ = true;
+        }
+    }
+    return loaded;
+}
+
+void ThrowablesAssistant::render() {
+    LatestRenderPublication::Revision ticket;
+    {
+        std::lock_guard control(control_);
+        if (!enabled_ || stopped_)
+            return;
+        ticket = publication_.issue();
+    }
+    const auto dists = services_.distances();
+    std::array<cv::Scalar, 4> color_bgr{};
+    std::string warning;
+    {
+        std::lock_guard lock(mutex_);
+        color_bgr = color_bgr_;
+        if (!warning_text_.empty()) {
+            if (nowSeconds() <= warning_until_) {
+                warning = warning_text_;
+            } else {
+                warning_text_.clear();
+            }
+        }
+    }
+    if (!warning.empty()) {
+        publication_.publishIfLatest(ticket, [&] {
+            if (!enabled_ || stopped_)
+                return;
+            drawWarningBox(warning);
+        });
+        return;
+    }
+    const auto render_cfg = loadRenderConfig();
     const auto& settings = render_cfg.settings;
     const double total_time = render_cfg.total_time;
     const double arc_radius = regions_.screenWidth() * render_cfg.arc_radius_ratio;
     const double cx = regions_.screenWidth() / 2.0;
     const double cy = regions_.screenHeight() / 2.0;
     std::vector<OverlayCommand> cmds;
-    cmds.push_back({OverlayCommand::Type::Line, cx, cy, cx, regions_.screenHeight() * 0.9, 0, "", hexToBgr("#FFFFFF"),
-                    1, 18, 255});
+    cmds.reserve(17);
+    cmds.push_back({OverlayCommand::Type::Line, cx, cy, cx, regions_.screenHeight() * 0.9, 0, "",
+                    cv::Scalar(255, 255, 255), 1, 18, 255});
     constexpr double arc_span = 50.0 * std::numbers::pi / 180.0;
-    static constexpr std::array<const char*, 4> color_order{"Yellow", "Orange", "Blue", "Green"};
+    const auto& color_order = throwableColorOrder();
     const double text_size = render_cfg.text_size;
     const int text_alpha = render_cfg.text_alpha;
     int drawn = 0;
-    for (const char* color_name : color_order) {
-        const std::string color(color_name);
-        const auto dist_it = dists.find(color);
+    for (std::size_t i = 0; i < color_order.size(); ++i) {
+        const auto dist_it = dists.find(color_order[i]);
         const double dist = dist_it != dists.end() ? dist_it->second : 0.0;
         if (!std::isfinite(dist) || dist <= 0.0)
             continue;
@@ -345,8 +381,7 @@ void ThrowablesAssistant::render() {
         }
 
         const double y = regions_.screenHeight() * ratio;
-        const auto hex_it = hex.find(color);
-        const auto bgr = hexToBgr(hex_it != hex.end() ? hex_it->second : "#FFFFFF");
+        const auto& bgr = color_bgr[i];
         cmds.push_back({OverlayCommand::Type::Line, cx - 30, y, cx + 30, y, 0, "", bgr, 1});
         cmds.push_back({OverlayCommand::Type::Text, cx + 34, y - 10, 0, 0, 0,
                         std::to_string(static_cast<int>(std::round(dist))) + "m", bgr, 1,

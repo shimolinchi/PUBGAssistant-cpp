@@ -71,6 +71,16 @@ int main(int argc, char** argv) {
         require(ballistics.rocketRatio(50) == 0.5, "cached ballistic curve ignored revision update");
         config.write([](pubg::Json& root) { root["rocket_config"]["calib_ratios"] = {0, "bad"}; });
         require(ballistics.rocketRatio(50) == 0, "bad calibration threw or produced a valid mark");
+        config.write([](pubg::Json& root) {
+            root["mortar_config"]["fpp_dists"] = {200, 100};
+            root["mortar_config"]["fpp_elevations"] = {0.2, 0.4};
+            root["mortar_config"]["tpp_dists"] = {100, 200};
+            root["mortar_config"]["tpp_elevations"] = {0.2, 0.4};
+            root["mortar_config"]["a_param"] = 0.5;
+            root["mortar_config"]["b_param"] = 0.5;
+        });
+        require(std::abs(ballistics.mortarTrueDistance(150.0, 0.5) - 135.0) < 1e-9,
+                "invalid FPP mortar curve failed to fall back to valid TPP curve");
         std::cout << "Ballistic interpolation boundaries, invalid calibration and revision updates passed\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

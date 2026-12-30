@@ -21,6 +21,21 @@ AssistHudLayout assistHudLayout(const RegionManager& regions, double scale) {
     return distancePanelLayout(regions.getRealRegion("minimap_region"), regions.geometry().desktop, scale);
 }
 
+const std::array<std::string, 4>& panelColorNames() {
+    static const std::array<std::string, 4> names{"Yellow", "Orange", "Blue", "Green"};
+    return names;
+}
+
+std::array<cv::Scalar, 4> resolvePanelBgr(const std::unordered_map<std::string, std::string>& hex) {
+    std::array<cv::Scalar, 4> out{};
+    const auto& names = panelColorNames();
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        const auto it = hex.find(names[i]);
+        out[i] = hexToBgr(it != hex.end() ? it->second : "#FFFFFF");
+    }
+    return out;
+}
+
 } // namespace
 
 SpecialAssistants::SpecialAssistants(Config& config, RegionManager& regions, MinimapRadar& minimap,
@@ -89,10 +104,27 @@ void SpecialAssistants::setDisplayEnabled(bool enabled) {
 void SpecialAssistants::setManualEnabled(const std::string& key, bool enabled) {
     {
         std::lock_guard lock(mutex_);
-        if (stopped_ || manual_[key] == enabled)
+        if (stopped_)
             return;
-        manual_[key] = enabled;
-        if (key == "vss" || key == "crossbow")
+        bool* target = nullptr;
+        bool resets_crosshair = false;
+        if (key == "mortar") {
+            target = &mortar_enabled_;
+        } else if (key == "rocket") {
+            target = &rocket_enabled_;
+        } else if (key == "vss") {
+            target = &vss_enabled_;
+            resets_crosshair = true;
+        } else if (key == "crossbow") {
+            target = &crossbow_enabled_;
+            resets_crosshair = true;
+        } else {
+            return;
+        }
+        if (*target == enabled)
+            return;
+        *target = enabled;
+        if (resets_crosshair)
             ++crosshair_epoch_;
         (void)publication_.issue();
     }
@@ -102,31 +134,51 @@ void SpecialAssistants::setMarkerHex(std::unordered_map<std::string, std::string
     {
         std::lock_guard lock(mutex_);
         hex_ = std::move(hex);
+        ++hex_revision_;
         (void)publication_.issue();
     }
     wake_cv_.notify_all();
 }
-bool SpecialAssistants::isManualEnabledLocked(const char* key) const noexcept {
-    const auto it = manual_.find(key);
-    return it != manual_.end() && it->second;
-}
-bool SpecialAssistants::hasActiveManualLocked() const noexcept {
-    return isManualEnabledLocked("mortar") || isManualEnabledLocked("rocket") ||
-           isManualEnabledLocked("vss") || isManualEnabledLocked("crossbow");
+AssistDisplayStyle SpecialAssistants::resolveDisplayStyle(CachedDisplayConfig& cache, int fallback_text_size) const {
+    const auto rev = config_.revision();
+    if (!cache.valid || cache.revision != rev) {
+        cache = config_.read([&](const Json& root) {
+            CachedDisplayConfig loaded;
+            loaded.revision = config_.revision();
+            loaded.valid = true;
+            const auto ui = root.find("ui_state");
+            if (ui == root.end() || !ui->is_object())
+                return loaded;
+            const auto d = ui->find("display");
+            if (d == ui->end() || !d->is_object())
+                return loaded;
+            loaded.panel_scale = displayNumber(*d, "distance_panel_scale", 1.0);
+            const auto ts = d->find("assist_text_size");
+            if (ts != d->end() && ts->is_number() && std::isfinite(ts->get<double>())) {
+                loaded.has_text_size = true;
+                loaded.raw_text_size = ts->get<double>();
+            }
+            loaded.text_alpha = static_cast<int>(
+                std::round(std::clamp(displayNumber(*d, "assist_text_alpha", 1.0), 0.0, 1.0) * 255.0));
+            return loaded;
+        });
+    }
+    const double raw_size = cache.has_text_size ? cache.raw_text_size : static_cast<double>(fallback_text_size);
+    return {cache.panel_scale, static_cast<int>(std::round(std::clamp(raw_size, 12.0, 28.0))), cache.text_alpha};
 }
 void SpecialAssistants::drawRocket(const DistanceMap& dists, const std::unordered_map<std::string, std::string>& hex,
-                                   std::vector<OverlayCommand>& cmds) {
+                                   const AssistDisplayStyle& style, std::vector<OverlayCommand>& cmds) {
     const int width = regions_.screenWidth(), height = regions_.screenHeight();
     const double cx = width / 2., cy = height / 2.;
     cmds.push_back({OverlayCommand::Type::Line, cx, cy, cx, height * .9, 0, "", hexToBgr("#FFFFFF"), 1, 18, 255});
-    const auto style = readAssistDisplayStyle(config_, 18);
     const double font = style.text_size;
     const int alpha = style.text_alpha;
     for (const auto& [color, distance] : dists) {
         const auto mark = rocketRulerMark(width, height, distance, ballistics_.rocketRatio(distance));
         if (!mark)
             continue;
-        const auto bgr = hexToBgr(hex.count(color) ? hex.at(color) : "#FFFFFF");
+        const auto hex_it = hex.find(color);
+        const auto bgr = hexToBgr(hex_it != hex.end() ? hex_it->second : "#FFFFFF");
         cmds.push_back({OverlayCommand::Type::Line, mark->x - 28, mark->y, mark->x + 28, mark->y, 0, "", bgr, 2});
         cmds.push_back({OverlayCommand::Type::Text, mark->x + 36, mark->y - 10, 0, 0, 0,
                         std::to_string(static_cast<int>(std::round(distance))) + "m", bgr, 1, font, alpha});
@@ -135,7 +187,7 @@ void SpecialAssistants::drawRocket(const DistanceMap& dists, const std::unordere
 
 void SpecialAssistants::drawScopedRuler(ScopedWeapon weapon, CrosshairTracker& tracker, const DistanceMap& dists,
                                         const std::unordered_map<std::string, std::string>& hex,
-                                        std::vector<OverlayCommand>& cmds) {
+                                        const AssistDisplayStyle& style, std::vector<OverlayCommand>& cmds) {
     const bool crossbow = weapon == ScopedWeapon::Crossbow;
     const auto tracked = tracker.sample(crosshair_epoch_.load());
     if (!tracked) {
@@ -148,7 +200,6 @@ void SpecialAssistants::drawScopedRuler(ScopedWeapon weapon, CrosshairTracker& t
         cmds.push_back({OverlayCommand::Type::Line, cx - 7, cy - 7, cx + 7, cy + 7, 0, "", black, 2});
         cmds.push_back({OverlayCommand::Type::Line, cx - 7, cy + 7, cx + 7, cy - 7, 0, "", black, 2});
     }
-    const auto style = readAssistDisplayStyle(config_, 16);
     const double font = style.text_size;
     const int alpha = style.text_alpha;
     const double length = crossbow ? 28 : 22;
@@ -158,7 +209,8 @@ void SpecialAssistants::drawScopedRuler(ScopedWeapon weapon, CrosshairTracker& t
                      : vssRulerMark(regions_.screenHeight(), cx, cy, distance, ballistics_.vssDrop(distance));
         if (!mark)
             continue;
-        const auto bgr = hexToBgr(hex.count(color) ? hex.at(color) : "#FFFFFF");
+        const auto hex_it = hex.find(color);
+        const auto bgr = hexToBgr(hex_it != hex.end() ? hex_it->second : "#FFFFFF");
         cmds.push_back({OverlayCommand::Type::Line, cx - length, mark->y, cx + length, mark->y, 0, "", bgr, 2});
         cmds.push_back({OverlayCommand::Type::Text, cx + length + 8, mark->y - (crossbow ? 10 : 9), 0, 0, 0,
                         std::to_string(static_cast<int>(std::round(distance))) + "m", bgr, 1, font, alpha});
@@ -180,34 +232,20 @@ void SpecialAssistants::drawCenterNotice(const std::string& text, const std::str
                     hexToBgr("#FFFFFF"), 1, 18, 255});
 }
 
-void SpecialAssistants::drawMortar(const DistanceMap& dists, const ElevationMap& elevs,
-                                   const std::unordered_map<std::string, std::string>& hex,
-                                   std::vector<OverlayCommand>& cmds) {
-    drawDistancePanelRow(dists, elevs, hex, cmds, 0.0, true);
-}
-
-void SpecialAssistants::drawLargeMapDistances(const DistanceMap& dists, const ElevationMap& elevs,
-                                              const std::unordered_map<std::string, std::string>& hex,
-                                              std::vector<OverlayCommand>& cmds) {
-    drawDistancePanelRow(dists, elevs, hex, cmds, 1.0, true);
-}
-
 void SpecialAssistants::drawDistancePanelRow(const DistanceMap& dists, const ElevationMap& elevs,
-                                             const std::unordered_map<std::string, std::string>& hex,
-                                             std::vector<OverlayCommand>& cmds, double row_selector, bool apply_elevation) const {
-    const auto style = readAssistDisplayStyle(config_, 14);
-    const auto layout = assistHudLayout(regions_, style.panel_scale);
-    const double y = row_selector > 0.5 ? layout.large_y : layout.mortar_y;
-    static constexpr std::array<const char*, 4> color_order{"Yellow", "Orange", "Blue", "Green"};
+                                             const std::array<cv::Scalar, 4>& panel_bgr,
+                                             const AssistDisplayStyle& style, double x, double y, double box_w,
+                                             double box_h, double spacing, std::vector<OverlayCommand>& cmds,
+                                             bool apply_elevation) const {
+    const auto& color_names = panelColorNames();
     const int active_font_size = style.text_size;
     const int active_text_alpha = style.text_alpha;
-    int i = 0;
-    for (const char* color_name : color_order) {
-        const std::string color(color_name);
+    const auto white = cv::Scalar(255, 255, 255);
+    for (std::size_t i = 0; i < color_names.size(); ++i) {
+        const auto& color = color_names[i];
         const auto dist_it = dists.find(color);
         const double dist = dist_it != dists.end() ? dist_it->second : 0.0;
-        const auto hex_it = hex.find(color);
-        const auto bgr = hexToBgr(hex_it != hex.end() ? hex_it->second : "#FFFFFF");
+        const auto& bgr = panel_bgr[i];
         const auto elev_it = elevs.find(color);
         const bool has_elevation = apply_elevation && elev_it != elevs.end() && elev_it->second > 0.0;
         const double elev = has_elevation ? elev_it->second : 0.0;
@@ -227,21 +265,23 @@ void SpecialAssistants::drawDistancePanelRow(const DistanceMap& dists, const Ele
             fill_alpha = 179;
             font_size = active_font_size;
         }
-        const double bx = layout.x + i * (layout.box_w + layout.spacing);
+        const double bx = x + static_cast<double>(i) * (box_w + spacing);
         const double by = y;
-        cmds.push_back({OverlayCommand::Type::RoundedRect, bx, by, bx + layout.box_w, by + layout.box_h, 10, "", bgr, 0,
-                        18, fill_alpha});
         cmds.push_back(
-            {OverlayCommand::Type::RoundedRect, bx, by, bx + layout.box_w, by + layout.box_h, 10, "", bgr, 2, 18, 204});
-        cmds.push_back({OverlayCommand::Type::TextCenter, bx, by, bx + layout.box_w, by + layout.box_h, 0, text,
-                        hexToBgr("#FFFFFF"), 1, static_cast<double>(font_size), active_text_alpha});
-        ++i;
+            {OverlayCommand::Type::RoundedRect, bx, by, bx + box_w, by + box_h, 10, "", bgr, 0, 18, fill_alpha});
+        cmds.push_back({OverlayCommand::Type::RoundedRect, bx, by, bx + box_w, by + box_h, 10, "", bgr, 2, 18, 204});
+        cmds.push_back({OverlayCommand::Type::TextCenter, bx, by, bx + box_w, by + box_h, 0, std::move(text), white, 1,
+                        static_cast<double>(font_size), active_text_alpha});
     }
 }
 
 void SpecialAssistants::run() {
     CrosshairTracker tracker(regions_, services_.capture);
     bool idle_cleared = true;
+    std::unordered_map<std::string, std::string> hex;
+    std::array<cv::Scalar, 4> panel_bgr = resolvePanelBgr(hex);
+    std::uint64_t local_hex_revision = 0;
+    CachedDisplayConfig display_cache;
     while (!stopped_.load() && !worker_.stopRequested()) {
         {
             std::unique_lock lock(mutex_);
@@ -259,7 +299,7 @@ void SpecialAssistants::run() {
         worker_.guardedStep(
             [&] {
                 bool mortar = false, rocket = false, vss = false, crossbow = false;
-                std::unordered_map<std::string, std::string> hex;
+                bool hex_updated = false;
                 {
                     std::lock_guard lock(mutex_);
                     if (!display_enabled_ || stopped_) {
@@ -267,16 +307,22 @@ void SpecialAssistants::run() {
                         idle_cleared = true;
                         return;
                     }
-                    mortar = isManualEnabledLocked("mortar");
-                    rocket = isManualEnabledLocked("rocket");
-                    vss = isManualEnabledLocked("vss");
-                    crossbow = isManualEnabledLocked("crossbow");
+                    mortar = mortar_enabled_;
+                    rocket = rocket_enabled_;
+                    vss = vss_enabled_;
+                    crossbow = crossbow_enabled_;
                     ticket = publication_.issue();
                     if (mortar || rocket || vss || crossbow) {
                         idle_cleared = false;
-                        hex = hex_;
+                        if (local_hex_revision != hex_revision_) {
+                            hex = hex_;
+                            local_hex_revision = hex_revision_;
+                            hex_updated = true;
+                        }
                     }
                 }
+                if (hex_updated)
+                    panel_bgr = resolvePanelBgr(hex);
                 const bool needs_distances = mortar || rocket || vss || crossbow;
                 if (!needs_distances) {
                     tracker.clear();
@@ -295,18 +341,25 @@ void SpecialAssistants::run() {
                 }
                 const auto dists = services_.distances();
                 std::vector<OverlayCommand> cmds;
+                cmds.reserve(32);
                 if (mortar) {
                     const auto elevs = services_.elevations();
-                    drawMortar(dists, elevs, hex, cmds);
+                    const auto style = resolveDisplayStyle(display_cache, 14);
+                    const auto layout = assistHudLayout(regions_, style.panel_scale);
+                    drawDistancePanelRow(dists, elevs, panel_bgr, style, layout.x, layout.mortar_y, layout.box_w,
+                                         layout.box_h, layout.spacing, cmds, true);
                     if (!services_.large_busy() && !services_.manual_measure())
-                        drawLargeMapDistances(services_.large_distances(), elevs, hex, cmds);
+                        drawDistancePanelRow(services_.large_distances(), elevs, panel_bgr, style, layout.x,
+                                             layout.large_y, layout.box_w, layout.box_h, layout.spacing, cmds, true);
                 }
                 if (rocket)
-                    drawRocket(dists, hex, cmds);
+                    drawRocket(dists, hex, resolveDisplayStyle(display_cache, 18), cmds);
                 if (vss)
-                    drawScopedRuler(ScopedWeapon::Vss, tracker, dists, hex, cmds);
+                    drawScopedRuler(ScopedWeapon::Vss, tracker, dists, hex, resolveDisplayStyle(display_cache, 16),
+                                    cmds);
                 if (crossbow)
-                    drawScopedRuler(ScopedWeapon::Crossbow, tracker, dists, hex, cmds);
+                    drawScopedRuler(ScopedWeapon::Crossbow, tracker, dists, hex, resolveDisplayStyle(display_cache, 16),
+                                    cmds);
                 publication_.publishIfLatest(ticket, [&] {
                     overlay_.setCommands(std::move(cmds));
                     overlay_.pumpMessages();

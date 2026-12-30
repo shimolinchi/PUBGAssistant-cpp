@@ -53,7 +53,7 @@ std::shared_ptr<const BallisticsData> Ballistics::snapshot() const {
         }
         const auto& mortar = section("mortar_config");
         next->mortar = curve(mortar, "fpp_dists", "fpp_elevations");
-        if (next->mortar.x.size() != next->mortar.y.size() || next->mortar.x.size() < 2)
+        if (!next->mortar.valid || next->mortar.x.size() < 2)
             next->mortar = curve(mortar, "tpp_dists", "tpp_elevations");
         try {
             next->a = mortar.value("a_param", 0.2); next->b = mortar.value("b_param", 0.2);
@@ -80,7 +80,7 @@ double Ballistics::mortarTrueDistance(double horizontal, double elevation) const
     if (!std::isfinite(horizontal) || !std::isfinite(elevation)) return 0;
     if (horizontal <= 0) return horizontal;
     const auto data = snapshot();
-    if (!data->mortar_parameters_valid || data->mortar.x.size() < 2) return horizontal;
+    if (!data->mortar_parameters_valid || !data->mortar.valid || data->mortar.x.size() < 2) return horizontal;
     const double flat = data->mortar.sample(horizontal, elevation);
     const double delta = elevation - flat;
     const double result = horizontal - (delta > 0 ? data->a : data->b) * delta * horizontal;
