@@ -155,10 +155,10 @@ std::shared_ptr<const RegionLayout> RegionManager::layoutSnapshot() const {
     return layout_;
 }
 
-std::optional<Rect> RegionManager::getRealRegion(const std::string& name) const {
+std::optional<Rect> RegionManager::getRealRegion(std::string_view name) const {
     return layoutSnapshot()->region(name);
 }
-double RegionManager::getRealScale(const std::string& name, double fallback) const {
+double RegionManager::getRealScale(std::string_view name, double fallback) const {
     const auto layout = layoutSnapshot();
     const auto found = layout->scales.find(name);
     return layout->error.empty() && found != layout->scales.end() ? found->second : fallback;

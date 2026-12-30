@@ -6,10 +6,18 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace pubg {
+
+struct RegionStringHash {
+    using is_transparent = void;
+    [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept {
+        return std::hash<std::string_view>{}(value);
+    }
+};
 
 struct RegionSize {
     int width = 0;
@@ -28,14 +36,14 @@ struct RegionGeometry {
 struct RegionLayout {
     std::uint64_t revision = 0;
     std::uint64_t config_revision = 0;
-    std::unordered_map<std::string, Rect> regions;
-    std::unordered_map<std::string, double> scales;
-    std::unordered_map<std::string, RegionSize> target_sizes;
-    std::unordered_set<std::string> invalid_regions;
+    std::unordered_map<std::string, Rect, RegionStringHash, std::equal_to<>> regions;
+    std::unordered_map<std::string, double, RegionStringHash, std::equal_to<>> scales;
+    std::unordered_map<std::string, RegionSize, RegionStringHash, std::equal_to<>> target_sizes;
+    std::unordered_set<std::string, RegionStringHash, std::equal_to<>> invalid_regions;
     std::string error;
 
-    [[nodiscard]] std::optional<Rect> region(const std::string& name) const;
-    [[nodiscard]] RegionSize targetSize(const std::string& name, RegionSize fallback) const;
+    [[nodiscard]] std::optional<Rect> region(std::string_view name) const;
+    [[nodiscard]] RegionSize targetSize(std::string_view name, RegionSize fallback) const;
 };
 
 class IRegionLayoutSource {

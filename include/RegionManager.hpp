@@ -34,8 +34,8 @@ public:
     [[nodiscard]] bool setAutomaticLayoutEnabled(bool enabled, std::string& error);
     [[nodiscard]] bool calibrate(const RegionCalibrator& algorithm, std::string& error);
 
-    [[nodiscard]] std::optional<Rect> getRealRegion(const std::string& name) const;
-    [[nodiscard]] double getRealScale(const std::string& name, double fallback = 0.0) const;
+    [[nodiscard]] std::optional<Rect> getRealRegion(std::string_view name) const;
+    [[nodiscard]] double getRealScale(std::string_view name, double fallback = 0.0) const;
 
     [[nodiscard]] int screenWidth() const noexcept { return screen_w_; }
     [[nodiscard]] int screenHeight() const noexcept { return screen_h_; }

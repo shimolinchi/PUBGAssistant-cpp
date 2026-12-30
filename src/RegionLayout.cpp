@@ -6,12 +6,12 @@
 
 namespace pubg {
 
-std::optional<Rect> RegionLayout::region(const std::string& name) const {
+std::optional<Rect> RegionLayout::region(std::string_view name) const {
     const auto found = regions.find(name);
     return error.empty() && !invalid_regions.contains(name) && found != regions.end()
         ? std::optional(found->second) : std::nullopt;
 }
-RegionSize RegionLayout::targetSize(const std::string& name, RegionSize fallback) const {
+RegionSize RegionLayout::targetSize(std::string_view name, RegionSize fallback) const {
     if (!error.empty() || invalid_regions.contains(name)) return {};
     if (const auto found = target_sizes.find(name); found != target_sizes.end()) {
         if (found->second.width > 0) fallback.width = found->second.width;

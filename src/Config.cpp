@@ -39,14 +39,15 @@ bool Config::loadRegionProfile(int width, int height) {
 bool Config::loadSelectedRegionProfile(int normalized_w, int normalized_h) {
     if (normalized_w <= 0 || normalized_h <= 0) return false;
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    std::lock_guard disk_lock(persistence_mutex_);
     Json profile;
     const auto path = paths_.selectedRegionConfigFile(normalized_w, normalized_h);
     const bool loaded = loadOptionalJsonFile(path, profile) && profile.is_object();
     std::error_code status_error;
     const bool exists = std::filesystem::exists(path, status_error);
     if (status_error || (exists && !loaded)) return false;
-    active_region_w_ = normalized_w;
-    active_region_h_ = normalized_h;
+    active_region_w_.store(normalized_w, std::memory_order_release);
+    active_region_h_.store(normalized_h, std::memory_order_release);
     region_profile_document_ = loaded ? profile : Json::object();
     region_profile_exists_ = loaded;
     revision_.fetch_add(1, std::memory_order_release);
@@ -102,13 +103,22 @@ bool Config::save() {
     bool ok_region = true;
     if (hasActiveRegionProfile()) {
         Json profile = regionProfileConfig();
+        const Json empty_obj = Json::object();
         bool changed = false;
-        for (const auto* key : {"real_regions", "real_scales", "region_scaling_settings"})
-            changed = changed || profile[key] != region_profile_document_.value(key, Json::object());
+        for (const auto* key : {"real_regions", "real_scales", "region_scaling_settings"}) {
+            const auto it = region_profile_document_.find(key);
+            const Json& prev = (it != region_profile_document_.end() && it->is_object()) ? *it : empty_obj;
+            if (profile[key] != prev) {
+                changed = true;
+                break;
+            }
+        }
         if (changed) {
             std::string error;
             ok_region = regionProfileUnchangedOnDisk(region_profile_document_, region_profile_exists_, error) &&
-                saveJsonFile(paths_.selectedRegionConfigFile(active_region_w_, active_region_h_), profile);
+                saveJsonFile(paths_.selectedRegionConfigFile(
+                    active_region_w_.load(std::memory_order_relaxed),
+                    active_region_h_.load(std::memory_order_relaxed)), profile);
             if (ok_region) { region_profile_document_.swap(profile); region_profile_exists_ = true; }
         }
     }
@@ -124,7 +134,9 @@ bool Config::saveRegionProfile() const {
     Json profile = regionProfileConfig();
     std::string error;
     if (!regionProfileUnchangedOnDisk(region_profile_document_, region_profile_exists_, error)) return false;
-    if (!saveJsonFile(paths_.selectedRegionConfigFile(active_region_w_, active_region_h_), profile)) return false;
+    if (!saveJsonFile(paths_.selectedRegionConfigFile(
+            active_region_w_.load(std::memory_order_relaxed),
+            active_region_h_.load(std::memory_order_relaxed)), profile)) return false;
     region_profile_document_.swap(profile);
     region_profile_exists_ = true;
     return true;
@@ -140,6 +152,7 @@ bool Config::commitRegionProfile(const Json& document, const RegionProfileSnapsh
                                  std::string& error) {
     error.clear();
     std::unique_lock lock(mutex_);
+    std::lock_guard disk_lock(persistence_mutex_);
     if (!hasActiveRegionProfile() || revision() != expected.revision) {
         error = "Calibration changed; retry with the current layout";
         return false;
@@ -154,7 +167,9 @@ bool Config::commitRegionProfile(const Json& document, const RegionProfileSnapsh
             next[key] = document[key];
         }
         Json next_document = document;
-        const auto path = paths_.selectedRegionConfigFile(active_region_w_, active_region_h_);
+        const auto path = paths_.selectedRegionConfigFile(
+            active_region_w_.load(std::memory_order_relaxed),
+            active_region_h_.load(std::memory_order_relaxed));
         auto unchanged = [&] { return regionProfileUnchangedOnDisk(expected.persisted_document, expected.file_exists, error); };
         if (!unchanged()) { error = "Calibration file changed outside this editor"; return false; }
         detail::AtomicFile file(path);
@@ -174,7 +189,9 @@ bool Config::commitRegionProfile(const Json& document, const RegionProfileSnapsh
 
 bool Config::regionProfileUnchangedOnDisk(const Json& expected, bool existed, std::string& error) const {
     std::error_code status;
-    const auto path = paths_.selectedRegionConfigFile(active_region_w_, active_region_h_);
+    const auto path = paths_.selectedRegionConfigFile(
+        active_region_w_.load(std::memory_order_relaxed),
+        active_region_h_.load(std::memory_order_relaxed));
     const bool exists = std::filesystem::exists(path, status);
     if (!status && exists == existed) {
         if (!exists) return true;
@@ -292,7 +309,8 @@ Json Config::baseConfigWithoutSplitSections() const {
 
 Json Config::regionProfileConfig() const {
     Json out = region_profile_document_;
-    out["resolution"] = Json{{"width", active_region_w_}, {"height", active_region_h_}};
+    out["resolution"] = Json{{"width", active_region_w_.load(std::memory_order_relaxed)},
+                             {"height", active_region_h_.load(std::memory_order_relaxed)}};
     out["real_regions"] = data_.value("real_regions", Json::object());
     out["real_scales"] = data_.value("real_scales", Json::object());
     out["region_scaling_settings"] = data_.value("region_scaling_settings", Json::object());
@@ -331,21 +349,28 @@ std::vector<MarkerColor> Config::markerColorsUnlocked() const {
     };
 
     std::vector<MarkerColor> colors;
+    colors.reserve(4);
     const Json* source = nullptr;
-    const std::string mode = data_.value("pnt_color_mode", std::string("normal"));
-    if (data_.contains("pnt_color_modes") &&
-        data_["pnt_color_modes"].is_object() &&
-        data_["pnt_color_modes"].contains(mode) &&
-        data_["pnt_color_modes"][mode].is_object()) {
-        source = &data_["pnt_color_modes"][mode];
+    const auto mode_it = data_.find("pnt_color_mode");
+    const std::string mode = (mode_it != data_.end() && mode_it->is_string())
+        ? mode_it->get<std::string>()
+        : std::string("normal");
+    const auto modes_it = data_.find("pnt_color_modes");
+    if (modes_it != data_.end() && modes_it->is_object()) {
+        const auto found_mode = modes_it->find(mode);
+        if (found_mode != modes_it->end() && found_mode->is_object()) {
+            source = &*found_mode;
+        }
     }
 
     auto addColor = [&colors](const std::string& name, const Json& item) {
-        if (!item.contains("lower") || !item.contains("upper")) {
+        const auto lower_it = item.find("lower");
+        const auto upper_it = item.find("upper");
+        if (lower_it == item.end() || upper_it == item.end()) {
             return;
         }
-        auto lower = item["lower"];
-        auto upper = item["upper"];
+        const auto& lower = *lower_it;
+        const auto& upper = *upper_it;
         if (!lower.is_array() || !upper.is_array() || lower.size() < 3 || upper.size() < 3) {
             return;
         }

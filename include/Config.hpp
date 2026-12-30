@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <shared_mutex>
 #include <utility>
@@ -46,8 +47,14 @@ public:
     [[nodiscard]] RegionProfileSnapshot regionProfileSnapshot() const;
     [[nodiscard]] bool commitRegionProfile(const Json& document, const RegionProfileSnapshot& expected,
                                           std::string& error);
-    [[nodiscard]] bool hasActiveRegionProfile() const noexcept { return active_region_w_ > 0 && active_region_h_ > 0; }
-    [[nodiscard]] std::pair<int, int> activeRegionResolution() const noexcept { return {active_region_w_, active_region_h_}; }
+    [[nodiscard]] bool hasActiveRegionProfile() const noexcept {
+        return active_region_w_.load(std::memory_order_acquire) > 0 &&
+               active_region_h_.load(std::memory_order_acquire) > 0;
+    }
+    [[nodiscard]] std::pair<int, int> activeRegionResolution() const noexcept {
+        return {active_region_w_.load(std::memory_order_acquire),
+                active_region_h_.load(std::memory_order_acquire)};
+    }
 
     // 原始 JSON 不再向外暴露裸引用。读取用 read()，写入用 write()，避免后台线程和 UI 线程数据竞争。
 
@@ -121,8 +128,8 @@ private:
     mutable Json persisted_special_document_ = Json::object();
     mutable bool persisted_special_valid_ = false;
     std::atomic_uint64_t revision_{0};
-    int active_region_w_ = 0;
-    int active_region_h_ = 0;
+    std::atomic_int active_region_w_{0};
+    std::atomic_int active_region_h_{0};
     // 保护 data_：后台识别线程读、UI 线程写。read()/save() 取共享锁，write()/load() 取独占锁。
     mutable std::shared_mutex mutex_;
     // Lock after mutex_; serializes disk writers while recognition may keep reading.
