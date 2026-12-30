@@ -9,11 +9,15 @@ void SniperBreathControl::stop() {
 }
 ScopeMotionTracker* SniperBreathControl::trackerFor(const std::string& scope) {
     if (!regions_) return nullptr;
-    const auto region = scope == "6" || scope == "6x" || scope == "x6" ? "scope_top_edge_6x_region" :
+    const char* region = scope == "6" || scope == "6x" || scope == "x6" ? "scope_top_edge_6x_region" :
         scope == "8" || scope == "8x" || scope == "x8" ? "scope_top_edge_8x_region" : "scope_top_edge_4x_region";
-    if (!tracker_) tracker_ = std::make_unique<ScopeMotionTracker>(*regions_, region, settings_.edge);
-    else if (region_ != region) tracker_->setRegionName(region);
-    region_ = region;
+    if (!tracker_) {
+        tracker_ = std::make_unique<ScopeMotionTracker>(*regions_, region, settings_.edge);
+        region_ = region;
+    } else if (region_ != region) {
+        tracker_->setRegionName(region);
+        region_ = region;
+    }
     return tracker_.get();
 }
 void SniperBreathControl::toggle(const std::string& scope, double now) {

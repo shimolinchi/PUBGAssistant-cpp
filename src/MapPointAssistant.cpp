@@ -11,7 +11,7 @@ struct PointCategoryStyle {
     cv::Scalar color;
 };
 
-PointCategoryStyle styleForCategory(const std::string& key) {
+PointCategoryStyle styleForCategory(std::string_view key) {
     if (key == "vehicles") return {"载具", cv::Scalar(255, 229, 0)};
     if (key == "planes") return {"飞机", cv::Scalar(0, 176, 255)};
     if (key == "rooms") return {"密室", cv::Scalar(64, 255, 0)};
@@ -20,6 +20,14 @@ PointCategoryStyle styleForCategory(const std::string& key) {
     if (key == "lab_camps") return {"实验营地", cv::Scalar(179, 255, 0)};
     if (key == "safty_doors") return {"安全门", cv::Scalar(26, 26, 255)};
     return {"其他", cv::Scalar(0, 255, 255)};
+}
+
+int groupIndexForKey(std::string_view group) noexcept {
+    if (group == "vehicles") return 0;
+    if (group == "planes") return 1;
+    if (group == "rooms") return 2;
+    if (group == "other") return 3;
+    return -1;
 }
 
 } // namespace
@@ -33,6 +41,7 @@ MapPointAssistant::MapPointAssistant(Config& config, RegionManager& regions)
 void MapPointAssistant::setEnabled(bool enabled) {
     {
         std::lock_guard lock(mutex_);
+        if (enabled_ == enabled) return;
         enabled_ = enabled;
     }
     overlay_.show(enabled);
@@ -62,22 +71,16 @@ void MapPointAssistant::setMarkerSize(const std::string& size) {
 }
 
 void MapPointAssistant::setCategoryEnabled(const std::string& group_key, bool enabled) {
+    const int idx = groupIndexForKey(group_key);
+    if (idx < 0) return;
     bool should_render = false;
     {
         std::lock_guard lock(mutex_);
-        auto it = groups_.find(group_key);
-        if (it != groups_.end() && it->second == enabled) return;
-        groups_[group_key] = enabled;
+        if (group_enabled_[static_cast<std::size_t>(idx)] == enabled) return;
+        group_enabled_[static_cast<std::size_t>(idx)] = enabled;
         should_render = enabled_;
     }
     if (should_render) render();
-}
-
-std::vector<std::string> MapPointAssistant::categoryKeysForGroup(const std::string& group) const {
-    if (group == "vehicles") return {"vehicles"};
-    if (group == "planes") return {"planes"};
-    if (group == "rooms") return {"rooms"};
-    return {"bear_caves", "crowbar_rooms", "lab_camps", "safty_doors", "other"};
 }
 
 void MapPointAssistant::render() {
@@ -86,13 +89,15 @@ void MapPointAssistant::render() {
     bool enabled = false;
     std::string current_map;
     std::string marker_size;
-    std::unordered_map<std::string, bool> groups;
+    std::array<bool, 4> groups{};
     {
         std::lock_guard lock(mutex_);
         enabled = enabled_;
-        current_map = current_map_;
-        marker_size = marker_size_;
-        groups = groups_;
+        if (enabled) {
+            current_map = current_map_;
+            marker_size = marker_size_;
+            groups = group_enabled_;
+        }
     }
     if (!enabled) {
         clear();
@@ -150,25 +155,35 @@ void MapPointAssistant::render() {
                 }
                 parsed_has_map = true;
                 const Json& data = *data_ptr;
-                static constexpr std::array<const char*, 4> group_order{"vehicles", "planes", "rooms", "other"};
-                for (const char* group_name : group_order) {
-                    const std::string group(group_name);
-                    for (const auto& key : categoryKeysForGroup(group)) {
-                        const auto cat_it = data.find(key);
-                        if (cat_it == data.end() || !cat_it->is_array()) {
+                struct CategoryMapping {
+                    std::uint8_t group_index;
+                    const char* key;
+                };
+                static constexpr std::array<CategoryMapping, 8> kMappings{{
+                    {0, "vehicles"},
+                    {1, "planes"},
+                    {2, "rooms"},
+                    {3, "bear_caves"},
+                    {3, "crowbar_rooms"},
+                    {3, "lab_camps"},
+                    {3, "safty_doors"},
+                    {3, "other"},
+                }};
+                for (const auto& mapping : kMappings) {
+                    const auto cat_it = data.find(mapping.key);
+                    if (cat_it == data.end() || !cat_it->is_array()) {
+                        continue;
+                    }
+                    CachedCategory entry{mapping.group_index, mapping.key, {}};
+                    entry.points.reserve(cat_it->size());
+                    for (const auto& pt : *cat_it) {
+                        if (!pt.is_array() || pt.size() < 2 || !pt[0].is_number() || !pt[1].is_number()) {
                             continue;
                         }
-                        CachedCategory entry{group, key, {}};
-                        entry.points.reserve(cat_it->size());
-                        for (const auto& pt : *cat_it) {
-                            if (!pt.is_array() || pt.size() < 2 || !pt[0].is_number() || !pt[1].is_number()) {
-                                continue;
-                            }
-                            entry.points.emplace_back(pt[0].get<double>(), pt[1].get<double>());
-                        }
-                        if (!entry.points.empty()) {
-                            parsed_categories.push_back(std::move(entry));
-                        }
+                        entry.points.emplace_back(pt[0].get<double>(), pt[1].get<double>());
+                    }
+                    if (!entry.points.empty()) {
+                        parsed_categories.push_back(std::move(entry));
                     }
                 }
             });
@@ -188,11 +203,18 @@ void MapPointAssistant::render() {
             return;
         }
 
-        std::vector<OverlayCommand> cmds;
-        std::vector<std::pair<std::string, cv::Scalar>> legend;
+        std::size_t total_points = 0;
         for (const auto& cat : categories) {
-            const auto enabled_it = groups.find(cat.group);
-            if (enabled_it == groups.end() || !enabled_it->second) {
+            if (cat.group_index < groups.size() && groups[cat.group_index]) {
+                total_points += cat.points.size();
+            }
+        }
+        std::vector<OverlayCommand> cmds;
+        cmds.reserve(total_points + 16);
+        std::vector<std::pair<const char*, cv::Scalar>> legend;
+        legend.reserve(8);
+        for (const auto& cat : categories) {
+            if (cat.group_index >= groups.size() || !groups[cat.group_index]) {
                 continue;
             }
             const auto style = styleForCategory(cat.key);

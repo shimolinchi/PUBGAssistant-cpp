@@ -34,9 +34,11 @@ std::vector<MarkerMatch> MarkerMatcher::match(const cv::Mat& mask, double thresh
     if (cv::countNonZero(mask) == 0) return matches;
     thread_local cv::Mat dilated;
     cv::dilate(mask, dilated, kernel_, {-1, -1}, 1);
-    std::vector<std::vector<cv::Point>> contours;
+    thread_local std::vector<std::vector<cv::Point>> contours;
+    contours.clear();
     cv::findContours(dilated, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-    std::vector<cv::Rect> candidates;
+    thread_local std::vector<cv::Rect> candidates;
+    candidates.clear();
     const int max_width = std::max(search == MarkerSearch::Minimap ? 48 : 8, max_width_ * 4);
     const int max_height = std::max(search == MarkerSearch::Minimap ? 56 : 8, max_height_ * 4);
     for (const auto& contour : contours) {

@@ -109,6 +109,17 @@ float querySdrWhiteScale(const WCHAR* device_name) noexcept {
     return 1.0f;
 }
 
+const std::array<std::uint8_t, 1024>& unorm10Lut() noexcept {
+    static const auto lut = [] {
+        std::array<std::uint8_t, 1024> table{};
+        for (std::uint32_t i = 0; i < table.size(); ++i) {
+            table[i] = static_cast<std::uint8_t>((i * 255u + 511u) / 1023u);
+        }
+        return table;
+    }();
+    return lut;
+}
+
 const std::array<std::uint8_t, 4097>& srgbLut() noexcept {
     static const auto lut = [] {
         std::array<std::uint8_t, 4097> table{};
@@ -280,18 +291,16 @@ public:
                 }
             }
         } else if (desktop_desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+            const auto& lut10 = unorm10Lut();
             for (int row = 0; row < frame.height; ++row) {
                 const auto* src_row = reinterpret_cast<const std::uint32_t*>(
                     source + static_cast<std::size_t>(row) * mapped.RowPitch);
                 auto* dst_row = dst_base + static_cast<std::size_t>(row) * frame.stride;
                 for (int col = 0; col < frame.width; ++col) {
                     const std::uint32_t packed = src_row[col];
-                    const std::uint8_t r = static_cast<std::uint8_t>(((packed & 0x3FFu) * 255u + 511u) / 1023u);
-                    const std::uint8_t g = static_cast<std::uint8_t>((((packed >> 10) & 0x3FFu) * 255u + 511u) / 1023u);
-                    const std::uint8_t b = static_cast<std::uint8_t>((((packed >> 20) & 0x3FFu) * 255u + 511u) / 1023u);
-                    dst_row[col * 4 + 0] = b;
-                    dst_row[col * 4 + 1] = g;
-                    dst_row[col * 4 + 2] = r;
+                    dst_row[col * 4 + 0] = lut10[(packed >> 20) & 0x3FFu];
+                    dst_row[col * 4 + 1] = lut10[(packed >> 10) & 0x3FFu];
+                    dst_row[col * 4 + 2] = lut10[packed & 0x3FFu];
                     dst_row[col * 4 + 3] = 255u;
                 }
             }
@@ -303,14 +312,39 @@ public:
             const float inv_white = 1.0f / sdr_white_scale_;
             const float* fp16_lut = fp16FloatLut().data();
             const auto& lut = srgbLut();
+            if (sdr_white_scale_ != cached_lut_white_scale_) {
+                std::uint16_t knee = 0;
+                for (std::uint32_t h = 0; h < direct_srgb_lut_.size(); ++h) {
+                    const float v = fp16_lut[h] * inv_white;
+                    if (v <= 0.9f) {
+                        knee = static_cast<std::uint16_t>(h);
+                    }
+                    const float clamped = std::clamp(v, 0.0f, 1.0f);
+                    direct_srgb_lut_[h] = lut[static_cast<std::size_t>(clamped * 4096.0f + 0.5f)];
+                }
+                hdr_knee_fp16_ = knee;
+                cached_lut_white_scale_ = sdr_white_scale_;
+            }
+            const std::uint16_t knee = hdr_knee_fp16_;
+            const std::uint8_t* direct_lut = direct_srgb_lut_.data();
             for (int row = 0; row < frame.height; ++row) {
                 const auto* src_row = reinterpret_cast<const std::uint16_t*>(
                     source + static_cast<std::size_t>(row) * mapped.RowPitch);
                 auto* dst_row = dst_base + static_cast<std::size_t>(row) * frame.stride;
                 for (int col = 0; col < frame.width; ++col) {
-                    const float r = fp16_lut[src_row[col * 4 + 0]] * inv_white;
-                    const float g = fp16_lut[src_row[col * 4 + 1]] * inv_white;
-                    const float b = fp16_lut[src_row[col * 4 + 2]] * inv_white;
+                    const std::uint16_t hr = src_row[col * 4 + 0];
+                    const std::uint16_t hg = src_row[col * 4 + 1];
+                    const std::uint16_t hb = src_row[col * 4 + 2];
+                    if (hr <= knee && hg <= knee && hb <= knee) {
+                        dst_row[col * 4 + 0] = direct_lut[hb];
+                        dst_row[col * 4 + 1] = direct_lut[hg];
+                        dst_row[col * 4 + 2] = direct_lut[hr];
+                        dst_row[col * 4 + 3] = 255u;
+                        continue;
+                    }
+                    const float r = fp16_lut[hr] * inv_white;
+                    const float g = fp16_lut[hg] * inv_white;
+                    const float b = fp16_lut[hb] * inv_white;
                     const float peak = std::max({r, g, b});
                     const float gain = peak > 0.9f ? (1.0f - 0.01f / (peak - 0.8f)) / peak : 1.0f;
                     const auto toSrgb = [&](float v) noexcept -> std::uint8_t {
@@ -528,6 +562,9 @@ private:
     int roi_top_ = 0;
     DXGI_FORMAT staging_format_ = DXGI_FORMAT_UNKNOWN;
     float sdr_white_scale_ = 1.0f;
+    float cached_lut_white_scale_ = -1.0f;
+    std::uint16_t hdr_knee_fp16_ = 0;
+    std::array<std::uint8_t, 0x7C00> direct_srgb_lut_{};
     Clock::time_point next_white_refresh_{};
     std::uint64_t sequence_ = 0;
 };

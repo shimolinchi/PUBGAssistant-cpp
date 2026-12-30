@@ -4,6 +4,7 @@
 #include "OverlayWindow.hpp"
 #include "RegionManager.hpp"
 #include "LatestRenderPublication.hpp"
+#include <array>
 
 namespace pubg {
 
@@ -30,13 +31,10 @@ public:
 
 private:
     struct CachedCategory {
-        std::string group;
+        std::uint8_t group_index = 3;
         std::string key;
         std::vector<std::pair<double, double>> points;
     };
-
-    // 将 config.json 中的分类 key 映射到 UI 上的四组按钮。
-    [[nodiscard]] std::vector<std::string> categoryKeysForGroup(const std::string& group) const;
 
     Config& config_;
     RegionManager& regions_;
@@ -44,9 +42,7 @@ private:
     bool enabled_ = false;
     std::string current_map_ = "艾伦格 (Erangel)";
     std::string marker_size_ = "medium";
-    std::unordered_map<std::string, bool> groups_{
-        {"vehicles", true}, {"planes", true}, {"rooms", true}, {"other", true}
-    };
+    std::array<bool, 4> group_enabled_{true, true, true, true};
     bool cache_valid_ = false;
     std::uint64_t cached_config_revision_ = 0;
     std::string cached_map_name_;

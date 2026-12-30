@@ -11,7 +11,8 @@ std::optional<double> compassMarkerOffset(const cv::Mat& bgr, const Rect& region
     cv::inRange(hsv, color.lower_hsv, color.upper_hsv, mask);
     cv::morphologyEx(mask, mask, cv::MORPH_OPEN, kOpen2x2);
     cv::dilate(mask, mask, kDilate3x3, {-1, -1}, 1);
-    std::vector<std::vector<cv::Point>> contours;
+    thread_local std::vector<std::vector<cv::Point>> contours;
+    contours.clear();
     cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
     double best_area = 0; cv::Rect best;
     for (const auto& contour : contours) {

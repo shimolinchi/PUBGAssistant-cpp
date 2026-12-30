@@ -37,7 +37,8 @@ std::optional<cv::Point2d> circularCrosshairCenter(const cv::Mat& bgr) {
     }
     cv::morphologyEx(threshold, threshold, cv::MORPH_OPEN, open_kernel);
     cv::morphologyEx(threshold, threshold, cv::MORPH_CLOSE, close_kernel);
-    std::vector<std::vector<cv::Point>> contours;
+    thread_local std::vector<std::vector<cv::Point>> contours;
+    contours.clear();
     cv::findContours(threshold, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
     if (contours.empty())
         return {};
