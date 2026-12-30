@@ -86,7 +86,8 @@ def main():
             continue
         group = []
         for file in sorted(directory.glob("*.png")):
-            gray = cv2.imdecode(np.fromfile(file, np.uint8), cv2.IMREAD_GRAYSCALE)
+            raw = file.read_bytes()
+            gray = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_GRAYSCALE) if raw else None
             if gray is None or gray.max() == 0:
                 raise ValueError(file)
             group.append(cv2.resize(gray.astype(np.float32) / gray.max(), (160, 50)))
@@ -124,7 +125,9 @@ def main():
         if fs.isOpened():
             fs.release()
     payload = gzip.compress(xml_bytes) if args.output.name.lower().endswith(".gz") else xml_bytes
-    args.output.write_bytes(payload)
+    tmp_out = args.output.with_name(f"{args.output.name}.tmp")
+    tmp_out.write_bytes(payload)
+    tmp_out.replace(args.output)
     test_x, test_y = dataset(np.random.default_rng(757), groups, 70)
     with torch.no_grad():
         confidence, pred = model(test_x.to(device)).cpu().softmax(1).max(1)

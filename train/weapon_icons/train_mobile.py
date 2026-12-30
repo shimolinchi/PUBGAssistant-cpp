@@ -39,7 +39,8 @@ def main():
             continue
         icons = []
         for path in sorted(folder.glob("*.png")):
-            im = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_GRAYSCALE)
+            raw = path.read_bytes()
+            im = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_GRAYSCALE) if raw else None
             if im is None or im.max() == 0:
                 raise ValueError(path)
             icons.append(cv2.resize(im.astype("float32") / im.max(), (160, 50)))
@@ -71,9 +72,11 @@ def main():
         ids[conf < .80] = 0
         print("synthetic correct / total:", int((ids==vy).sum()), len(vy), flush=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    with args.output.open("wb") as stream:
+    tmp_out = args.output.with_name(f"{args.output.name}.tmp")
+    with tmp_out.open("wb") as stream:
         torch.jit.trace(net.cpu(), torch.zeros(1,1,20,64)).save(
             stream, _extra_files={"labels.txt": "\n".join(names), "input_size.json": json.dumps([64, 20])})
+    tmp_out.replace(args.output)
 
 
 if __name__ == "__main__":

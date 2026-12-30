@@ -17,7 +17,8 @@ def capture_rows(source):
     seen = {}
     for session in sorted(source.glob("*/*")):
         for path in sorted(session.glob("*.png")):
-            image = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+            raw = path.read_bytes()
+            image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR) if raw else None
             if image is None:
                 raise ValueError(f"Unreadable capture: {path}")
             digest = hashlib.sha256(image.tobytes()).hexdigest()
@@ -38,7 +39,8 @@ def capture_rows(source):
 
 def generate(row, output):
     original = Path(row["path"])
-    image = cv2.imdecode(np.fromfile(original, np.uint8), cv2.IMREAD_COLOR)
+    raw = original.read_bytes()
+    image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR) if raw else None
     key = row["pixel_sha256"]
     if image is None or hashlib.sha256(image.tobytes()).hexdigest() != key:
         raise ValueError(original)

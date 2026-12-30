@@ -24,7 +24,8 @@ def real_samples(manifest, allowed_splits, labels, size):
         for row in csv.DictReader(stream):
             if row["split"] not in allowed_splits:
                 continue
-            image = cv2.imdecode(np.fromfile(row["path"], np.uint8), cv2.IMREAD_COLOR)
+            raw = Path(row["path"]).read_bytes()
+            image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR) if raw else None
             if image is None or hashlib.sha256(image.tobytes()).hexdigest() != row["pixel_sha256"]:
                 raise ValueError("Frozen sample changed: " + row["path"])
             if row["label"] not in label_ids:
@@ -72,7 +73,8 @@ def synthetic_groups(root, labels):
     for label in labels[1:]:
         masks = []
         for path in sorted((root / label).glob("*.png")):
-            image = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_GRAYSCALE)
+            raw = path.read_bytes()
+            image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_GRAYSCALE) if raw else None
             if image is None or image.max() == 0:
                 raise ValueError(path)
             masks.append(cv2.resize(image.astype(np.float32) / image.max(), (160, 50)))
@@ -198,15 +200,20 @@ def main():
         best_epoch = epoch
     net = net.cpu().to(memory_format=torch.contiguous_format).eval()
     exported = torch.jit.trace(net, torch.zeros(1,1,size[1],size[0]))
-    with args.output.open("wb") as out_stream:
+    tmp_pt = args.output.with_name(f"{args.output.name}.tmp")
+    with tmp_pt.open("wb") as out_stream:
         exported.save(out_stream, _extra_files={"labels.txt": "\n".join(labels), "input_size.json": json.dumps(size)})
-    args.output.with_suffix(".json").write_text(json.dumps(dict(seed=seed, selected_epoch=best_epoch, epochs=epoch, max_epochs=epochs, patience=args.patience, size=size, bf16=args.bf16, learning_rate=args.learning_rate, batch_size=args.batch_size,
+    tmp_pt.replace(args.output)
+    meta_path = args.output.with_suffix(".json")
+    tmp_meta = meta_path.with_name(f"{meta_path.name}.tmp")
+    tmp_meta.write_text(json.dumps(dict(seed=seed, selected_epoch=best_epoch, epochs=epoch, max_epochs=epochs, patience=args.patience, size=size, bf16=args.bf16, learning_rate=args.learning_rate, batch_size=args.batch_size,
         synthetic_per_class=args.synthetic_per_class,
         real_train=real_count, synthetic_train=synthetic_count, real_validation=val_counts[0], synthetic_validation=val_counts[1],
         selection="validation" if validations else "final_epoch",
         labels=labels, threshold=args.threshold, prior_sha256=hashlib.sha256(args.prior.read_bytes()).hexdigest(),
         split_sha256=hashlib.sha256(args.split.read_bytes()).hexdigest(),
         sha256=hashlib.sha256(args.output.read_bytes()).hexdigest()), indent=2), encoding="utf-8")
+    tmp_meta.replace(meta_path)
 
 
 if __name__ == "__main__":

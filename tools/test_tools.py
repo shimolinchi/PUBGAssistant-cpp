@@ -52,16 +52,32 @@ def test_marker_template_unicode_path_mask_and_non_overwriting_names(tmp_path, m
     image = np.zeros((8, 8, 3), np.uint8)
     image[2:4, 3:5] = (0, 0, 255)
     source = tmp_path / '标点.png'
-    cv2.imencode('.png', image)[1].tofile(str(source))
+    source.write_bytes(cv2.imencode('.png', image)[1].tobytes())
     mode = dict(Yellow=dict(lower=[0, 255, 255], upper=[0, 255, 255]))
     first, pixels, size = template.create_template(source, mode)
     assert pixels == 4 and size == (4, 4)
-    result = cv2.imdecode(np.fromfile(str(first), np.uint8), cv2.IMREAD_UNCHANGED)
+    result = cv2.imdecode(np.frombuffer(first.read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED)
     assert result.shape == (4, 4, 4)
     assert not result[:, :, :3].any() and np.count_nonzero(result[:, :, 3]) == 4
     original = first.read_bytes()
     second, *_ = template.create_template(source, mode)
     assert first.name == '0.png' and second.name == '1.png' and first.read_bytes() == original
+
+
+def test_icon_worker_unicode_imread_and_small_crop_safety(tmp_path):
+    worker_dir = str(Path(__file__).resolve().parents[1] / 'assets' / 'icon_methods')
+    if worker_dir not in sys.path:
+        sys.path.insert(0, worker_dir)
+    import worker
+
+    unicode_dir = tmp_path / '武器图标_测试'
+    unicode_dir.mkdir()
+    sample = np.full((12, 24), 200, dtype=np.uint8)
+    png_path = unicode_dir / 'M416.png'
+    png_path.write_bytes(cv2.imencode('.png', sample)[1].tobytes())
+    loaded = worker._imread_gray(png_path)
+    assert loaded is not None and loaded.shape == (12, 24) and int(loaded[0, 0]) == 200
+    assert worker._imread_gray(unicode_dir / 'missing.png') is None
 
 
 def test_marker_tool_missing_rules_or_colour_fails_without_an_output(tmp_path, monkeypatch):

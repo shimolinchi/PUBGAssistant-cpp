@@ -14,10 +14,12 @@ cv2.setNumThreads(1)
 
 def _imread_gray(path: Path):
     try:
-        raw = np.fromfile(str(path), dtype=np.uint8)
+        data = path.read_bytes()
     except OSError:
         return None
-    return cv2.imdecode(raw, cv2.IMREAD_GRAYSCALE) if raw.size else None
+    if not data:
+        return None
+    return cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
 
 
 def gray(image):
@@ -58,14 +60,16 @@ class Contours:
         g = gray(image)
         if g.shape[0] < 3 or g.shape[1] < 3:
             return "", 0.0
+        seen_sizes = set()
         for ratio in (.38,.44,.50,.56,.62,.68,.74,.80,.86,.92):
             scale = len(g) * ratio / 50
             if scale <= 0:
                 continue
             tw = round(g.shape[1] / scale)
             th = round(g.shape[0] / scale)
-            if tw < 3 or th < 3:
+            if tw < 3 or th < 3 or (tw, th) in seen_sizes:
                 continue
+            seen_sizes.add((tw, th))
             patch = gradients(cv2.resize(g, (tw, th), interpolation=cv2.INTER_AREA))
             for name,t,n in self.templates:
                 if patch.shape[0]<t.shape[0] or patch.shape[1]<t.shape[1]:
@@ -98,7 +102,9 @@ class Mobile:
         x=np.clip(x/max(8.,float(x.std())), -4,4)
         with self.torch.inference_mode():
             conf,idx=self.net(self.torch.from_numpy(x)[None,None]).softmax(1)[0].max(0)
-        return (self.labels[int(idx)] if int(idx) and conf >= 0.75 else ""),float(conf)
+        idx_i = int(idx)
+        conf_f = float(conf)
+        return (self.labels[idx_i] if 0 < idx_i < len(self.labels) and conf_f >= 0.75 else ""), conf_f
 
 
 class Parser:
@@ -123,7 +129,9 @@ class Parser:
         x=((rgb - self._MEAN) * self._INV_STD).transpose(2,0,1)
         with self.torch.inference_mode():
             conf,idx=self.net(self.torch.from_numpy(x)[None]).softmax(1)[0].max(0)
-        return (self.labels[int(idx)] if conf>=.8 else ""),float(conf)
+        idx_i = int(idx)
+        conf_f = float(conf)
+        return (self.labels[idx_i] if 0 <= idx_i < len(self.labels) and conf_f >= .8 else ""), conf_f
 
 
 class Hosted:
@@ -162,8 +170,12 @@ def _read_exact(stream, count: int) -> bytes:
 
 
 def main():
-    backend={"official":Contours,"mobile":Mobile,"parser":Parser,"hosted":Hosted}[sys.argv[1]]()
-    labels={p.name.lower():p.name for p in (ROOT.parent/"templates/weapons").iterdir() if p.is_dir()}
+    backends = {"official":Contours,"mobile":Mobile,"parser":Parser,"hosted":Hosted}
+    if len(sys.argv) < 2 or sys.argv[1] not in backends:
+        raise SystemExit("Usage: worker.py <official|mobile|parser|hosted>")
+    backend = backends[sys.argv[1]]()
+    weapons_dir = ROOT.parent / "templates/weapons"
+    labels = {p.name.lower(): p.name for p in weapons_dir.iterdir() if p.is_dir()} if weapons_dir.is_dir() else {}
     aliases={"mk47_mutant":"mk47","aug_a3":"aug","frag_nade":"grenade","beryl_m762":"m762",
              "k98k":"kar98k","lynx_amr":"lynxamr","micro_uzi":"uzi","mini_14":"mini14","mk14_ebr":"mk14",
              "panzerfaust":"rocket","scar_l":"scarl","ump45":"ump","vss_vintorez":"vss"}
