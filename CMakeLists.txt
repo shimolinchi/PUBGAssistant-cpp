@@ -22,7 +22,13 @@ find_package(nlohmann_json CONFIG REQUIRED)
 find_package(Qt6 CONFIG REQUIRED COMPONENTS Widgets)
 find_package(Threads REQUIRED)
 
-set(CMAKE_AUTOMOC ON)
+if(MSVC)
+    add_compile_options(
+        $<$<CONFIG:Release>:/Gy>
+        $<$<CONFIG:Release>:/Gw>
+        $<$<CONFIG:Release>:/Zc:inline>
+    )
+endif()
 
 # Application builds should not pull test executables into the default build.
 # Dedicated test presets enable this option explicitly in an isolated build tree.
@@ -30,6 +36,8 @@ option(BUILD_TESTING "Build PUBGAssistant-cpp tests" OFF)
 include(CTest)
 
 add_subdirectory(modules/pubg_ai_aim)
+
+set(CMAKE_AUTOMOC ON)
 
 # Region generation/calibration math is independent of Qt, OpenCV and JSON.
 add_library(region_layout_core STATIC src/RegionLayout.cpp)
@@ -367,6 +375,8 @@ if(WIN32)
     target_link_options(PUBGAssistant-cpp PRIVATE
         $<$<CONFIG:Release>:/SUBSYSTEM:WINDOWS>
         $<$<CONFIG:Release>:/ENTRY:mainCRTStartup>
+        $<$<CONFIG:Release>:/OPT:REF>
+        $<$<CONFIG:Release>:/OPT:ICF>
     )
     target_link_libraries(application_core PUBLIC
         user32
@@ -386,6 +396,12 @@ if(WIN32)
     )
 endif()
 
+if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.26")
+    set(PUBG_COPY_DIR_CMD copy_directory_if_different)
+else()
+    set(PUBG_COPY_DIR_CMD copy_directory)
+endif()
+
 # The application depends on this always-out-of-date target, so both a relink and
 # an assets/config-only build use exactly one synchronization implementation.
 pubg_find_powershell(PUBG_CONFIG_POWERSHELL)
@@ -397,9 +413,7 @@ add_custom_target(sync_runtime_config
         -CMake "${CMAKE_COMMAND}"
     COMMAND ${CMAKE_COMMAND} -E make_directory
         $<TARGET_FILE_DIR:PUBGAssistant-cpp>
-    COMMAND ${CMAKE_COMMAND} -E remove_directory
-        $<TARGET_FILE_DIR:PUBGAssistant-cpp>/assets
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
+    COMMAND ${CMAKE_COMMAND} -E ${PUBG_COPY_DIR_CMD}
         ${CMAKE_SOURCE_DIR}/assets
         $<TARGET_FILE_DIR:PUBGAssistant-cpp>/assets
     COMMAND ${CMAKE_COMMAND}
@@ -413,9 +427,7 @@ add_custom_target(sync_runtime_config
         -DOPTIONAL_SOURCE=${CMAKE_SOURCE_DIR}/README.pdf
         -DOPTIONAL_DESTINATION=$<TARGET_FILE_DIR:PUBGAssistant-cpp>/README.pdf
         -P ${CMAKE_SOURCE_DIR}/cmake/copy_optional_file.cmake
-    COMMAND ${CMAKE_COMMAND} -E remove_directory
-        $<TARGET_FILE_DIR:PUBGAssistant-cpp>/ai_aim_runtime
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
+    COMMAND ${CMAKE_COMMAND} -E ${PUBG_COPY_DIR_CMD}
         ${CMAKE_SOURCE_DIR}/modules/pubg_ai_aim/runtime
         $<TARGET_FILE_DIR:PUBGAssistant-cpp>/ai_aim_runtime
     COMMAND ${CMAKE_COMMAND} -E copy_if_different

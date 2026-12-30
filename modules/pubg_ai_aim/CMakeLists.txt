@@ -61,6 +61,7 @@ set_target_properties(pubg_ai_aim PROPERTIES
     VERSION ${PUBG_AI_AIM_VERSION}
     SOVERSION 0
     EXPORT_NAME pubg_ai_aim
+    AUTOMOC OFF
 )
 
 if(PUBG_AI_AIM_BUILD_TESTS OR PUBG_AI_AIM_BUILD_ORT_SMOKE_TEST)
@@ -72,6 +73,7 @@ endif()
 if(PUBG_AI_AIM_BUILD_EXAMPLES)
     add_executable(pubg_ai_aim_external_example examples/external_detections.cpp)
     target_link_libraries(pubg_ai_aim_external_example PRIVATE pubg_ai_aim::pubg_ai_aim)
+    set_target_properties(pubg_ai_aim_external_example PROPERTIES AUTOMOC OFF)
 endif()
 
 install(TARGETS pubg_ai_aim
