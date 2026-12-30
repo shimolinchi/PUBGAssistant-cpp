@@ -6,16 +6,16 @@
 #include "MinimapRadar.hpp"
 #include "InputController.hpp"
 #include "NativeKeyDevice.hpp"
-#include <iomanip>
+#include <array>
+#include <charconv>
 #include <numbers>
-#include <sstream>
 #include <stdexcept>
 namespace pubg {
 namespace {
 std::string oneDecimal(double value) {
-    std::ostringstream out;
-    out << std::fixed << std::setprecision(1) << value;
-    return out.str();
+    std::array<char, 32> buf{};
+    const auto [end, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), value, std::chars_format::fixed, 1);
+    return ec == std::errc{} ? std::string(buf.data(), static_cast<std::size_t>(end - buf.data())) : "0.0";
 }
 
 
@@ -281,10 +281,14 @@ void ThrowablesAssistant::render() {
     cmds.push_back({OverlayCommand::Type::Line, cx, cy, cx, regions_.screenHeight() * 0.9, 0, "", hexToBgr("#FFFFFF"),
                     1, 18, 255});
     constexpr double arc_span = 50.0 * std::numbers::pi / 180.0;
-    const std::vector<std::string> color_order{"Yellow", "Orange", "Blue", "Green"};
+    static constexpr std::array<const char*, 4> color_order{"Yellow", "Orange", "Blue", "Green"};
+    const double text_size = static_cast<double>(assistTextSize(config_, 16));
+    const int text_alpha = assistTextAlpha(config_);
     int drawn = 0;
-    for (const auto& color : color_order) {
-        const double dist = dists.count(color) ? dists.at(color) : 0.0;
+    for (const char* color_name : color_order) {
+        const std::string color(color_name);
+        const auto dist_it = dists.find(color);
+        const double dist = dist_it != dists.end() ? dist_it->second : 0.0;
         if (!std::isfinite(dist) || dist <= 0.0)
             continue;
 
@@ -296,11 +300,12 @@ void ThrowablesAssistant::render() {
         }
 
         const double y = regions_.screenHeight() * ratio;
-        const auto bgr = hexToBgr(hex.count(color) ? hex[color] : "#FFFFFF");
+        const auto hex_it = hex.find(color);
+        const auto bgr = hexToBgr(hex_it != hex.end() ? hex_it->second : "#FFFFFF");
         cmds.push_back({OverlayCommand::Type::Line, cx - 30, y, cx + 30, y, 0, "", bgr, 1});
         cmds.push_back({OverlayCommand::Type::Text, cx + 34, y - 10, 0, 0, 0,
                         std::to_string(static_cast<int>(std::round(dist))) + "m", bgr, 1,
-                        static_cast<double>(assistTextSize(config_, 16)), assistTextAlpha(config_)});
+                        text_size, text_alpha});
 
         const double clamped_cook = std::clamp(cook, 0.0, total_time);
         const double angle = arc_span * 0.5 - (clamped_cook / total_time) * arc_span;
@@ -313,7 +318,7 @@ void ThrowablesAssistant::render() {
         cmds.push_back({OverlayCommand::Type::Line, mark_x - 2.0, mark_y, mark_x - 2.0 + vx / vlen * pointer_len,
                         mark_y + vy / vlen * pointer_len, 0, "", bgr, 2});
         cmds.push_back({OverlayCommand::Type::Text, mark_x + 10, mark_y - 7, 0, 0, 0, oneDecimal(cook) + "s", bgr, 1,
-                        static_cast<double>(assistTextSize(config_, 16)), assistTextAlpha(config_)});
+                        text_size, text_alpha});
         ++drawn;
     }
     publication_.publishIfLatest(ticket, [&] {

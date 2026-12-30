@@ -1,9 +1,8 @@
 #pragma once
 
+#include <array>
+#include <charconv>
 #include <cmath>
-#include <iomanip>
-#include <locale>
-#include <sstream>
 #include <string>
 #include <string_view>
 
@@ -18,11 +17,14 @@ enum class AiAimHudState {
 inline constexpr const char* kAiAimHudLabel = "自瞄";
 
 [[nodiscard]] inline std::string aiAimRecognitionFrequencyText(bool enabled, double hertz) {
-    std::ostringstream text;
-    text.imbue(std::locale::classic());
-    text << "fps: " << std::fixed << std::setprecision(1)
-         << (enabled && std::isfinite(hertz) && hertz > 0.0 ? hertz : 0.0);
-    return text.str();
+    const double safe = enabled && std::isfinite(hertz) && hertz > 0.0 ? hertz : 0.0;
+    std::array<char, 64> buffer{'f', 'p', 's', ':', ' '};
+    const auto [end, ec] = std::to_chars(
+        buffer.data() + 5, buffer.data() + buffer.size(), safe, std::chars_format::fixed, 1);
+    if (ec != std::errc{}) {
+        return "fps: 0.0";
+    }
+    return std::string(buffer.data(), static_cast<std::size_t>(end - buffer.data()));
 }
 
 // The existing weapon detector represents no recognized weapon with an empty

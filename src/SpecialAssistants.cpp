@@ -11,6 +11,7 @@
 #include "ScreenCapture.hpp"
 
 #include <algorithm>
+#include <array>
 #include <numbers>
 
 namespace pubg {
@@ -195,13 +196,16 @@ void SpecialAssistants::drawDistancePanelRow(const DistanceMap& dists, const Ele
                                              const std::unordered_map<std::string, std::string>& hex,
                                              std::vector<OverlayCommand>& cmds, double y, bool apply_elevation) const {
     const auto layout = assistHudLayout(regions_, displayValue(config_, "distance_panel_scale", 1.0));
-    const std::vector<std::string> color_order{"Yellow", "Orange", "Blue", "Green"};
+    static constexpr std::array<const char*, 4> color_order{"Yellow", "Orange", "Blue", "Green"};
+    const int active_font_size = assistTextSize(config_, 14);
+    const int active_text_alpha = assistTextAlpha(config_);
     int i = 0;
-    for (const auto& color : color_order) {
+    for (const char* color_name : color_order) {
+        const std::string color(color_name);
         const auto dist_it = dists.find(color);
         const double dist = dist_it != dists.end() ? dist_it->second : 0.0;
-        const std::string color_hex = hex.count(color) ? hex.at(color) : "#FFFFFF";
-        const auto bgr = hexToBgr(color_hex);
+        const auto hex_it = hex.find(color);
+        const auto bgr = hexToBgr(hex_it != hex.end() ? hex_it->second : "#FFFFFF");
         const auto elev_it = elevs.find(color);
         const bool has_elevation = apply_elevation && elev_it != elevs.end() && elev_it->second > 0.0;
         const double elev = has_elevation ? elev_it->second : 0.0;
@@ -215,11 +219,11 @@ void SpecialAssistants::drawDistancePanelRow(const DistanceMap& dists, const Ele
         } else if (dist > 0.0 && !has_elevation) {
             text = std::to_string(static_cast<int>(std::round(dist))) + "m";
             fill_alpha = 128;
-            font_size = assistTextSize(config_, 14);
+            font_size = active_font_size;
         } else if (true_dist > 0.0) {
             text = std::to_string(static_cast<int>(std::round(true_dist))) + "m";
             fill_alpha = 179;
-            font_size = assistTextSize(config_, 14);
+            font_size = active_font_size;
         }
         const double bx = layout.x + i * (layout.box_w + layout.spacing);
         const double by = y;
@@ -228,7 +232,7 @@ void SpecialAssistants::drawDistancePanelRow(const DistanceMap& dists, const Ele
         cmds.push_back(
             {OverlayCommand::Type::RoundedRect, bx, by, bx + layout.box_w, by + layout.box_h, 10, "", bgr, 2, 18, 204});
         cmds.push_back({OverlayCommand::Type::TextCenter, bx, by, bx + layout.box_w, by + layout.box_h, 0, text,
-                        hexToBgr("#FFFFFF"), 1, static_cast<double>(font_size), assistTextAlpha(config_)});
+                        hexToBgr("#FFFFFF"), 1, static_cast<double>(font_size), active_text_alpha});
         ++i;
     }
 }

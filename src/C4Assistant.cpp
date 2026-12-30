@@ -2,14 +2,14 @@
 #include "Config.hpp"
 #include "RegionManager.hpp"
 #include "MinimapRadar.hpp"
-#include <iomanip>
-#include <sstream>
+#include <array>
+#include <charconv>
 namespace pubg {
 namespace {
 std::string oneDecimal(double value) {
-    std::ostringstream out;
-    out << std::fixed << std::setprecision(1) << value;
-    return out.str();
+    std::array<char, 32> buf{};
+    const auto [end, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), value, std::chars_format::fixed, 1);
+    return ec == std::errc{} ? std::string(buf.data(), static_cast<std::size_t>(end - buf.data())) : "0.0";
 }
 } // namespace
 

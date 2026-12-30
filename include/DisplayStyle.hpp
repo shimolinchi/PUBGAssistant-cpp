@@ -25,7 +25,15 @@ namespace pubg {
 }
 
 [[nodiscard]] inline double displayValue(const Config& config, const char* key, double fallback) {
-    return displayNumber(displaySettings(config), key, fallback);
+    return config.read([key, fallback](const Json& root) {
+        const auto ui = root.find("ui_state");
+        if (ui == root.end() || !ui->is_object())
+            return fallback;
+        const auto display = ui->find("display");
+        if (display == ui->end() || !display->is_object())
+            return fallback;
+        return displayNumber(*display, key, fallback);
+    });
 }
 
 [[nodiscard]] inline int assistTextSize(const Config& config, int fallback) {
