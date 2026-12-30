@@ -159,6 +159,31 @@ int main(int argc, char** argv) {
             mouseEvent(WM_XBUTTONUP, false, side);
             require(!manager.physicalKeyDown(key), "side mouse release stuck");
         }
+        // High-rate WM_MOUSEMOVE / WM_MOUSEWHEEL fast path + concurrent lock-free physicalKeyDown reads.
+        mouseEvent(WM_RBUTTONDOWN);
+        for (int i = 0; i < 1000; ++i) {
+            mouseEvent(WM_MOUSEMOVE);
+            mouseEvent(WM_MOUSEWHEEL);
+        }
+        require(manager.physicalKeyDown(VK_RBUTTON), "mouse move/wheel perturbed held right button");
+        std::atomic_bool stop_readers{false};
+        std::thread reader([&] {
+            while (!stop_readers.load(std::memory_order_relaxed)) {
+                (void)manager.physicalKeyDown(VK_RBUTTON);
+                (void)manager.physicalKeyDown(VK_CONTROL);
+                (void)manager.physicalKeyDown(-1);
+                (void)manager.physicalKeyDown(300);
+            }
+        });
+        for (int i = 0; i < 200; ++i) {
+            event(VK_LCONTROL, true);
+            event(VK_LCONTROL, false);
+        }
+        stop_readers.store(true, std::memory_order_relaxed);
+        reader.join();
+        mouseEvent(WM_RBUTTONUP);
+        require(wait([&] { return !right_down.load(); }) && !manager.physicalKeyDown(VK_RBUTTON),
+                "post-stress right release lost");
         // Modifiers changing while M is held must never synthesize a new main-key edge.
         event('M', true); event(VK_LCONTROL, true); event('M', true); event(VK_LCONTROL, false); event('M', false);
         std::this_thread::sleep_for(std::chrono::milliseconds(25));

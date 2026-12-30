@@ -262,6 +262,14 @@ void AiAimCoordinator::updateCombatContext(
 }
 
 void AiAimCoordinator::updateActivation(ActivationState activation) {
+    {
+        std::lock_guard lock(mutex_);
+        ActivationState candidate = activation;
+        candidate.enabled = candidate.enabled && desired_enabled_ && !shutdown_;
+        if (sameActivation(activation_, candidate)) {
+            return;
+        }
+    }
     std::shared_ptr<AimModule> module;
     {
         std::lock_guard gate_lock(motion_gate_mutex_);

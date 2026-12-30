@@ -3,7 +3,9 @@
 #include "InputController.hpp"
 #include "KeyboardState.hpp"
 
+#include <array>
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <thread>
@@ -142,6 +144,10 @@ private:
     bool foreground_match_ = false;
     // 由钩子事件维护的权威按键状态（含 Ctrl/Shift/Alt 的左右归并到通用键）。
     KeyboardState keyboard_;
+    // 256-bit 无锁镜像，供高频压枪/迫击炮/AI 线程零锁读取 physicalKeyDown()，避免与 WH_*_LL 钩子线程争用 mutex_。
+    std::array<std::atomic<std::uint64_t>, 4> physical_key_bits_{};
+    void syncPhysicalBitLocked(int vk) noexcept;
+    void resetPhysicalBitsLocked() noexcept;
     // 当前持有钩子、供静态钩子过程回调的实例。
     static std::atomic<HotkeyManager*> s_active;
 #endif

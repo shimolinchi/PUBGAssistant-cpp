@@ -66,6 +66,7 @@ void HotkeyManager::start() {
         for (auto& hotkey : hotkeys_) hotkey.was_down = false;
 #ifdef _WIN32
         keyboard_.reset();
+        resetPhysicalBitsLocked();
         hook_ready_ = false;
         mouse_hook_ready_ = false;
         hook_initialized_ = false;
@@ -134,8 +135,10 @@ bool HotkeyManager::physicalTrackingReady() const noexcept {
 
 bool HotkeyManager::physicalKeyDown(int vk) {
 #ifdef _WIN32
-    std::lock_guard lock(mutex_);
-    return keyboard_.down(vk);
+    if (vk <= 0 || vk >= 256) return false;
+    const auto word = static_cast<std::size_t>(vk) >> 6;
+    const std::uint64_t mask = std::uint64_t{1} << (vk & 63);
+    return (physical_key_bits_[word].load(std::memory_order_acquire) & mask) != 0;
 #else
     return InputController::isKeyDown(vk);
 #endif
@@ -249,6 +252,23 @@ void HotkeyManager::pollLoop() {
 
 #ifdef _WIN32
 
+void HotkeyManager::syncPhysicalBitLocked(int vk) noexcept {
+    if (vk <= 0 || vk >= 256) return;
+    const auto word = static_cast<std::size_t>(vk) >> 6;
+    const std::uint64_t mask = std::uint64_t{1} << (vk & 63);
+    if (keyboard_.down(vk)) {
+        physical_key_bits_[word].fetch_or(mask, std::memory_order_release);
+    } else {
+        physical_key_bits_[word].fetch_and(~mask, std::memory_order_release);
+    }
+}
+
+void HotkeyManager::resetPhysicalBitsLocked() noexcept {
+    for (auto& word : physical_key_bits_) {
+        word.store(0, std::memory_order_release);
+    }
+}
+
 bool HotkeyManager::foregroundMatches(bool allow_self) {
     const HWND foreground = GetForegroundWindow();
     if (!foreground) return false;
@@ -316,6 +336,10 @@ bool HotkeyManager::onPhysicalEvent(int vk, bool down) {
         std::lock_guard lock(mutex_);
         const bool press_edge = down && !keyboard_.down(vk);
         keyboard_.update(vk, down);
+        syncPhysicalBitLocked(vk);
+        if (norm != vk) {
+            syncPhysicalBitLocked(norm);
+        }
 
         for (auto& hk : hotkeys_) {
             if (!hk.combo.key) continue;
@@ -346,8 +370,11 @@ bool HotkeyManager::onPhysicalEvent(int vk, bool down) {
 }
 
 LRESULT CALLBACK HotkeyManager::lowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
-    HotkeyManager* self = s_active.load();
-    if (nCode == HC_ACTION && self) {
+    if (nCode != HC_ACTION) {
+        return CallNextHookEx(nullptr, nCode, wParam, lParam);
+    }
+    HotkeyManager* self = s_active.load(std::memory_order_acquire);
+    if (self) {
         const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
         if (kb && (kb->flags & LLKHF_INJECTED)) {
             return CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -365,8 +392,12 @@ LRESULT CALLBACK HotkeyManager::lowLevelKeyboardProc(int nCode, WPARAM wParam, L
 }
 
 LRESULT CALLBACK HotkeyManager::lowLevelMouseProc(int code, WPARAM message, LPARAM parameter) {
-    HotkeyManager* self = s_active.load();
-    if (code == HC_ACTION && self) {
+    // Fast-path 1000-8000 Hz gaming mouse move/wheel events without atomic loads or struct reads.
+    if (code != HC_ACTION || message == WM_MOUSEMOVE || message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) {
+        return CallNextHookEx(nullptr, code, message, parameter);
+    }
+    HotkeyManager* self = s_active.load(std::memory_order_acquire);
+    if (self) {
         const auto* event = reinterpret_cast<const MSLLHOOKSTRUCT*>(parameter);
         if (event && !(event->flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED))) {
             int key = 0;
@@ -381,7 +412,9 @@ LRESULT CALLBACK HotkeyManager::lowLevelMouseProc(int code, WPARAM message, LPAR
             case WM_XBUTTONDOWN: down = true; [[fallthrough]];
             case WM_XBUTTONUP:
                 if (HIWORD(event->mouseData) == XBUTTON1) key = VK_XBUTTON1;
-                if (HIWORD(event->mouseData) == XBUTTON2) key = VK_XBUTTON2;
+                else if (HIWORD(event->mouseData) == XBUTTON2) key = VK_XBUTTON2;
+                break;
+            default:
                 break;
             }
             if (key) self->onPhysicalEvent(key, down);
