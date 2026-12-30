@@ -6,7 +6,7 @@ std::optional<double> compassMarkerOffset(const cv::Mat& bgr, const Rect& region
     if (bgr.empty() || bgr.type() != CV_8UC3 || !region.valid() || !desktop.valid()) return {};
     static const cv::Mat kOpen2x2 = cv::Mat::ones(2, 2, CV_8U);
     static const cv::Mat kDilate3x3 = cv::Mat::ones(3, 3, CV_8U);
-    cv::Mat hsv, mask;
+    thread_local cv::Mat hsv, mask;
     cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
     cv::inRange(hsv, color.lower_hsv, color.upper_hsv, mask);
     cv::morphologyEx(mask, mask, cv::MORPH_OPEN, kOpen2x2);

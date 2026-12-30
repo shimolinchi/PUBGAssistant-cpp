@@ -15,20 +15,28 @@ std::optional<cv::Point2d> circularCrosshairCenter(const cv::Mat& bgr) {
         return {};
     const double max_side = static_cast<double>(std::max(bgr.cols, bgr.rows));
     const double scale = max_side > 180 ? 180 / max_side : 1;
-    cv::Mat work;
-    if (scale < 1)
-        cv::resize(bgr, work, {}, scale, scale, cv::INTER_AREA);
-    else
-        work = bgr;
-    cv::Mat gray, threshold;
-    cv::cvtColor(work, gray, cv::COLOR_BGR2GRAY);
+    thread_local cv::Mat resized, gray, threshold;
+    const cv::Mat* work = &bgr;
+    if (scale < 1) {
+        cv::resize(bgr, resized, {}, scale, scale, cv::INTER_AREA);
+        work = &resized;
+    }
+    cv::cvtColor(*work, gray, cv::COLOR_BGR2GRAY);
     cv::threshold(gray, threshold, 25, 255, cv::THRESH_BINARY);
-    const auto open =
-        cv::getStructuringElement(cv::MORPH_ELLIPSE, {scaledOddKernel(5, scale, 3), scaledOddKernel(5, scale, 3)});
-    const auto close =
-        cv::getStructuringElement(cv::MORPH_ELLIPSE, {scaledOddKernel(21, scale, 7), scaledOddKernel(21, scale, 7)});
-    cv::morphologyEx(threshold, threshold, cv::MORPH_OPEN, open);
-    cv::morphologyEx(threshold, threshold, cv::MORPH_CLOSE, close);
+    const int open_k = scaledOddKernel(5, scale, 3);
+    const int close_k = scaledOddKernel(21, scale, 7);
+    thread_local int cached_open_k = 0, cached_close_k = 0;
+    thread_local cv::Mat open_kernel, close_kernel;
+    if (open_k != cached_open_k) {
+        open_kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, {open_k, open_k});
+        cached_open_k = open_k;
+    }
+    if (close_k != cached_close_k) {
+        close_kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, {close_k, close_k});
+        cached_close_k = close_k;
+    }
+    cv::morphologyEx(threshold, threshold, cv::MORPH_OPEN, open_kernel);
+    cv::morphologyEx(threshold, threshold, cv::MORPH_CLOSE, close_kernel);
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(threshold, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
     if (contours.empty())
