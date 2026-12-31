@@ -15,14 +15,17 @@ enum class AiAimHudState {
 };
 
 inline constexpr const char* kAiAimHudLabel = "自瞄";
+inline constexpr std::string_view kAiAimDisabledFrequencyText = "fps: 0.0";
 
 [[nodiscard]] inline std::string aiAimRecognitionFrequencyText(bool enabled, double hertz) {
-    const double safe = enabled && std::isfinite(hertz) && hertz > 0.0 ? hertz : 0.0;
+    if (!enabled || !std::isfinite(hertz) || hertz <= 0.0) {
+        return std::string(kAiAimDisabledFrequencyText);
+    }
     std::array<char, 64> buffer{'f', 'p', 's', ':', ' '};
     const auto [end, ec] = std::to_chars(
-        buffer.data() + 5, buffer.data() + buffer.size(), safe, std::chars_format::fixed, 1);
+        buffer.data() + 5, buffer.data() + buffer.size(), hertz, std::chars_format::fixed, 1);
     if (ec != std::errc{}) {
-        return "fps: 0.0";
+        return std::string(kAiAimDisabledFrequencyText);
     }
     return std::string(buffer.data(), static_cast<std::size_t>(end - buffer.data()));
 }

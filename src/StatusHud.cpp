@@ -113,8 +113,7 @@ StatusHud::~StatusHud() {
 void StatusHud::setSwitches(bool weapon_detection, bool display, bool recoil, bool ai_aim) {
     {
         std::lock_guard lock(mutex_);
-        const std::string disabled_freq = !ai_aim ? aiAimRecognitionFrequencyText(false, 0.0) : std::string{};
-        const bool freq_unchanged = ai_aim || ai_recognition_frequency_text_ == disabled_freq;
+        const bool freq_unchanged = ai_aim || ai_recognition_frequency_text_ == kAiAimDisabledFrequencyText;
         const bool clear_frame = (!display || !ai_aim) && ai_detection_frame_ != nullptr;
         if (weapon_detection_enabled_ == weapon_detection &&
             display_enabled_ == display &&
@@ -129,7 +128,7 @@ void StatusHud::setSwitches(bool weapon_detection, bool display, bool recoil, bo
         recoil_enabled_ = recoil;
         ai_aim_enabled_ = ai_aim;
         if (!display || !ai_aim) ai_detection_frame_.reset();
-        if (!ai_aim) ai_recognition_frequency_text_ = disabled_freq;
+        if (!ai_aim) ai_recognition_frequency_text_.assign(kAiAimDisabledFrequencyText.data(), kAiAimDisabledFrequencyText.size());
     }
     render();
 }
@@ -140,8 +139,7 @@ void StatusHud::updateState(bool weapon_detection, bool display, bool recoil, bo
     const int norm_peek = peek_direction >= 1 && peek_direction <= 2 ? peek_direction : 0;
     {
         std::lock_guard lock(mutex_);
-        const std::string disabled_freq = !ai_aim ? aiAimRecognitionFrequencyText(false, 0.0) : std::string{};
-        const bool freq_unchanged = ai_aim || ai_recognition_frequency_text_ == disabled_freq;
+        const bool freq_unchanged = ai_aim || ai_recognition_frequency_text_ == kAiAimDisabledFrequencyText;
         const bool clear_frame = (!display || !ai_aim) && ai_detection_frame_ != nullptr;
         if (weapon_detection_enabled_ == weapon_detection &&
             display_enabled_ == display &&
@@ -162,7 +160,7 @@ void StatusHud::updateState(bool weapon_detection, bool display, bool recoil, bo
         recoil_enabled_ = recoil;
         ai_aim_enabled_ = ai_aim;
         if (!display || !ai_aim) ai_detection_frame_.reset();
-        if (!ai_aim) ai_recognition_frequency_text_ = disabled_freq;
+        if (!ai_aim) ai_recognition_frequency_text_.assign(kAiAimDisabledFrequencyText.data(), kAiAimDisabledFrequencyText.size());
         current_weapon_ = weapon;
         current_stance_ = stance;
         marker_color_ = color;
@@ -424,7 +422,7 @@ void StatusHud::render() {
         x += layout.switch_stride;
 #endif
 
-        std::string eq_text = "装备栏关闭";
+        std::string_view eq_text = "装备栏关闭";
         cv::Scalar eq_color = statusColor("Blue");
         if (equipment_status_ == "opened") {
             eq_text = "武器识别中";
@@ -433,7 +431,7 @@ void StatusHud::render() {
             eq_text = "正在确认中";
             eq_color = statusColor("Orange");
         }
-        cmds.push_back({OverlayCommand::Type::Text, x, y, 0, 0, 0, eq_text, eq_color, 1, font, text_alpha});
+        cmds.push_back({OverlayCommand::Type::Text, x, y, 0, 0, 0, std::string(eq_text), eq_color, 1, font, text_alpha});
 
         y = top_y + layout.weapons_y;
         const auto white = statusColor("white");

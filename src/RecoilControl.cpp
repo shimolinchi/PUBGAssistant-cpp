@@ -481,10 +481,12 @@ void RecoilControl::workerLoop() {
                             std::chrono::milliseconds{100});
                     }
                 }
-                need_sr_breath = enabled_ && weapon_type_ == "sr" && !current_weapon_.empty();
-                if (!need_sr_breath) {
+                const bool sr_allowed = enabled_ && sr_breath_control_enabled_ &&
+                    weapon_type_ == "sr" && !current_weapon_.empty();
+                if (!sr_allowed) {
                     breath_.stop();
                 }
+                need_sr_breath = sr_allowed && breath_.active();
             }
             if (need_sr_breath) {
                 applySrBreathControl(capture);
@@ -529,7 +531,13 @@ void RecoilControl::triggerSgQuickPeekShot(int direction) {
 void RecoilControl::applySrBreathControl(IFrameCapture& capture) {
 #if PUBG_ENABLE_INPUT_CONTROL
     std::lock_guard lock(mutex_);
-    if (!enabled_ || weapon_type_ != "sr" || current_weapon_.empty()) { breath_.stop(); return; }
+    if (!enabled_ || !sr_breath_control_enabled_ || weapon_type_ != "sr" || current_weapon_.empty()) {
+        breath_.stop();
+        return;
+    }
+    if (!breath_.active()) {
+        return;
+    }
     const bool moving = playerDown('W') || playerDown('A') ||
                         playerDown('S') || playerDown('D');
     if (const auto movement = breath_.track(capture, scope_, nowSeconds(), moving))
