@@ -85,6 +85,8 @@ void C4Assistant::setEnabled(bool enabled) {
         std::lock_guard lock(mutex_);
         if (stopped_)
             return;
+        if (enabled_ == enabled && (enabled || !timer_.active()))
+            return;
         enabled_ = enabled;
         overlay_.show(enabled);
         if (enabled) {
@@ -100,13 +102,18 @@ void C4Assistant::setEnabled(bool enabled) {
     wake_cv_.notify_all();
 }
 void C4Assistant::setSelectedColor(const std::string& color) {
+    bool notify = false;
     {
         std::lock_guard lock(mutex_);
+        if (selected_color_ == color)
+            return;
         selected_color_ = color;
         ++generation_;
         (void)publication_.issue();
+        notify = enabled_;
     }
-    wake_cv_.notify_all();
+    if (notify)
+        wake_cv_.notify_all();
 }
 void C4Assistant::setMarkerHex(std::unordered_map<std::string, std::string> hex) {
     auto resolved = resolveHexBgrMap(hex);

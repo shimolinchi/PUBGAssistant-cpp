@@ -116,6 +116,8 @@ void ThrowablesAssistant::setEnabled(bool enabled) {
     std::lock_guard control(control_);
     if (stopped_)
         return;
+    if (enabled_ == enabled && (enabled || !sequence_.active()))
+        return;
     enabled_ = enabled;
     overlay_.show(enabled);
     if (!enabled) {

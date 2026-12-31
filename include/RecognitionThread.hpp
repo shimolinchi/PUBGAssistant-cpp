@@ -49,8 +49,10 @@ public:
         if (enabled && this->enabled()) return true;
         stop_ = true;
         enabled_ = false;
-        wakeSleepers();
-        if (thread_.joinable()) thread_.join();
+        if (thread_.joinable()) {
+            wakeSleepers();
+            thread_.join();
+        }
         reset();
         if (!enabled) return true;
         stop_ = false;
