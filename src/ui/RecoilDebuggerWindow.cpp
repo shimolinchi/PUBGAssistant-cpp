@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "RecoilModel.hpp"
 #include "ui/Theme.hpp"
 
 namespace pubg::ui {
@@ -381,14 +382,27 @@ void RecoilDebuggerWindow::reloadCurves() {
                 const auto w_it = weapons_it->find(active_curve_name_);
                 if (w_it != weapons_it->end() && w_it->is_object()) {
                     const auto c_it = w_it->find("recoil_curve");
-                    if (c_it != w_it->end()) curve_ptr = &(*c_it);
+                    if (c_it != w_it->end()) {
+                        curve_ptr = &(*c_it);
+                    } else if (const auto b_it = w_it->find("base"); b_it != w_it->end()) {
+                        curve_ptr = &(*b_it);
+                    }
                 }
             }
         } else {
             const auto g_it = rc->find(active_json_key_);
             if (g_it != rc->end() && g_it->is_object()) {
                 const auto k_it = g_it->find(active_curve_name_);
-                if (k_it != g_it->end()) curve_ptr = &(*k_it);
+                if (k_it != g_it->end()) {
+                    curve_ptr = &(*k_it);
+                } else if (active_json_key_ == "grip_multipliers") {
+                    for (auto it = g_it->begin(); it != g_it->end(); ++it) {
+                        if (canonicalRecoilAttachmentView(it.key()) == active_curve_name_) {
+                            curve_ptr = &it.value();
+                            break;
+                        }
+                    }
+                }
             }
         }
         if (!curve_ptr) return;
@@ -411,10 +425,11 @@ void RecoilDebuggerWindow::reloadCurves() {
     if (type == QStringLiteral("weapon") && weapon_type == "dmr") {
         if (curve_y_.size() > 1) curve_y_ = {curve_y_.front()};
         showDmrSlider();
-        dmr_slider_->blockSignals(true);
-        dmr_slider_->setValue(std::clamp(static_cast<int>(std::lround(curve_y_.front() * 10.0)),
-                                        dmr_slider_->minimum(), dmr_slider_->maximum()));
-        dmr_slider_->blockSignals(false);
+        {
+            const QSignalBlocker blocker(dmr_slider_);
+            dmr_slider_->setValue(std::clamp(static_cast<int>(std::lround(curve_y_.front() * 10.0)),
+                                             dmr_slider_->minimum(), dmr_slider_->maximum()));
+        }
         dmr_value_label_->setText(QStringLiteral("%1 px").arg(curve_y_.front(), 0, 'f', 1));
     } else {
         showCurveEditor();
@@ -476,7 +491,11 @@ void RecoilDebuggerWindow::saveAndApply() {
             rc[active_json_key_][active_curve_name_] = saved_curve;
         }
     });
-    config_.save();
+    if (!config_.save()) {
+        recoil_.reloadConfig();
+        status_label_->setText(QStringLiteral("内存已应用，但写入配置文件失败，请检查文件权限。"));
+        return;
+    }
     curve_editor_->clearUndoHistory();
     recoil_.reloadConfig();
     reloadCurves();

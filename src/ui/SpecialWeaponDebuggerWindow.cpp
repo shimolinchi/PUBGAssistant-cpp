@@ -475,7 +475,11 @@ void SpecialWeaponDebuggerWindow::saveAndApply() {
             if (!active_y2_.empty()) data[active_config_][active_y2_] = ys2_;
         }
     });
-    config_.save();
+    if (!config_.save()) {
+        emit saved();
+        status_label_->setText(QStringLiteral("内存已生效，但写入配置文件失败，请检查文件权限。"));
+        return;
+    }
     if (!editing_params) {
         curve_editor_->clearUndoHistory();
         renderCurrentWeapon();

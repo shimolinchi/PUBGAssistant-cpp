@@ -289,7 +289,7 @@ WeaponSlotInfo EquipmentDetector::detectWeapon(IFrameCapture& capture, int slot,
             auto [name, score] = TemplateMatcher::matchGray(gray, name_templates_);
             info.name_score = score;
             if (score >= thresholdFor("names")) {
-                info.name = name;
+                info.name = std::move(name);
             }
         }
     }
@@ -312,19 +312,19 @@ WeaponSlotInfo EquipmentDetector::detectWeapon(IFrameCapture& capture, int slot,
     };
 
     auto [scope, scope_score] = detectPart(keys.scope, scope_templates_);
-    if (scope_score >= thresholdFor("scopes")) info.scope = scope;
+    if (scope_score >= thresholdFor("scopes")) info.scope = std::move(scope);
     info.scope_score = scope_score;
 
     auto [grip, grip_score] = detectPart(keys.grip, grip_templates_);
-    if (grip_score >= thresholdFor("grips")) info.grip = grip;
+    if (grip_score >= thresholdFor("grips")) info.grip = std::move(grip);
     info.grip_score = grip_score;
 
     auto [muzzle, muzzle_score] = detectPart(keys.muzzle, muzzle_templates_);
-    if (muzzle_score >= thresholdFor("muzzles")) info.muzzle = muzzle;
+    if (muzzle_score >= thresholdFor("muzzles")) info.muzzle = std::move(muzzle);
     info.muzzle_score = muzzle_score;
 
     auto [stock, stock_score] = detectPart(keys.stock, stock_templates_);
-    if (stock_score >= thresholdFor("stocks")) info.stock = stock;
+    if (stock_score >= thresholdFor("stocks")) info.stock = std::move(stock);
     info.stock_score = stock_score;
 
     return info;
@@ -505,8 +505,8 @@ void EquipmentDetector::scanCurrentEquipment(IFrameCapture& capture, Slot2CoWork
     std::map<int, WeaponSlotInfo> snapshot;
     {
         std::lock_guard lock(mutex_);
-        if (!slot1.name.empty()) { current_[1] = slot1; changed = true; }
-        if (!slot2.name.empty()) { current_[2] = slot2; changed = true; }
+        if (!slot1.name.empty()) { current_[1] = std::move(slot1); changed = true; }
+        if (!slot2.name.empty()) { current_[2] = std::move(slot2); changed = true; }
         if (changed) {
             snapshot = current_;
         }

@@ -29,16 +29,42 @@ bool classAllowed(int class_id, const TargetingConfig& targeting, bool force_bod
     return targeting.enabled_classes[static_cast<std::size_t>(class_id)];
 }
 
-std::string compactLower(std::string_view input) {
-    std::string result;
-    result.reserve(input.size());
-    for (unsigned char character : input) {
-        if (std::isalnum(character) != 0) {
-            result.push_back(static_cast<char>(std::tolower(character)));
+struct CompactLowerBuffer {
+    std::array<char, 32> inline_buf{};
+    std::string heap_buf;
+    std::size_t length = 0;
+
+    explicit CompactLowerBuffer(std::string_view input) {
+        if (input.size() <= inline_buf.size()) {
+            for (unsigned char character : input) {
+                if (std::isalnum(character) != 0) {
+                    inline_buf[length++] = static_cast<char>(std::tolower(character));
+                }
+            }
+        } else {
+            heap_buf.reserve(input.size());
+            for (unsigned char character : input) {
+                if (std::isalnum(character) != 0) {
+                    heap_buf.push_back(static_cast<char>(std::tolower(character)));
+                }
+            }
+            length = heap_buf.size();
         }
     }
-    return result;
-}
+
+    [[nodiscard]] std::string_view view() const noexcept {
+        return heap_buf.empty()
+            ? std::string_view(inline_buf.data(), length)
+            : std::string_view(heap_buf);
+    }
+
+    [[nodiscard]] std::string intoString() && {
+        if (!heap_buf.empty()) {
+            return std::move(heap_buf);
+        }
+        return std::string(inline_buf.data(), length);
+    }
+};
 
 float nmsIoU(const Detection& lhs, const Detection& rhs, bool original_coordinates) noexcept {
     if (!original_coordinates) {
@@ -221,28 +247,28 @@ std::vector<Detection> decodeYoloV8(
         suppressed = heap_suppressed.data();
     }
 
-    std::vector<Detection> result;
-    result.reserve(candidates.size());
-
+    std::size_t write_idx = 0;
     for (std::size_t i = 0; i < candidates.size(); ++i) {
         if (suppressed[i] != 0) {
             continue;
         }
-        result.push_back(candidates[i]);
+        const Detection kept = candidates[i];
+        candidates[write_idx++] = kept;
         for (std::size_t j = i + 1; j < candidates.size(); ++j) {
             if (suppressed[j] != 0) {
                 continue;
             }
-            if (class_aware && candidates[i].class_id != candidates[j].class_id) {
+            if (class_aware && kept.class_id != candidates[j].class_id) {
                 continue;
             }
-            if (nmsIoU(candidates[i], candidates[j], original_coordinates) >
+            if (nmsIoU(kept, candidates[j], original_coordinates) >
                 config.iou_threshold) {
                 suppressed[j] = 1;
             }
         }
     }
-    return result;
+    candidates.resize(write_idx);
+    return candidates;
 }
 
 void scaleDetectionBoxes(
@@ -409,7 +435,8 @@ float legacyPidStep(
 }
 
 std::string canonicalWeaponName(std::string_view name) {
-    const std::string compact = compactLower(name);
+    CompactLowerBuffer lowered(name);
+    const std::string_view compact = lowered.view();
     if (compact == "berry" || compact == "beryl" || compact == "berylm762") return "m762";
     if (compact == "scar" || compact == "scarl") return "scarl";
     if (compact == "m16") return "m16a4";
@@ -423,11 +450,12 @@ std::string canonicalWeaponName(std::string_view name) {
     if (compact == "98k" || compact == "k98" || compact == "kar98") return "kar98k";
     if (compact == "winchester") return "win94";
     if (compact == "dlg" || compact == "dragunov") return "dragunov";
-    return compact;
+    return std::move(lowered).intoString();
 }
 
 std::string canonicalScopeName(std::string_view name) {
-    const std::string compact = compactLower(name);
+    CompactLowerBuffer lowered(name);
+    const std::string_view compact = lowered.view();
     if (compact == "reddot" || compact == "red" || compact == "holographic" ||
         compact == "holo" || compact == "quanxi" || compact == "1" || compact == "1x") {
         return "1x";
@@ -437,7 +465,7 @@ std::string canonicalScopeName(std::string_view name) {
     if (compact == "4" || compact == "4x") return "4x";
     if (compact == "6" || compact == "6x") return "6x";
     if (compact == "8" || compact == "8x") return "8x";
-    return compact;
+    return std::move(lowered).intoString();
 }
 
 bool isDmrWeapon(std::string_view canonical_name) noexcept {
