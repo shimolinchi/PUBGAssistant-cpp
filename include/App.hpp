@@ -157,6 +157,7 @@ private:
     std::uint64_t ai_aim_session_revision_ = 0;
     std::string current_weapon_;
     std::atomic_int hip_aim_key_{0};
+    std::atomic_int game_minimap_key_{0};
     bool left_pressed_ = false;
     bool middle_pressed_ = false;
     bool right_pressed_ = false;

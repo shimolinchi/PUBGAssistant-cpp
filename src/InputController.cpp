@@ -1,6 +1,7 @@
 #include "InputController.hpp"
 #include "BuildConfig.hpp"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <limits>
 #include <string_view>
@@ -180,13 +181,17 @@ std::optional<bool> InputController::cursorVisibility() noexcept {
 }
 
 int InputController::parseVirtualKey(const std::string& key) {
-    std::string k;
-    k.reserve(key.size());
+    std::array<char, 32> buf{};
+    std::size_t len = 0;
     for (char c : key) {
         if (c != '<' && c != '>' && !std::isspace(static_cast<unsigned char>(c))) {
-            k.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            if (len >= buf.size()) {
+                return 0;
+            }
+            buf[len++] = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         }
     }
+    const std::string_view k(buf.data(), len);
     if (k.empty()) return 0;
     if (k.size() == 1) {
         if (k[0] >= 'a' && k[0] <= 'z') return static_cast<int>('A' + (k[0] - 'a'));

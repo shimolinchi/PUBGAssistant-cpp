@@ -15,7 +15,8 @@ float scopeZoomForAi(const std::string& scope) noexcept {
 } // namespace
 
 pubg::ai_aim::CombatContext buildAiAimCombatContext(
-    const AiAimHostCombatSnapshot& host) {
+    const AiAimHostCombatSnapshot& host,
+    const std::optional<WeaponSlotInfo>& matched_equipment) {
     pubg::ai_aim::CombatContext context;
     context.weapon = host.weapon_supported ? host.weapon : std::string{};
     context.stance = host.stance;
@@ -25,12 +26,11 @@ pubg::ai_aim::CombatContext buildAiAimCombatContext(
     context.lean_left = host.lean_left;
     context.lean_right = host.lean_right;
 
-    if (const auto matched = recognizedEquipmentForWeapon(
-            host.equipment, host.weapon)) {
-        context.scope = matched->scope;
-        context.grip = matched->grip;
-        context.muzzle = matched->muzzle;
-        context.stock = matched->stock;
+    if (matched_equipment) {
+        context.scope = matched_equipment->scope;
+        context.grip = matched_equipment->grip;
+        context.muzzle = matched_equipment->muzzle;
+        context.stock = matched_equipment->stock;
         context.scope_zoom = scopeZoomForAi(context.scope);
     }
 
@@ -40,6 +40,13 @@ pubg::ai_aim::CombatContext buildAiAimCombatContext(
         context.weapon.clear();
     }
     return context;
+}
+
+pubg::ai_aim::CombatContext buildAiAimCombatContext(
+    const AiAimHostCombatSnapshot& host) {
+    return buildAiAimCombatContext(
+        host,
+        recognizedEquipmentForWeapon(host.equipment, host.weapon));
 }
 
 } // namespace pubg

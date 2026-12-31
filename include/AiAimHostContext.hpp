@@ -26,4 +26,8 @@ struct AiAimHostCombatSnapshot final {
 [[nodiscard]] pubg::ai_aim::CombatContext buildAiAimCombatContext(
     const AiAimHostCombatSnapshot& host);
 
+[[nodiscard]] pubg::ai_aim::CombatContext buildAiAimCombatContext(
+    const AiAimHostCombatSnapshot& host,
+    const std::optional<WeaponSlotInfo>& matched_equipment);
+
 } // namespace pubg

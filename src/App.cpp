@@ -272,6 +272,7 @@ void App::registerHotkeys() {
         return parseHotkeyComboFromMap(configured_hotkeys, name, fallback);
     };
     hip_aim_key_ = vkOf("hip_aim_key", "mouse_right");
+    game_minimap_key_ = vkOf("game_minimap", "n");
     input_.physical.setPassthroughProcess(config_.read([](const Json& data) {
         const auto it = data.find("game_process");
         return (it != data.end() && it->is_string()) ? it->get<std::string>() : std::string("TslGame.exe");
@@ -489,7 +490,7 @@ void App::registerHotkeys() {
     input_.physical.addStateWatcher("mortar_interact", InputController::parseVirtualKey("f"), [this](bool pressed) {
         handleMortarInteractKey(pressed);
     });
-    input_.physical.addStateWatcher("manual_game_minimap", vkOf("game_minimap", "n"), [this](bool pressed) {
+    input_.physical.addStateWatcher("manual_game_minimap", game_minimap_key_.load(std::memory_order_relaxed), [this](bool pressed) {
         handleManualGameMinimapToggle(pressed);
     });
     input_.physical.addStateWatcher("game_menu_escape", VK_ESCAPE, [this](bool pressed) {
@@ -1233,13 +1234,22 @@ bool App::shouldHoldMortarStateAfterEsc() const {
 }
 
 void App::setGameMinimapOpen(bool open) {
+    {
+        std::lock_guard lock(state_mutex_);
+        if (shutting_down_.load(std::memory_order_acquire) || game_minimap_opened_by_app_ == open) {
+            return;
+        }
+    }
     std::lock_guard command(minimap_command_mutex_);
-    const int key = hotkeyVk("game_minimap", "n");
+    int key = game_minimap_key_.load(std::memory_order_relaxed);
+    if (!key) {
+        key = hotkeyVk("game_minimap", "n");
+    }
     if (!key || !input_.physical.physicalTrackingReady() || !input_.physical.isGameForeground()) return;
     {
         std::lock_guard lock(state_mutex_);
-        if (shutting_down_ || game_minimap_opened_by_app_ == open || game_menu_state_.active() ||
-            nowSeconds() < game_menu_input_suppress_until_) return;
+        if (shutting_down_.load(std::memory_order_acquire) || game_minimap_opened_by_app_ == open ||
+            game_menu_state_.active() || nowSeconds() < game_menu_input_suppress_until_) return;
         if (input_.keys->hold(KeySource::Map, key, true) != KeyResult::Ok) return;
         game_minimap_opened_by_app_ = open;
     }
@@ -1757,14 +1767,13 @@ void App::publishAiCombatContext() {
     }
 
     AiAimHostCombatSnapshot host;
+    std::optional<WeaponSlotInfo> matched_equipment;
     std::uint64_t source_revision = 0;
     {
         std::lock_guard lock(state_mutex_);
         host.weapon = current_weapon_;
         host.stance = current_stance_;
-        if (const auto matched = recognizedEquipmentForWeapon(equipment_, host.weapon)) {
-            host.equipment.emplace(1, *matched);
-        }
+        matched_equipment = recognizedEquipmentForWeapon(equipment_, host.weapon);
         host.firing = left_pressed_;
         host.ads = right_pressed_;
         host.lean_left = lean_left_pressed_;
@@ -1776,7 +1785,7 @@ void App::publishAiCombatContext() {
     }
 
     host.weapon_supported = !host.weapon.empty() && isAiAimWeapon(host.weapon);
-    auto context = buildAiAimCombatContext(host);
+    auto context = buildAiAimCombatContext(host, matched_equipment);
     const bool context_valid = !context.weapon.empty();
     ai_aim_->updateCombatContext(std::move(context), source_revision);
     {
