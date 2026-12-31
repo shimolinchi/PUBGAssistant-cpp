@@ -35,11 +35,12 @@ public:
     [[nodiscard]] std::pair<int, bool> sgPeekHudState() const;
     void hideSgPeekDirection();
     [[nodiscard]] bool isFiring() const;
-    [[nodiscard]] bool supportsWeapon(const std::string& weapon) const;
+    [[nodiscard]] bool supportsWeapon(std::string_view weapon) const;
     [[nodiscard]] RecognitionHealth health() const { return worker_.health(); }
 private:
     void loadConfig();
-    void applyCurrentWeaponConfigLocked(const std::string& weapon);
+    void applyCurrentWeaponConfigLocked(std::string_view weapon, bool refresh = true);
+    bool setAttachmentStringsLocked(const WeaponSlotInfo& info);
     void applyAttachmentsLocked(const WeaponSlotInfo& info);
     void refreshResolvedMultipliersLocked() noexcept;
     double calculateStrength(double elapsed);
@@ -64,7 +65,7 @@ private:
     std::mutex control_mutex_;
     std::string current_weapon_, weapon_type_ = "ar";
     std::uint64_t host_revision_ = 0;
-    RecoilCurve recoil_curve_;
+    const RecoilCurve* active_weapon_curve_ = nullptr;
     bool auto_fire_ = false;
     std::string scope_ = "hip", grip_, muzzle_, stock_, stance_ = "stand";
     const RecoilCurve* active_scope_curve_ = nullptr;

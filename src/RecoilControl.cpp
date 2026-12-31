@@ -70,7 +70,7 @@ void RecoilControl::loadConfig() {
     const int previous_fire_key = settings_.fire_key;
     settings_ = std::move(next);
     breath_.configure(settings_.breath);
-    refreshResolvedMultipliersLocked();
+    applyCurrentWeaponConfigLocked(current_weapon_);
 #if PUBG_ENABLE_INPUT_CONTROL
     if (previous_fire_key && previous_fire_key != settings_.fire_key) releaseFireKey(previous_fire_key);
 #else
@@ -92,7 +92,7 @@ bool RecoilControl::isFiring() const {
     return firing_;
 }
 
-bool RecoilControl::supportsWeapon(const std::string& weapon) const {
+bool RecoilControl::supportsWeapon(std::string_view weapon) const {
     std::lock_guard lock(mutex_);
     return !weapon.empty() && settings_.weapons.contains(weapon);
 }
@@ -232,14 +232,25 @@ void RecoilControl::updateObservation(const RecoilObservation& observation) {
     {
         std::lock_guard lock(mutex_);
         if (observation.revision <= host_revision_) return;
+        bool need_refresh = false;
         changed_weapon = current_weapon_ != observation.weapon;
         if (changed_weapon) {
-            applyCurrentWeaponConfigLocked(observation.weapon);
-            applyAttachmentsLocked({});
+            applyCurrentWeaponConfigLocked(observation.weapon, false);
+            need_refresh = true;
+            if (!observation.attachments) {
+                setAttachmentStringsLocked({});
+            }
         }
-        if (observation.attachments) applyAttachmentsLocked(*observation.attachments);
-        if (!observation.stance.empty()) {
+        if (observation.attachments) {
+            if (setAttachmentStringsLocked(*observation.attachments)) {
+                need_refresh = true;
+            }
+        }
+        if (!observation.stance.empty() && stance_ != observation.stance) {
             stance_ = observation.stance;
+            need_refresh = true;
+        }
+        if (need_refresh) {
             refreshResolvedMultipliersLocked();
         }
         host_revision_ = observation.revision;
@@ -249,22 +260,24 @@ void RecoilControl::updateObservation(const RecoilObservation& observation) {
     }
 }
 
-void RecoilControl::applyCurrentWeaponConfigLocked(const std::string& weapon) {
+void RecoilControl::applyCurrentWeaponConfigLocked(std::string_view weapon, bool refresh) {
     sg_action_.cancel();
     const bool was_sg = weapon_type_ == "sg";
-    current_weapon_ = weapon;
+    if (current_weapon_ != weapon) {
+        current_weapon_.assign(weapon);
+    }
     firing_ = false;
     fire_start_ = 0.0;
     releaseFireKey(settings_.fire_key);
-    auto it = settings_.weapons.find(weapon);
-    if (weapon.empty() || it == settings_.weapons.end()) {
+    auto it = settings_.weapons.find(current_weapon_);
+    if (current_weapon_.empty() || it == settings_.weapons.end()) {
         weapon_type_ = "ar";
-        recoil_curve_.clear();
+        active_weapon_curve_ = nullptr;
         auto_fire_ = false;
         sg_peek_direction_ = 0;
         sg_peek_visible_ = false;
         breath_.stop();
-        refreshResolvedMultipliersLocked();
+        if (refresh) refreshResolvedMultipliersLocked();
         return;
     }
     weapon_type_ = it->second.type;
@@ -278,8 +291,8 @@ void RecoilControl::applyCurrentWeaponConfigLocked(const std::string& weapon) {
         sg_peek_visible_ = false;
     }
     auto_fire_ = it->second.auto_fire;
-    recoil_curve_ = it->second.curve;
-    refreshResolvedMultipliersLocked();
+    active_weapon_curve_ = &it->second.curve;
+    if (refresh) refreshResolvedMultipliersLocked();
 }
 
 void RecoilControl::updateAttachments(const WeaponSlotInfo& info) {
@@ -287,16 +300,28 @@ void RecoilControl::updateAttachments(const WeaponSlotInfo& info) {
     applyAttachmentsLocked(info);
 }
 
+bool RecoilControl::setAttachmentStringsLocked(const WeaponSlotInfo& info) {
+    const std::string_view next_scope =
+        info.scope.empty() ? std::string_view{"hip"} : canonicalRecoilAttachmentView(info.scope);
+    const std::string_view next_grip = canonicalRecoilAttachmentView(info.grip);
+    const std::string_view next_muzzle = canonicalRecoilAttachmentView(info.muzzle);
+    const std::string_view next_stock = canonicalRecoilAttachmentView(info.stock);
+    bool changed = false;
+    if (scope_ != next_scope) { scope_.assign(next_scope); changed = true; }
+    if (grip_ != next_grip) { grip_.assign(next_grip); changed = true; }
+    if (muzzle_ != next_muzzle) { muzzle_.assign(next_muzzle); changed = true; }
+    if (stock_ != next_stock) { stock_.assign(next_stock); changed = true; }
+    return changed;
+}
+
 void RecoilControl::applyAttachmentsLocked(const WeaponSlotInfo& info) {
-    scope_ = info.scope.empty() ? "hip" : canonicalRecoilAttachment(info.scope);
-    grip_ = canonicalRecoilAttachment(info.grip);
-    muzzle_ = canonicalRecoilAttachment(info.muzzle);
-    stock_ = canonicalRecoilAttachment(info.stock);
-    refreshResolvedMultipliersLocked();
+    if (setAttachmentStringsLocked(info)) {
+        refreshResolvedMultipliersLocked();
+    }
 }
 
 void RecoilControl::refreshResolvedMultipliersLocked() noexcept {
-    auto findCurve = [](const RecoilCurveMap& map, const std::string& key) noexcept -> const RecoilCurve* {
+    auto findCurve = [](const RecoilCurveMap& map, std::string_view key) noexcept -> const RecoilCurve* {
         const auto it = map.find(key);
         return it != map.end() ? &it->second : nullptr;
     };
@@ -314,14 +339,14 @@ void RecoilControl::refreshResolvedMultipliersLocked() noexcept {
 
 void RecoilControl::updateStance(const std::string& stance) {
     std::lock_guard lock(mutex_);
-    if (!stance.empty()) {
+    if (!stance.empty() && stance_ != stance) {
         stance_ = stance;
         refreshResolvedMultipliersLocked();
     }
 }
 
 double RecoilControl::calculateStrength(double elapsed) {
-    if (current_weapon_.empty() || recoil_curve_.empty()) {
+    if (current_weapon_.empty() || !active_weapon_curve_ || active_weapon_curve_->empty()) {
         return 0.0;
     }
     const bool hip_aiming = settings_.hip_aim_key != 0 && playerDown(settings_.hip_aim_key);
@@ -332,7 +357,7 @@ double RecoilControl::calculateStrength(double elapsed) {
     const double grip_mult = active_grip_curve_ ? sampleRecoilCurve(*active_grip_curve_, elapsed, step) : 1.0;
     const double muzzle_mult = active_muzzle_curve_ ? sampleRecoilCurve(*active_muzzle_curve_, elapsed, step) : 1.0;
     const double stock_mult = active_stock_curve_ ? sampleRecoilCurve(*active_stock_curve_, elapsed, step) : 1.0;
-    return sampleRecoilCurve(recoil_curve_, elapsed, step)
+    return sampleRecoilCurve(*active_weapon_curve_, elapsed, step)
         * scope_mult * grip_mult * muzzle_mult * stock_mult * active_stance_mult_;
 }
 
@@ -433,9 +458,7 @@ void RecoilControl::workerLoop() {
             if (!left && reload_requested_.exchange(false)) {
                 {
                     std::lock_guard lock(mutex_);
-                    const std::string weapon = current_weapon_;
                     loadConfig();
-                    applyCurrentWeaponConfigLocked(weapon);
                 }
                 sg_action_.stop();
             }

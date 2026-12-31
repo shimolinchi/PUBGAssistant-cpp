@@ -169,8 +169,10 @@ bool HotkeyManager::isFunctionKey(int vk) {
 }
 
 void HotkeyManager::enqueue(std::function<void()> fn) {
-    std::lock_guard lock(queue_mutex_);
-    queue_.push_back(std::move(fn));
+    {
+        std::lock_guard lock(queue_mutex_);
+        queue_.push_back(std::move(fn));
+    }
     wake_.notify_one();
 }
 
@@ -277,6 +279,47 @@ void HotkeyManager::resetPhysicalBitsLocked() noexcept {
     }
 }
 
+bool HotkeyManager::checkForegroundPidLocked(
+    std::unique_lock<std::mutex>& lock,
+    HWND foreground,
+    DWORD pid) {
+    if (passthrough_exe_lower_wide_.empty()) return false;
+    if (foreground == foreground_window_ && pid == foreground_pid_ &&
+        passthrough_generation_ == foreground_target_generation_) {
+        return foreground_match_;
+    }
+    const std::wstring wanted_lower = passthrough_exe_lower_wide_;
+    const std::uint64_t target_generation = passthrough_generation_;
+    lock.unlock();
+
+    bool matches = false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (process) {
+        wchar_t path[1024];
+        DWORD size = static_cast<DWORD>(std::size(path));
+        const bool queried = QueryFullProcessImageNameW(process, 0, path, &size) != FALSE;
+        CloseHandle(process);
+        if (queried) {
+            const std::wstring_view full(path, size);
+            const auto slash = full.find_last_of(L"\\/");
+            const std::wstring_view base = slash == std::wstring_view::npos ? full : full.substr(slash + 1);
+            matches = base.size() == wanted_lower.size() &&
+                std::equal(base.begin(), base.end(), wanted_lower.begin(), [](wchar_t a, wchar_t b) {
+                    return static_cast<wchar_t>(std::towlower(a)) == b;
+                });
+        }
+    }
+
+    lock.lock();
+    if (passthrough_generation_ == target_generation) {
+        foreground_window_ = foreground;
+        foreground_pid_ = pid;
+        foreground_target_generation_ = target_generation;
+        foreground_match_ = matches;
+    }
+    return matches;
+}
+
 bool HotkeyManager::foregroundMatches(bool allow_self) {
     const HWND foreground = GetForegroundWindow();
     if (!foreground) return false;
@@ -284,52 +327,8 @@ bool HotkeyManager::foregroundMatches(bool allow_self) {
     GetWindowThreadProcessId(foreground, &pid);
     if (pid == GetCurrentProcessId()) return allow_self;
     if (!pid) return false;
-    std::wstring wanted_lower;
-    std::uint64_t target_generation = 0;
-    {
-        std::lock_guard lock(mutex_);
-        if (passthrough_exe_lower_wide_.empty()) return false;
-        if (foreground == foreground_window_ && pid == foreground_pid_ &&
-            passthrough_generation_ == foreground_target_generation_) {
-            return foreground_match_;
-        }
-        wanted_lower = passthrough_exe_lower_wide_;
-        target_generation = passthrough_generation_;
-    }
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) {
-        std::lock_guard lock(mutex_);
-        foreground_window_ = foreground;
-        foreground_pid_ = pid;
-        foreground_target_generation_ = target_generation;
-        foreground_match_ = false;
-        return false;
-    }
-    wchar_t path[1024];
-    DWORD size = static_cast<DWORD>(std::size(path));
-    const bool queried = QueryFullProcessImageNameW(process, 0, path, &size) != FALSE;
-    CloseHandle(process);
-    if (!queried) {
-        std::lock_guard lock(mutex_);
-        foreground_window_ = foreground;
-        foreground_pid_ = pid;
-        foreground_target_generation_ = target_generation;
-        foreground_match_ = false;
-        return false;
-    }
-    const std::wstring_view full(path, size);
-    const auto slash = full.find_last_of(L"\\/");
-    const std::wstring_view base = slash == std::wstring_view::npos ? full : full.substr(slash + 1);
-    const bool matches = base.size() == wanted_lower.size() &&
-        std::equal(base.begin(), base.end(), wanted_lower.begin(), [](wchar_t a, wchar_t b) {
-            return static_cast<wchar_t>(std::towlower(a)) == b;
-        });
-    std::lock_guard lock(mutex_);
-    foreground_window_ = foreground;
-    foreground_pid_ = pid;
-    foreground_target_generation_ = target_generation;
-    foreground_match_ = matches;
-    return matches;
+    std::unique_lock lock(mutex_);
+    return checkForegroundPidLocked(lock, foreground, pid);
 }
 
 bool HotkeyManager::isGameForeground() { return foregroundMatches(false); }
@@ -338,13 +337,39 @@ bool HotkeyManager::onPhysicalEvent(int vk, bool down) {
     if (vk < 0 || vk >= 256) return false;
 
     const int norm = KeyboardState::normalized(vk);
-    std::vector<Callback> to_fire;
-    std::vector<std::pair<StateCallback, bool>> states_to_fire;
-    // F1~F12 默认吞掉，但当前台是游戏或本程序自身时放行，
-    // 让游戏能收到 F8 开火、本程序能录制 F 键。
-    bool intercept = isFunctionKey(vk) && !foregroundMatches(true);
+    const bool fn_key = isFunctionKey(vk);
+    HWND fg_hwnd = nullptr;
+    DWORD fg_pid = 0;
+    if (fn_key) {
+        fg_hwnd = GetForegroundWindow();
+        if (fg_hwnd) {
+            GetWindowThreadProcessId(fg_hwnd, &fg_pid);
+        }
+    }
+
+    constexpr std::size_t kInlineCallbackCapacity = 4;
+    std::array<Callback, kInlineCallbackCapacity> inline_fire{};
+    std::size_t inline_fire_count = 0;
+    std::vector<Callback> overflow_fire;
+
+    std::array<std::pair<StateCallback, bool>, kInlineCallbackCapacity> inline_states{};
+    std::size_t inline_state_count = 0;
+    std::vector<std::pair<StateCallback, bool>> overflow_states;
+
+    bool intercept = false;
     {
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
+        if (fn_key) {
+            // F1~F12 默认吞掉，但当前台是游戏或本程序自身时放行，
+            // 让游戏能收到 F8 开火、本程序能录制 F 键。
+            bool fg_matches = false;
+            if (fg_hwnd && fg_pid) {
+                fg_matches = (fg_pid == GetCurrentProcessId())
+                    ? true
+                    : checkForegroundPidLocked(lock, fg_hwnd, fg_pid);
+            }
+            intercept = !fg_matches;
+        }
         if (keyboard_.down(vk) == down) {
             // Fast-path OS auto-repeat WM_KEYDOWN events on already-held keys:
             // physical bitmask and combo states are unchanged, so skip atomic RMWs and combo scans.
@@ -372,23 +397,49 @@ bool HotkeyManager::onPhysicalEvent(int vk, bool down) {
             if (hk.state_mode) {
                 const bool now = keyboard_.comboDown(hk.combo.key, hk.combo.modifiers, false);
                 if (now != hk.was_down) {
-                    if (hk.state_callback) states_to_fire.emplace_back(hk.state_callback, now);
+                    if (hk.state_callback) {
+                        if (inline_state_count < kInlineCallbackCapacity) {
+                            inline_states[inline_state_count++] = {hk.state_callback, now};
+                        } else {
+                            overflow_states.emplace_back(hk.state_callback, now);
+                        }
+                    }
                     hk.was_down = now;
                 }
                 if (main_event && hk.intercept) intercept = true;
             } else {
                 const bool now = keyboard_.comboDown(hk.combo.key, hk.combo.modifiers, !hk.mouse);
                 if (now && !hk.was_down && (hk.mouse || (main_event && press_edge)) && hk.callback) {
-                    to_fire.push_back(hk.callback);
+                    if (inline_fire_count < kInlineCallbackCapacity) {
+                        inline_fire[inline_fire_count++] = hk.callback;
+                    } else {
+                        overflow_fire.push_back(hk.callback);
+                    }
                 }
                 hk.was_down = now;
                 if (main_event && hk.intercept) intercept = true;
             }
         }
     }
-    for (auto& cb : to_fire) enqueue(cb);
-    for (auto& [cb, st] : states_to_fire) {
-        enqueue([cb, st] { if (cb) cb(st); });
+    if (inline_fire_count > 0 || inline_state_count > 0) {
+        {
+            std::lock_guard qlock(queue_mutex_);
+            for (std::size_t i = 0; i < inline_fire_count; ++i) {
+                queue_.push_back(std::move(inline_fire[i]));
+            }
+            for (auto& cb : overflow_fire) {
+                queue_.push_back(std::move(cb));
+            }
+            for (std::size_t i = 0; i < inline_state_count; ++i) {
+                auto cb = std::move(inline_states[i].first);
+                const bool st = inline_states[i].second;
+                queue_.emplace_back([cb = std::move(cb), st] { if (cb) cb(st); });
+            }
+            for (auto& [cb, st] : overflow_states) {
+                queue_.emplace_back([cb = std::move(cb), st] { if (cb) cb(st); });
+            }
+        }
+        wake_.notify_one();
     }
     return intercept;
 }

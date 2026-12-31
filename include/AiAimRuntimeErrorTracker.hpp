@@ -2,7 +2,7 @@
 
 #include <cstdint>
 #include <string>
-#include <utility>
+#include <string_view>
 
 namespace pubg {
 
@@ -25,7 +25,7 @@ struct AiAimRuntimeErrorTransition final {
 class AiAimRuntimeErrorTracker final {
 public:
     [[nodiscard]] AiAimRuntimeErrorTransition observe(
-        std::string error,
+        std::string_view error,
         const std::uint64_t session_revision = 0) {
         if (session_revision_ != session_revision) {
             active_error_.clear();
@@ -35,7 +35,7 @@ public:
             return {};
         }
         const bool recovered = !active_error_.empty() && error.empty();
-        active_error_ = std::move(error);
+        active_error_.assign(error);
         return {true, recovered, active_error_};
     }
 

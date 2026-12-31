@@ -42,10 +42,21 @@ void testSingleMatchAndMissingWeapon() {
     const auto selected = pubg::recognizedEquipmentForWeapon(slots, "AKM");
     require(selected.has_value() && selected->scope == "3",
             "single matching slot was not selected");
+    const auto selected2 = pubg::recognizedEquipmentForWeapon(slots, "M416");
+    require(selected2.has_value() && selected2->scope == "4",
+            "second matching slot was not selected");
     require(!pubg::recognizedEquipmentForWeapon(slots, "").has_value(),
             "empty current weapon must not select equipment");
     require(!pubg::recognizedEquipmentForWeapon(slots, "AUG").has_value(),
             "unknown current weapon must not select unrelated equipment");
+
+    const std::map<int, pubg::WeaponSlotInfo> non_standard{
+        {1, equipment("AKM", "2")},
+        {3, equipment("Mini14", "6", "light")},
+    };
+    const auto fallback = pubg::recognizedEquipmentForWeapon(non_standard, "Mini14");
+    require(fallback.has_value() && fallback->scope == "6" && fallback->grip == "light",
+            "non-standard slot fallback was not selected");
 }
 
 } // namespace

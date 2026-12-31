@@ -207,8 +207,35 @@ int main(int argc, char** argv) {
         manager.setPassthroughProcess("TslGame.exe");
         require(manager.isGameForeground() && manager.isGameForeground() && process_queries == 1,
                 "foreground identity cache missed or mismatched game");
+        manager.start();
+        require(wait([] { return installed_hook.load() != nullptr; }), "function-key passthrough setup failed");
+        {
+            KBDLLHOOKSTRUCT f8{};
+            f8.vkCode = VK_F8;
+            const auto hook = installed_hook.load();
+            require(hook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&f8)) == 0,
+                    "F8 was swallowed while configured game was foreground");
+            require(hook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&f8)) == 0,
+                    "F8 auto-repeat was swallowed while configured game was foreground");
+            require(hook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&f8)) == 0,
+                    "F8 release was swallowed while configured game was foreground");
+            require(process_queries == 1, "function-key event missed foreground process cache");
+        }
         manager.setPassthroughProcess("AnotherGame.exe");
         require(!manager.isGameForeground() && process_queries == 2, "same-window cache ignored process configuration update");
+        {
+            KBDLLHOOKSTRUCT f8{};
+            f8.vkCode = VK_F8;
+            const auto hook = installed_hook.load();
+            require(hook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&f8)) == 1,
+                    "F8 was not intercepted when another process was foreground");
+            require(hook(HC_ACTION, WM_KEYDOWN, reinterpret_cast<LPARAM>(&f8)) == 1,
+                    "F8 auto-repeat was not intercepted when another process was foreground");
+            require(hook(HC_ACTION, WM_KEYUP, reinterpret_cast<LPARAM>(&f8)) == 1,
+                    "F8 release was not intercepted when another process was foreground");
+            require(process_queries == 2, "intercepted function-key repeat re-queried foreground process");
+        }
+        manager.stop();
         simulated_foreground = false;
         // A callback may request stop; a host subsequently joins and restarts.
         manager.addHotkey("stop", 'X', [&] { manager.stop(); });

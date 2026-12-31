@@ -1,14 +1,28 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace pubg {
+struct RecoilStringHash {
+    using is_transparent = void;
+    [[nodiscard]] std::size_t operator()(std::string_view value) const noexcept {
+        return std::hash<std::string_view>{}(value);
+    }
+    [[nodiscard]] std::size_t operator()(const std::string& value) const noexcept {
+        return std::hash<std::string_view>{}(value);
+    }
+    [[nodiscard]] std::size_t operator()(const char* value) const noexcept {
+        return std::hash<std::string_view>{}(value);
+    }
+};
 using RecoilCurve = std::vector<double>;
-using RecoilCurveMap = std::unordered_map<std::string, RecoilCurve>;
+using RecoilCurveMap = std::unordered_map<std::string, RecoilCurve, RecoilStringHash, std::equal_to<>>;
 struct WeaponRecoil {
     std::string type = "ar";
     bool auto_fire = false;
@@ -31,13 +45,22 @@ struct SniperBreathSettings {
 struct RecoilSettings {
     int fire_key = 0, hip_aim_key = 0;
     double delay = 0.02, curve_step = 0.4;
-    std::unordered_map<std::string, WeaponRecoil> weapons;
-    std::unordered_map<std::string, std::unordered_map<std::string, double>> stances;
+    std::unordered_map<std::string, WeaponRecoil, RecoilStringHash, std::equal_to<>> weapons;
+    std::unordered_map<
+        std::string,
+        std::unordered_map<std::string, double, RecoilStringHash, std::equal_to<>>,
+        RecoilStringHash,
+        std::equal_to<>> stances;
     RecoilCurveMap scopes, grips, muzzles, stocks;
     SniperBreathSettings breath;
 };
-inline std::string canonicalRecoilAttachment(const std::string& key) {
-    return key == "angled" || key == "angle" || key == "斜向握把" || key == "斜握" || key == "直角握把" ? "tilted" : key;
+[[nodiscard]] constexpr std::string_view canonicalRecoilAttachmentView(std::string_view key) noexcept {
+    return key == "angled" || key == "angle" || key == "斜向握把" || key == "斜握" || key == "直角握把"
+        ? std::string_view{"tilted"}
+        : key;
+}
+inline std::string canonicalRecoilAttachment(std::string_view key) {
+    return std::string(canonicalRecoilAttachmentView(key));
 }
 inline double sampleRecoilCurve(const RecoilCurve& curve, double elapsed, double step) noexcept {
     if (curve.empty() || !std::isfinite(elapsed) || !std::isfinite(step)) return 0.0;
@@ -46,7 +69,7 @@ inline double sampleRecoilCurve(const RecoilCurve& curve, double elapsed, double
     const auto left = static_cast<std::size_t>(position);
     return curve[left] + (curve[left + 1] - curve[left]) * (position - static_cast<double>(left));
 }
-inline double recoilMultiplier(const RecoilCurveMap& curves, const std::string& key, double elapsed, double step) noexcept {
+inline double recoilMultiplier(const RecoilCurveMap& curves, std::string_view key, double elapsed, double step) noexcept {
     const auto found = curves.find(key);
     return found == curves.end() ? 1.0 : sampleRecoilCurve(found->second, elapsed, step);
 }

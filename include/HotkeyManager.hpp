@@ -111,6 +111,7 @@ private:
     // 在当前已知按键状态下判断组合是否成立。
     // 前台窗口是否属于“放行进程”或本程序自身（此时 F 键不吞）。按 hwnd 缓存结果。
     bool foregroundMatches(bool allow_self);
+    bool checkForegroundPidLocked(std::unique_lock<std::mutex>& lock, HWND foreground, DWORD pid);
 #endif
 
     std::vector<Hotkey> hotkeys_;

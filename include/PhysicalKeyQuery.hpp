@@ -15,10 +15,12 @@ public:
         set(std::move(query));
     }
     void set(Function query) {
-        query_.store(query ? std::make_shared<const Function>(std::move(query)) : nullptr);
+        query_.store(
+            query ? std::make_shared<const Function>(std::move(query)) : nullptr,
+            std::memory_order_release);
     }
     [[nodiscard]] std::optional<bool> state(int key) const {
-        const auto query = query_.load();
+        const auto query = query_.load(std::memory_order_acquire);
         return query ? std::optional<bool>((*query)(key)) : std::nullopt;
     }
     [[nodiscard]] bool down(int key) const {
