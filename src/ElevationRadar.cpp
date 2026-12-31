@@ -32,7 +32,9 @@ void ElevationRadar::setEnabled(bool enabled) {
 }
 
 void ElevationRadar::setDisplay(bool display) {
-    display_ = display;
+    if (display_.exchange(display) == display) {
+        return;
+    }
     if (!display) {
         overlay_.clear();
     }
@@ -66,6 +68,7 @@ void ElevationRadar::run() {
     std::unique_ptr<IFrameCapture> capture;
     std::shared_ptr<const RegionLayout> last_layout;
     std::vector<MarkerColor> colors;
+    std::vector<cv::Scalar> color_bgrs;
     std::uint64_t last_colors_revision = 0;
     cv::Mat hsv;
     cv::Mat mask;
@@ -86,31 +89,42 @@ void ElevationRadar::run() {
         if (bgr.empty()) throw std::runtime_error("Elevation capture unavailable");
         cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
 
-        ElevationMap next;
-        std::vector<OverlayCommand> cmds;
         std::uint64_t colors_revision = 0;
         {
             std::lock_guard lock(mutex_);
             colors_revision = colors_revision_;
             if (colors_revision != last_colors_revision || colors.empty()) {
                 colors = colors_;
+                color_bgrs.clear();
+                color_bgrs.reserve(colors.size());
+                for (const auto& col : colors) {
+                    color_bgrs.push_back(hexToBgr(col.hex));
+                }
                 last_colors_revision = colors_revision;
             }
         }
-        for (const auto& c : colors) {
+        const bool show_overlay = display_.load(std::memory_order_relaxed);
+        ElevationMap next;
+        next.reserve(colors.size());
+        std::vector<OverlayCommand> cmds;
+        if (show_overlay) {
+            cmds.reserve(colors.size() * 2);
+        }
+        for (std::size_t idx = 0; idx < colors.size(); ++idx) {
+            const auto& c = colors[idx];
             cv::inRange(hsv, c.lower_hsv, c.upper_hsv, mask);
             const auto match = matchMarkerInMask(mask);
             const double best_y = match.y;
             if (best_y >= 0.0) {
                 const double ratio = best_y / std::max(1, rect->height);
                 next[c.name] = ratio;
-                if (display_) {
+                if (show_overlay) {
                     constexpr double padding = 2.0;
                     const double x1 = rect->left - regions_.screenLeft() + match.left - padding;
                     const double y1 = rect->top - regions_.screenTop() + match.top - padding;
                     const double x2 = rect->left - regions_.screenLeft() + match.right + padding;
                     const double y2 = rect->top - regions_.screenTop() + match.bottom + padding;
-                    const auto color = hexToBgr(c.hex);
+                    const auto& color = color_bgrs[idx];
                     cmds.push_back({OverlayCommand::Type::Rect, x1, y1, x2, y2, 0, "", color, 0, 18, 70});
                     cmds.push_back({OverlayCommand::Type::Rect, x1, y1, x2, y2, 0, "", color, 2, 18, 220});
                 }
@@ -124,7 +138,7 @@ void ElevationRadar::run() {
             published_layout_ = layout;
             elevations_ = std::move(next);
         }
-        if (display_) {
+        if (show_overlay) {
             overlay_.setCommands(std::move(cmds));
         }
         overlay_.pumpMessages();

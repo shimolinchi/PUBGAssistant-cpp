@@ -48,7 +48,7 @@ private:
     void workerLoop();
 
     // 截取大地图并匹配各颜色标点。
-    void processSingleFrame(int player_x, int player_y, std::uint64_t epoch);
+    void processSingleFrame(IFrameCapture& capture, int player_x, int player_y, std::uint64_t epoch);
 
     // 在 HUD 上显示等待点击、计算中或结果卡片。
     void renderHud(const std::string& prompt = {}, std::uint64_t expected_epoch = 0);
@@ -61,6 +61,10 @@ private:
     Config& config_;
     RegionManager& regions_;
     std::vector<MarkerColor> colors_;
+    cv::Scalar blue_bgr_{194, 123, 1};
+    bool panel_scale_cached_ = false;
+    std::uint64_t cached_config_revision_ = 0;
+    double cached_panel_scale_ = 1.0;
     MarkerMatcher matcher_;
     mutable std::mutex mutex_;
     std::condition_variable cv_;

@@ -1,5 +1,7 @@
 #include "MinimapRadar.hpp"
 #include "MapGeometry.hpp"
+#include <array>
+#include <charconv>
 #include <stdexcept>
 
 namespace pubg {
@@ -40,7 +42,9 @@ void MinimapRadar::setEnabled(bool enabled) {
 }
 
 void MinimapRadar::setDisplay(bool display) {
-    display_ = display;
+    if (display_.exchange(display) == display) {
+        return;
+    }
     if (!display) {
         overlay_.clear();
     }
@@ -97,9 +101,19 @@ void MinimapRadar::draw(const std::vector<TargetPoint>& points, const Rect& phys
         auto color = hexToBgr(p.hex);
         const double ax = rect.left + p.x;
         const double ay = rect.top + p.y;
+        std::array<char, 24> dist_buf{};
+        const int rounded_m = static_cast<int>(std::lround(p.distance_m));
+        auto [end, ec] = std::to_chars(dist_buf.data(), dist_buf.data() + dist_buf.size() - 1, rounded_m);
+        std::string dist_label;
+        if (ec == std::errc{}) {
+            *end++ = 'm';
+            dist_label.assign(dist_buf.data(), static_cast<std::size_t>(end - dist_buf.data()));
+        } else {
+            dist_label = "0m";
+        }
         cmds.push_back({OverlayCommand::Type::Circle, ax, ay, 0, 0, 3, "", color, 2});
         cmds.push_back({OverlayCommand::Type::Rect, ax - 10, ay - 20, ax + 10, ay, 0, "", color, 2});
-        cmds.push_back({OverlayCommand::Type::Text, ax - 18, ay + 8, 0, 0, 0, std::to_string(static_cast<int>(std::round(p.distance_m))) + "m", color, 1, 16});
+        cmds.push_back({OverlayCommand::Type::Text, ax - 18, ay + 8, 0, 0, 0, std::move(dist_label), color, 1, 16});
     }
     overlay_.setCommands(std::move(cmds));
 }
@@ -142,6 +156,7 @@ void MinimapRadar::run() {
         std::vector<TargetPoint> found;
         found.reserve(colors.size());
         DistanceMap distances;
+        distances.reserve(colors.size());
         const double now = nowSeconds();
         const std::uint64_t config_rev = config_.revision();
         if (config_rev != cached_config_rev) {
