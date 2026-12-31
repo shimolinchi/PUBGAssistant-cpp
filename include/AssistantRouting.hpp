@@ -7,9 +7,15 @@
 #include <unordered_map>
 
 namespace pubg {
-using AssistantFlags = std::unordered_map<std::string, bool>;
+struct AssistantFlagHash {
+    using is_transparent = void;
+    [[nodiscard]] std::size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+};
+using AssistantFlags = std::unordered_map<std::string, bool, AssistantFlagHash, std::equal_to<>>;
 inline bool assistantEnabled(const AssistantFlags& flags, std::string_view name) {
-    const auto found = flags.find(std::string(name));
+    const auto found = flags.find(name);
     return found != flags.end() && found->second;
 }
 inline bool assistantAllowsWeapon(const AssistantFlags& flags, std::string_view weapon, bool mortar_mounted) {

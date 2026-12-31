@@ -70,6 +70,7 @@ void RecoilControl::loadConfig() {
     const int previous_fire_key = settings_.fire_key;
     settings_ = std::move(next);
     breath_.configure(settings_.breath);
+    refreshResolvedMultipliersLocked();
 #if PUBG_ENABLE_INPUT_CONTROL
     if (previous_fire_key && previous_fire_key != settings_.fire_key) releaseFireKey(previous_fire_key);
 #else
@@ -237,7 +238,10 @@ void RecoilControl::updateObservation(const RecoilObservation& observation) {
             applyAttachmentsLocked({});
         }
         if (observation.attachments) applyAttachmentsLocked(*observation.attachments);
-        if (!observation.stance.empty()) stance_ = observation.stance;
+        if (!observation.stance.empty()) {
+            stance_ = observation.stance;
+            refreshResolvedMultipliersLocked();
+        }
         host_revision_ = observation.revision;
     }
     if (changed_weapon) {
@@ -260,6 +264,7 @@ void RecoilControl::applyCurrentWeaponConfigLocked(const std::string& weapon) {
         sg_peek_direction_ = 0;
         sg_peek_visible_ = false;
         breath_.stop();
+        refreshResolvedMultipliersLocked();
         return;
     }
     weapon_type_ = it->second.type;
@@ -274,6 +279,7 @@ void RecoilControl::applyCurrentWeaponConfigLocked(const std::string& weapon) {
     }
     auto_fire_ = it->second.auto_fire;
     recoil_curve_ = it->second.curve;
+    refreshResolvedMultipliersLocked();
 }
 
 void RecoilControl::updateAttachments(const WeaponSlotInfo& info) {
@@ -286,12 +292,31 @@ void RecoilControl::applyAttachmentsLocked(const WeaponSlotInfo& info) {
     grip_ = canonicalRecoilAttachment(info.grip);
     muzzle_ = canonicalRecoilAttachment(info.muzzle);
     stock_ = canonicalRecoilAttachment(info.stock);
+    refreshResolvedMultipliersLocked();
+}
+
+void RecoilControl::refreshResolvedMultipliersLocked() noexcept {
+    auto findCurve = [](const RecoilCurveMap& map, const std::string& key) noexcept -> const RecoilCurve* {
+        const auto it = map.find(key);
+        return it != map.end() ? &it->second : nullptr;
+    };
+    active_scope_curve_ = findCurve(settings_.scopes, scope_);
+    active_grip_curve_ = findCurve(settings_.grips, grip_);
+    active_muzzle_curve_ = findCurve(settings_.muzzles, muzzle_);
+    active_stock_curve_ = findCurve(settings_.stocks, stock_);
+    active_stance_mult_ = 1.0;
+    if (const auto wt = settings_.stances.find(weapon_type_); wt != settings_.stances.end()) {
+        if (const auto st = wt->second.find(stance_); st != wt->second.end()) {
+            active_stance_mult_ = st->second;
+        }
+    }
 }
 
 void RecoilControl::updateStance(const std::string& stance) {
     std::lock_guard lock(mutex_);
     if (!stance.empty()) {
         stance_ = stance;
+        refreshResolvedMultipliersLocked();
     }
 }
 
@@ -300,19 +325,15 @@ double RecoilControl::calculateStrength(double elapsed) {
         return 0.0;
     }
     const bool hip_aiming = settings_.hip_aim_key != 0 && playerDown(settings_.hip_aim_key);
-    const double scope_mult = hip_aiming ? 1.0 : recoilMultiplier(settings_.scopes, scope_, elapsed, settings_.curve_step);
-    double stance_mult = 1.0;
-    if (auto wt = settings_.stances.find(weapon_type_); wt != settings_.stances.end()) {
-        if (auto st = wt->second.find(stance_); st != wt->second.end()) {
-            stance_mult = st->second;
-        }
-    }
-    return sampleRecoilCurve(recoil_curve_, elapsed, settings_.curve_step)
-        * scope_mult
-        * recoilMultiplier(settings_.grips, grip_, elapsed, settings_.curve_step)
-        * recoilMultiplier(settings_.muzzles, muzzle_, elapsed, settings_.curve_step)
-        * recoilMultiplier(settings_.stocks, stock_, elapsed, settings_.curve_step)
-        * stance_mult;
+    const double step = settings_.curve_step;
+    const double scope_mult = (hip_aiming || !active_scope_curve_)
+        ? 1.0
+        : sampleRecoilCurve(*active_scope_curve_, elapsed, step);
+    const double grip_mult = active_grip_curve_ ? sampleRecoilCurve(*active_grip_curve_, elapsed, step) : 1.0;
+    const double muzzle_mult = active_muzzle_curve_ ? sampleRecoilCurve(*active_muzzle_curve_, elapsed, step) : 1.0;
+    const double stock_mult = active_stock_curve_ ? sampleRecoilCurve(*active_stock_curve_, elapsed, step) : 1.0;
+    return sampleRecoilCurve(recoil_curve_, elapsed, step)
+        * scope_mult * grip_mult * muzzle_mult * stock_mult * active_stance_mult_;
 }
 
 bool RecoilControl::playerDown(int key) const {

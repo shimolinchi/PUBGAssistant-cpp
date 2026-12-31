@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AiAimCoordinator.hpp"
+#include "AssistantRouting.hpp"
 #include "Config.hpp"
 #include "GameMenuStateTracker.hpp"
 #include "InputService.hpp"
@@ -189,7 +190,7 @@ private:
     std::string current_marker_color_ = "Yellow";
     std::map<int, WeaponSlotInfo> equipment_;
     std::string current_stance_;
-    std::unordered_map<std::string, bool> assistant_enabled_;
+    AssistantFlags assistant_enabled_;
     WeaponHandoff weapon_handoff_;
     std::atomic<ui::MainWindow*> main_window_{nullptr};
     const std::thread::id owner_thread_id_{std::this_thread::get_id()};

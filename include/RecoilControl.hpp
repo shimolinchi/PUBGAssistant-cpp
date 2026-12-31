@@ -41,6 +41,7 @@ private:
     void loadConfig();
     void applyCurrentWeaponConfigLocked(const std::string& weapon);
     void applyAttachmentsLocked(const WeaponSlotInfo& info);
+    void refreshResolvedMultipliersLocked() noexcept;
     double calculateStrength(double elapsed);
     void workerLoop();
     void applySrBreathControl(IFrameCapture& capture);
@@ -66,6 +67,11 @@ private:
     RecoilCurve recoil_curve_;
     bool auto_fire_ = false;
     std::string scope_ = "hip", grip_, muzzle_, stock_, stance_ = "stand";
+    const RecoilCurve* active_scope_curve_ = nullptr;
+    const RecoilCurve* active_grip_curve_ = nullptr;
+    const RecoilCurve* active_muzzle_curve_ = nullptr;
+    const RecoilCurve* active_stock_curve_ = nullptr;
+    double active_stance_mult_ = 1.0;
     bool firing_ = false;
     double fire_start_ = 0;
     int sg_peek_direction_ = 0;

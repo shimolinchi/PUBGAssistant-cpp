@@ -21,6 +21,9 @@ public:
 
     template <typename Publisher>
     bool publishIfLatest(Revision revision, Publisher&& publisher) {
+        if (revision != requested_revision_.load(std::memory_order_acquire)) {
+            return false;
+        }
         std::lock_guard lock(publish_mutex_);
         if (revision != requested_revision_.load(std::memory_order_acquire)) {
             return false;

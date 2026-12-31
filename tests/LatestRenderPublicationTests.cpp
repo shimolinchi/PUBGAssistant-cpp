@@ -95,12 +95,46 @@ void testNewRevisionWinsWhenIssuedDuringPublication() {
             "an in-flight old publication remained visible after a newer revision");
 }
 
+void testSupersededPublisherDoesNotBlockOnActivePublication() {
+    pubg::LatestRenderPublication publication;
+    const auto active_rev = publication.issue();
+    std::promise<void> active_entered;
+    std::promise<void> release_active;
+    auto release_future = release_active.get_future().share();
+
+    auto active_worker = std::async(std::launch::async, [&] {
+        return publication.publishIfLatest(active_rev, [&] {
+            active_entered.set_value();
+            release_future.wait();
+        });
+    });
+    PromiseSignal release_on_exit(release_active);
+    require(active_entered.get_future().wait_for(2s) == std::future_status::ready,
+            "active publisher did not enter publication section");
+
+    const auto superseded_rev = publication.issue();
+    const auto newest_rev = publication.issue();
+    (void)newest_rev;
+
+    auto superseded_worker = std::async(std::launch::async, [&] {
+        return publication.publishIfLatest(superseded_rev, [] {});
+    });
+    require(superseded_worker.wait_for(100ms) == std::future_status::ready &&
+                !superseded_worker.get(),
+            "superseded publisher blocked behind an unrelated active publication");
+
+    release_on_exit.signal();
+    require(active_worker.wait_for(2s) == std::future_status::ready && active_worker.get(),
+            "active publisher did not complete cleanly");
+}
+
 } // namespace
 
 int main() {
     try {
         testOlderSnapshotCannotOverwriteLatestPublication();
         testNewRevisionWinsWhenIssuedDuringPublication();
+        testSupersededPublisherDoesNotBlockOnActivePublication();
         std::cout << "Latest render publication tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
