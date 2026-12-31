@@ -215,7 +215,11 @@ void ScaleCalibrationWindow::showEvent(QShowEvent* event) {
     closing_ = false;
     QWidget::showEvent(event);
     startRefresh();
-    loadTemplatePreview();
+    if (template_image_.empty() || template_outline_.isNull()) {
+        loadTemplatePreview();
+    } else if (template_preview_ && template_preview_->pixmap().isNull()) {
+        setPreviewPixmap(template_preview_, template_outline_, QStringLiteral("请选择模板"));
+    }
     updatePreview();
 }
 
@@ -517,19 +521,19 @@ void ScaleCalibrationWindow::updatePreview() {
     const std::string key = currentRegionKey();
     const int width = std::clamp(width_edit_->text().toInt(), 1, 2000);
     const int height = std::clamp(height_edit_->text().toInt(), 1, 2000);
-    cv::Mat resized;
+    resized_scratch_.release();
     std::optional<double> score;
     try {
         if (const auto box = regions_.getRealRegion(key)) {
             if (!capture_) capture_ = std::make_unique<ScreenCapture>();
             const auto image = capture_->grabBgr(*box);
             if (!image.empty()) {
-                cv::resize(image, resized, {width, height}, 0, 0, cv::INTER_AREA);
-                score = calibrator_->score(resized, template_image_, key);
+                cv::resize(image, resized_scratch_, {width, height}, 0, 0, cv::INTER_AREA);
+                score = calibrator_->score(resized_scratch_, template_image_, key);
             }
         }
-    } catch (const std::exception&) { resized = {}; }
-    setPreviewPixmap(capture_preview_, matToPixmap(previewForRegion(resized, key)), QStringLiteral("无法截取当前区域"));
+    } catch (const std::exception&) { resized_scratch_.release(); }
+    setPreviewPixmap(capture_preview_, matToPixmap(previewForRegion(resized_scratch_, key)), QStringLiteral("无法截取当前区域"));
     if (score) {
         result_label_->setText(QStringLiteral("当前尺寸：%1 x %2，当前模板匹配分数：%3")
             .arg(width).arg(height).arg(*score, 0, 'f', 3));

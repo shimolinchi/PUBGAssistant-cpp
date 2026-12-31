@@ -103,6 +103,12 @@ void testEquivalentHotkeysIgnoreStoredFormatting() {
             "F4 formatting differences were treated as different hotkeys");
     require(pubg::equivalentHotkey(" <CTRL> + <F4> ", "ctrl+f4"),
             "modifier formatting differences were treated as different hotkeys");
+    require(pubg::equivalentHotkey("<PageUp>", "pageup"),
+            "PageUp formatting differences were treated as different hotkeys");
+    require(pubg::equivalentHotkey("<Delete>", "delete"),
+            "Delete formatting differences were treated as different hotkeys");
+    require(pubg::equivalentHotkey("MOUSE_RIGHT", "mouse_right"),
+            "mouse_right case differences were treated as different hotkeys");
     require(!pubg::equivalentHotkey("<f4>", "<f5>"),
             "different function keys were treated as equivalent");
 }

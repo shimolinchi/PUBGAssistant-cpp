@@ -70,6 +70,7 @@ private:
     std::filesystem::path current_template_path_;
     QPixmap template_outline_;
     cv::Mat template_image_;
+    cv::Mat resized_scratch_;
     int base_width_ = 100;
     int base_height_ = 50;
     bool updating_preview_ = false;

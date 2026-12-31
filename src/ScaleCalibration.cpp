@@ -65,7 +65,7 @@ private:
 }
 std::optional<double> matchRegionTemplate(const cv::Mat& roi,const cv::Mat& reference,const std::string& region) {
     if(!supportedImage(roi) || !supportedImage(reference)) return std::nullopt;
-    cv::Mat result_scratch, gray_scratch, edges_scratch;
+    thread_local cv::Mat result_scratch, gray_scratch, edges_scratch;
     return PreparedTemplate(reference,region).score(roi, result_scratch, gray_scratch, edges_scratch);
 }
 std::optional<double> TemplateScaleCalibrator::score(const cv::Mat& roi,const cv::Mat& reference,const std::string& region) const {
@@ -90,8 +90,8 @@ std::optional<ScaleCalibrationResult> TemplateScaleCalibrator::calibrate(const S
         -std::numeric_limits<double>::infinity()};
     std::unordered_set<std::uint32_t> evaluated;
     evaluated.reserve(2048);
-    cv::Mat resized;
-    cv::Mat result_scratch, gray_scratch, edges_scratch;
+    thread_local cv::Mat resized;
+    thread_local cv::Mat result_scratch, gray_scratch, edges_scratch;
     auto consider=[&](int w,int h) {
         if(w<=0 || h<=0 || w>2000 || h>2000) return;
         const std::uint32_t key = (static_cast<std::uint32_t>(w) << 16U) | static_cast<std::uint32_t>(h);

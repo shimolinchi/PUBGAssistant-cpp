@@ -12,8 +12,27 @@
 namespace pubg::ai_aim {
 namespace {
 
+constexpr float kPi = 3.14159265358979323846F;
+
 float clampAxis(float value, float maximum) noexcept {
     return std::clamp(value, -maximum, maximum);
+}
+
+float fovConvertAxisPrecomputed(
+    float pixel_error,
+    float tan_half_fov,
+    int game_pixels,
+    int axis_resolution,
+    float angle_span_radians) noexcept {
+    if (axis_resolution <= 0 || game_pixels <= 0 || angle_span_radians <= 0.0F) {
+        return 0.0F;
+    }
+    const float focal = (static_cast<float>(axis_resolution) * 0.5F) / tan_half_fov;
+    if (!std::isfinite(focal) || focal == 0.0F) {
+        return 0.0F;
+    }
+    const float angle = std::atan(pixel_error / focal);
+    return angle * static_cast<float>(game_pixels) / angle_span_radians;
 }
 
 float squaredLength(Vec2 value) noexcept {
@@ -41,11 +60,16 @@ class AimEngine::Impl {
 public:
     explicit Impl(AimConfig config) : config_(std::move(config)) {
         config_.sanitize();
+        recomputeConfigConstants();
     }
 
     void updateConfig(AimConfig config) {
         config.sanitize();
         config_ = std::move(config);
+        recomputeConfigConstants();
+        weapon_cache_valid_ = false;
+        scope_cache_valid_ = false;
+        pid_gain_cache_valid_ = false;
         reset();
     }
 
@@ -136,7 +160,7 @@ public:
                 config_.fire_offset.class_offset,
                 target.class_id,
                 config_.fire_offset.default_offset);
-            offset *= scopeFireScale(scope, config_.fire_offset);
+            offset *= cached_scope_fire_scale_;
             if (config_.fire_offset.distance_scale_enabled) {
                 offset *= fireDistanceScale(target.box.height(), config_.fire_offset);
             }
@@ -158,11 +182,9 @@ public:
             static_cast<float>(frame.screen_center_y),
         };
 
-        const float global_scale = config_.controller.global_scale_enabled
-            ? config_.controller.global_scale
-            : 1.0F;
-        const float sqrt_scale = std::sqrt(global_scale);
-        const float inverse_sqrt_scale = 1.0F / sqrt_scale;
+        const float global_scale = global_scale_;
+        const float sqrt_scale = sqrt_scale_;
+        const float inverse_sqrt_scale = inverse_sqrt_scale_;
         const float relative_height = target.box.height() /
             static_cast<float>(std::max(frame.roi_height, 1));
         const float small = std::clamp((0.28F - relative_height) / 0.22F, 0.0F, 1.0F);
@@ -190,35 +212,29 @@ public:
                      aim_offset + lead - screen_center;
         decision.snapshot.raw_error = error;
 
-        const float effective_range = config_.targeting.effective_range * global_scale * 0.5F;
-        if (std::abs(error.x) > effective_range || std::abs(error.y) > effective_range) {
+        if (std::abs(error.x) > effective_range_ || std::abs(error.y) > effective_range_) {
             updateTrackingReference(target, absolute_center);
             fillSnapshot(decision.snapshot, target, absolute_aim, lead, false);
             return decision;
         }
 
         if (config_.controller.fov_enabled) {
-            error.x = fovConvertAxis(
+            error.x = fovConvertAxisPrecomputed(
                 error.x,
-                std::min(config_.controller.horizontal_fov * global_scale, 179.0F),
+                horz_tan_half_fov_,
                 config_.controller.game_x_pixels,
                 frame.screen_width,
-                360.0F);
-            error.y = fovConvertAxis(
+                360.0F * kPi / 180.0F);
+            error.y = fovConvertAxisPrecomputed(
                 error.y,
-                std::min(config_.controller.vertical_fov * global_scale, 179.0F),
+                vert_tan_half_fov_,
                 config_.controller.game_y_pixels,
                 frame.screen_height,
-                180.0F);
+                180.0F * kPi / 180.0F);
         }
 
         if (config_.controller.pid_enabled) {
-            const float pid_gain_scale = controllerPidGainScale(
-                scope,
-                combat.scope_zoom,
-                config_.controller,
-                config_.compatibility,
-                global_scale);
+            const float pid_gain_scale = resolveCachedPidGainScale(scope, combat.scope_zoom);
             error.x = legacyPidStep(
                 pid_x_, error.x,
                 config_.controller.p_x * pid_gain_scale,
@@ -237,13 +253,11 @@ public:
             error *= global_scale;
         }
 
-        const float max_pixels = std::max(config_.controller.max_pixels * global_scale, 1.0F);
-        error.x = clampAxis(error.x, max_pixels);
-        error.y = clampAxis(error.y, max_pixels);
+        error.x = clampAxis(error.x, max_pixels_);
+        error.y = clampAxis(error.y, max_pixels_);
 
         if (config_.controller.debounce_enabled) {
-            const float debounce = config_.controller.debounce_pixels * inverse_sqrt_scale;
-            if (std::abs(error.x) < debounce && std::abs(error.y) < debounce) {
+            if (std::abs(error.x) < debounce_pixels_ && std::abs(error.y) < debounce_pixels_) {
                 updateTrackingReference(target, absolute_center);
                 fillSnapshot(decision.snapshot, target, absolute_aim, lead, true);
                 return decision;
@@ -303,6 +317,10 @@ private:
         float sqrt_scale,
         float inverse_sqrt_scale,
         Vec2& lead) {
+        (void)weapon;
+        (void)scope;
+        (void)global_scale;
+        (void)sqrt_scale;
         Vec2 raw_delta{};
         if (have_previous_aim_) {
             raw_delta = absolute_aim - previous_absolute_aim_;
@@ -310,8 +328,7 @@ private:
                 previous_timestamp_ != Clock::time_point{} && frame.timestamp > previous_timestamp_) {
                 const float elapsed = std::chrono::duration<float>(
                     frame.timestamp - previous_timestamp_).count();
-                const float nominal = 1.0F / static_cast<float>(std::max(config_.target_fps, 1));
-                const float normalization = std::clamp(nominal / std::max(elapsed, 0.0001F), 0.25F, 4.0F);
+                const float normalization = std::clamp(nominal_dt_ / std::max(elapsed, 0.0001F), 0.25F, 4.0F);
                 raw_delta *= normalization;
             }
         }
@@ -370,8 +387,8 @@ private:
         predict_factor = std::clamp(
             predict_factor * inverse_sqrt_scale, 0.0F, predict_factor_limit);
         float scale = predict_factor;
-        scale *= resolveWeaponLeadScale(weapon, config_.prediction);
-        scale *= scopePredictionZoom(scope);
+        scale *= cached_weapon_lead_scale_;
+        scale *= cached_scope_pred_zoom_;
 
         const float target_size_scale = std::clamp(
             config_.prediction.small_target_base_height /
@@ -387,7 +404,7 @@ private:
             scale *= config_.prediction.automatic_scale;
         }
         if (config_.prediction.manual_scale_enabled && activation.manual_lead) {
-            scale *= resolveManualWeaponScale(weapon, config_.prediction);
+            scale *= cached_manual_weapon_scale_;
         }
 
         Vec2 desired_lead{
@@ -397,15 +414,9 @@ private:
         desired_lead.x = clampAxis(desired_lead.x, config_.prediction.max_lead_pixels);
         desired_lead.y = clampAxis(desired_lead.y, config_.prediction.max_lead_pixels);
 
-        const float smoothing = std::clamp(
-            1.0F - (1.0F - config_.prediction.lead_smooth) * sqrt_scale,
-            0.0F,
-            0.95F);
-        Vec2 smoothed = desired_lead * (1.0F - smoothing) + previous_lead_ * smoothing;
-        const float max_step = std::clamp(
-            config_.prediction.lead_step * global_scale, 0.0F, 60.0F);
-        smoothed.x = previous_lead_.x + clampAxis(smoothed.x - previous_lead_.x, max_step);
-        smoothed.y = previous_lead_.y + clampAxis(smoothed.y - previous_lead_.y, max_step);
+        Vec2 smoothed = desired_lead * (1.0F - lead_smoothing_) + previous_lead_ * lead_smoothing_;
+        smoothed.x = previous_lead_.x + clampAxis(smoothed.x - previous_lead_.x, lead_max_step_);
+        smoothed.y = previous_lead_.y + clampAxis(smoothed.y - previous_lead_.y, lead_max_step_);
 
         previous_lead_ = smoothed;
         lead = smoothed;
@@ -447,6 +458,34 @@ private:
         snapshot.lead = lead;
     }
 
+    void recomputeConfigConstants() noexcept {
+        global_scale_ = config_.controller.global_scale_enabled
+            ? config_.controller.global_scale
+            : 1.0F;
+        sqrt_scale_ = std::sqrt(global_scale_);
+        inverse_sqrt_scale_ = 1.0F / sqrt_scale_;
+        effective_range_ = config_.targeting.effective_range * global_scale_ * 0.5F;
+        max_pixels_ = std::max(config_.controller.max_pixels * global_scale_, 1.0F);
+        debounce_pixels_ = config_.controller.debounce_pixels * inverse_sqrt_scale_;
+        lead_smoothing_ = std::clamp(
+            1.0F - (1.0F - config_.prediction.lead_smooth) * sqrt_scale_,
+            0.0F,
+            0.95F);
+        lead_max_step_ = std::clamp(
+            config_.prediction.lead_step * global_scale_, 0.0F, 60.0F);
+        nominal_dt_ = 1.0F / static_cast<float>(std::max(config_.target_fps, 1));
+        const float hfov = std::clamp(
+            std::min(config_.controller.horizontal_fov * global_scale_, 179.0F),
+            1.0F,
+            179.0F);
+        const float vfov = std::clamp(
+            std::min(config_.controller.vertical_fov * global_scale_, 179.0F),
+            1.0F,
+            179.0F);
+        horz_tan_half_fov_ = std::tan(hfov * kPi / 360.0F);
+        vert_tan_half_fov_ = std::tan(vfov * kPi / 360.0F);
+    }
+
     std::string_view resolveCachedWeapon(std::string_view raw) {
         if (!weapon_cache_valid_ || raw != cached_raw_weapon_) {
             cached_raw_weapon_.assign(raw.data(), raw.size());
@@ -454,6 +493,8 @@ private:
             cached_is_dmr_ = isDmrWeapon(cached_weapon_);
             cached_is_smg_ = isSmgWeapon(cached_weapon_);
             cached_is_auto_ = isAutomaticWeapon(cached_weapon_);
+            cached_weapon_lead_scale_ = resolveWeaponLeadScale(cached_weapon_, config_.prediction);
+            cached_manual_weapon_scale_ = resolveManualWeaponScale(cached_weapon_, config_.prediction);
             weapon_cache_valid_ = true;
         }
         return cached_weapon_;
@@ -463,14 +504,44 @@ private:
         if (!scope_cache_valid_ || raw != cached_raw_scope_) {
             cached_raw_scope_.assign(raw.data(), raw.size());
             cached_scope_ = canonicalScopeName(raw);
+            cached_scope_pred_zoom_ = scopePredictionZoom(cached_scope_);
+            cached_scope_fire_scale_ = scopeFireScale(cached_scope_, config_.fire_offset);
             scope_cache_valid_ = true;
+            pid_gain_cache_valid_ = false;
         }
         return cached_scope_;
     }
 
+    float resolveCachedPidGainScale(std::string_view scope, float scope_zoom) noexcept {
+        const float normalized_zoom = std::isfinite(scope_zoom) ? scope_zoom : 1.0F;
+        if (!pid_gain_cache_valid_ || normalized_zoom != cached_pid_scope_zoom_) {
+            cached_pid_scope_zoom_ = normalized_zoom;
+            cached_pid_gain_scale_ = controllerPidGainScale(
+                scope,
+                normalized_zoom,
+                config_.controller,
+                config_.compatibility,
+                global_scale_);
+            pid_gain_cache_valid_ = true;
+        }
+        return cached_pid_gain_scale_;
+    }
+
     AimConfig config_;
+    float global_scale_ = 1.0F;
+    float sqrt_scale_ = 1.0F;
+    float inverse_sqrt_scale_ = 1.0F;
+    float effective_range_ = 160.0F;
+    float max_pixels_ = 45.0F;
+    float debounce_pixels_ = 1.0F;
+    float lead_smoothing_ = 0.0F;
+    float lead_max_step_ = 10.0F;
+    float nominal_dt_ = 1.0F / 120.0F;
+    float horz_tan_half_fov_ = 1.0F;
+    float vert_tan_half_fov_ = 1.0F;
     bool weapon_cache_valid_ = false;
     bool scope_cache_valid_ = false;
+    bool pid_gain_cache_valid_ = false;
     std::string cached_raw_weapon_;
     std::string cached_weapon_;
     std::string cached_raw_scope_;
@@ -478,6 +549,12 @@ private:
     bool cached_is_dmr_ = false;
     bool cached_is_smg_ = false;
     bool cached_is_auto_ = false;
+    float cached_weapon_lead_scale_ = 1.0F;
+    float cached_manual_weapon_scale_ = 1.0F;
+    float cached_scope_pred_zoom_ = 1.0F;
+    float cached_scope_fire_scale_ = 1.0F;
+    float cached_pid_scope_zoom_ = 1.0F;
+    float cached_pid_gain_scale_ = 1.0F;
     TrackingReference previous_{};
     int lost_frames_ = 0;
     int track_age_ = 0;

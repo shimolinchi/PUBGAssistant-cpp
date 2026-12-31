@@ -54,9 +54,28 @@ int main() {
         InputController::moveMouseRelative(-4, 8);
         require(sent.back().type == INPUT_MOUSE && sent.back().mi.dwFlags == MOUSEEVENTF_MOVE &&
                 sent.back().mi.dx == -4 && sent.back().mi.dy == 8, "relative motion changed");
+        InputController::keyDown(VK_INSERT);
+        require(sent.back().type == INPUT_KEYBOARD && sent.back().ki.wVk == VK_INSERT &&
+                (sent.back().ki.dwFlags & KEYEVENTF_EXTENDEDKEY), "INSERT did not include extended-key flag");
+        InputController::keyDown(VK_DELETE);
+        require(sent.back().ki.wVk == VK_DELETE && (sent.back().ki.dwFlags & KEYEVENTF_EXTENDEDKEY),
+                "DELETE did not include extended-key flag");
+        InputController::keyDown(VK_PRIOR);
+        require(sent.back().ki.wVk == VK_PRIOR && (sent.back().ki.dwFlags & KEYEVENTF_EXTENDEDKEY),
+                "PAGEUP did not include extended-key flag");
+        InputController::keyDown(VK_NEXT);
+        require(sent.back().ki.wVk == VK_NEXT && (sent.back().ki.dwFlags & KEYEVENTF_EXTENDEDKEY),
+                "PAGEDOWN did not include extended-key flag");
         require(InputController::parseVirtualKey("  <F8> ") == VK_F8 &&
                 InputController::parseVirtualKey("Escape") == VK_ESCAPE &&
+                InputController::parseVirtualKey("<backspace>") == VK_BACK &&
+                InputController::parseVirtualKey("<insert>") == VK_INSERT &&
+                InputController::parseVirtualKey("<delete>") == VK_DELETE &&
+                InputController::parseVirtualKey("<pageup>") == VK_PRIOR &&
+                InputController::parseVirtualKey("<pagedown>") == VK_NEXT &&
+                InputController::parseVirtualKey("<home>") == VK_HOME &&
                 InputController::parseVirtualKey("mouse_x1") == VK_XBUTTON1 &&
+                InputController::parseVirtualKey("mouse_x2") == VK_XBUTTON2 &&
                 InputController::parseVirtualKey("<ctrl>") == VK_CONTROL &&
                 InputController::parseVirtualKey("nonsense") == 0, "key parsing/aliases changed");
 #ifndef PUBG_LEGACY_INPUT

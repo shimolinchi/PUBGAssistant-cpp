@@ -1463,7 +1463,8 @@ void App::handleMortarInteractKey(bool pressed) {
             return;
         }
         display_enabled = display_enabled_;
-        mortar_allowed = assistant_enabled_["mortar"];
+        const auto it = assistant_enabled_.find("mortar");
+        mortar_allowed = it != assistant_enabled_.end() && it->second;
         mounted = mortar_mounted_;
     }
     if (!display_enabled || !mortar_allowed) {
@@ -1513,7 +1514,8 @@ void App::startMortarMountConfirmation() {
                 {
                     std::lock_guard lock(state_mutex_);
                     display_enabled = display_enabled_;
-                    mortar_allowed = assistant_enabled_["mortar"];
+                    const auto it = assistant_enabled_.find("mortar");
+                    mortar_allowed = it != assistant_enabled_.end() && it->second;
                 }
                 if (!display_enabled || !mortar_allowed || !mortar_mount_detector_) {
                     break;
@@ -1541,7 +1543,8 @@ void App::startMortarMountConfirmation() {
                 {
                     std::lock_guard lock(state_mutex_);
                     display_enabled = display_enabled_;
-                    mortar_allowed = assistant_enabled_["mortar"];
+                    const auto it = assistant_enabled_.find("mortar");
+                    mortar_allowed = it != assistant_enabled_.end() && it->second;
                     menu_suppressed = game_menu_state_.active() ||
                                       nowSeconds() < game_menu_input_suppress_until_;
                     hold_after_esc = hold_mortar_until_reacquired_;

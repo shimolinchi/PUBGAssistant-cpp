@@ -39,10 +39,12 @@
 #include <QMenu>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -124,6 +126,38 @@ protected:
 private:
     std::function<void()> callback_;
 };
+
+class MouseHotkeyCaptureFilter final : public QObject {
+public:
+    MouseHotkeyCaptureFilter(std::function<bool(const QString&)> callback, QObject* parent)
+        : QObject(parent), callback_(std::move(callback)) {}
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() == QEvent::MouseButtonPress && callback_) {
+            const auto* mouse = static_cast<const QMouseEvent*>(event);
+            QString key;
+            switch (mouse->button()) {
+            case Qt::RightButton: key = QStringLiteral("mouse_right"); break;
+            case Qt::MiddleButton: key = QStringLiteral("mouse_middle"); break;
+            case Qt::BackButton: key = QStringLiteral("mouse_x1"); break;
+            case Qt::ForwardButton: key = QStringLiteral("mouse_x2"); break;
+            default: break;
+            }
+            if (!key.isEmpty() && callback_(key)) {
+                return true;
+            }
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    std::function<bool(const QString&)> callback_;
+};
+
+[[nodiscard]] constexpr bool isSharedHoldHotkeyAction(std::string_view action) noexcept {
+    return action == "ai_aim_hold" || action == "mortar_auto_aim" || action == "hip_aim_key";
+}
 
 class RoundedPreviewWidget final : public QWidget {
 public:
@@ -207,7 +241,8 @@ private:
 };
 
 QIcon appIconFromPath(const std::filesystem::path& icon_path) {
-    if (!std::filesystem::exists(icon_path)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(icon_path, ec) || ec) {
         return {};
     }
     return QIcon(QString::fromStdWString(icon_path.wstring()));
@@ -810,12 +845,38 @@ void MainWindow::buildLaunchTab(QWidget* tab) {
     btn_display_ = addCoreButton(QStringLiteral("开启测距辅助"), [this] { toggleDisplay(); });
     btn_recoil_ = addCoreButton(QStringLiteral("开启辅助压枪"), [this] { toggleRecoil(); });
     btn_ai_aim_ = addCoreButton(QStringLiteral("开启AI瞄准"), [this] { toggleAiAim(); });
-    const auto switch_state = config_.read([](const Json& data) {
-        return data.value("ui_state", Json::object()).value("switches", Json::object());
+    struct InitialLaunchState {
+        bool weapon_detection = true;
+        bool display = false;
+        bool recoil = false;
+        std::array<bool, 10> assistants{true, true, true, true, true, true, true, true, true, true};
+    };
+    static constexpr std::array<const char*, 10> kAssistantKeys{
+        "mortar", "rocket", "throwables", "vss", "crossbow", "c4",
+        "auto_recoil", "dmr_tap", "sr_breath", "sg_peek",
+    };
+    const auto launch_state = config_.read([](const Json& data) {
+        InitialLaunchState s;
+        const auto ui_it = data.find("ui_state");
+        if (ui_it != data.end() && ui_it->is_object()) {
+            const auto sw_it = ui_it->find("switches");
+            if (sw_it != ui_it->end() && sw_it->is_object()) {
+                s.weapon_detection = sw_it->value("weapon_detection", true);
+                s.display = sw_it->value("display", false);
+                s.recoil = sw_it->value("recoil", false);
+            }
+            const auto as_it = ui_it->find("assistants");
+            if (as_it != ui_it->end() && as_it->is_object()) {
+                for (std::size_t i = 0; i < kAssistantKeys.size(); ++i) {
+                    s.assistants[i] = as_it->value(kAssistantKeys[i], true);
+                }
+            }
+        }
+        return s;
     });
-    setWeaponDetectionState(switch_state.value("weapon_detection", true));
-    setDisplayState(switch_state.value("display", false));
-    setRecoilState(switch_state.value("recoil", false));
+    setWeaponDetectionState(launch_state.weapon_detection);
+    setDisplayState(launch_state.display);
+    setRecoilState(launch_state.recoil);
     // AI 瞄准属于主动输入控制；每次启动都要求用户重新手动开启。
     setAiAimState(false);
 
@@ -856,14 +917,11 @@ void MainWindow::buildLaunchTab(QWidget* tab) {
         "mortar", "rocket", "throwables", "vss", "crossbow", "c4",
         "auto_recoil", "dmr_tap", "sr_breath", "sg_peek",
     };
-    const Json assistant_state = config_.read([](const Json& data) {
-        return data.value("ui_state", Json::object()).value("assistants", Json::object());
-    });
     for (int i = 0; i < names.size(); ++i) {
         auto* b = new RoundedButton(names[i], tab);
         b->configure(126, 28, 12, 13);
         b->setToggleMode(true);
-        b->setActive(assistant_state.value(keys[i].toStdString(), true));
+        b->setActive(launch_state.assistants[static_cast<std::size_t>(i)]);
         b->setGeometry(3 + (i % 2) * 130, 98 + (i / 2) * 34, 126, 28);
         assistant_buttons_[keys[i]] = b;
         connect(b, &QPushButton::clicked, this, [this, key = keys[i]] { toggleAssistant(key); });
@@ -1152,47 +1210,78 @@ void MainWindow::openRegionCalibrationWindow() {
     right_layout->addWidget(note);
     root->addWidget(right_panel, 1);
 
-    auto guideImagePath = [this](const QString& key) -> QString {
-        std::vector<std::filesystem::path> roots;
+    std::vector<std::filesystem::path> guide_roots;
+    {
         const auto config_root = config_.paths().root();
-        roots.push_back(config_root);
-        roots.push_back(std::filesystem::current_path());
-        roots.push_back(std::filesystem::absolute("."));
+        guide_roots.push_back(config_root);
+        std::error_code ec;
+        if (const auto cwd = std::filesystem::current_path(ec); !ec && !cwd.empty()) {
+            guide_roots.push_back(cwd);
+        }
+        ec.clear();
+        if (const auto dot = std::filesystem::absolute(".", ec); !ec && !dot.empty()) {
+            guide_roots.push_back(dot);
+        }
         for (auto probe = config_root; !probe.empty(); probe = probe.parent_path()) {
-            roots.push_back(probe);
+            guide_roots.push_back(probe);
             if (probe == probe.parent_path()) break;
         }
+    }
+    auto guideImagePath = [guide_roots = std::move(guide_roots)](const QString& key) -> QString {
         std::vector<std::string> guide_keys{key.toStdString()};
         if (key == QStringLiteral("largemap_1km_px")) {
             guide_keys.push_back("map_1km_pixels");
         }
-        for (const auto& root_path : roots) {
+        for (const auto& root_path : guide_roots) {
             for (const auto& guide_key : guide_keys) {
-                const std::vector<std::filesystem::path> dirs{
+                const std::filesystem::path dirs[2]{
                     root_path / "assets" / "calibrate_guide" / guide_key,
                     root_path / "assets" / "calibration_guide" / guide_key,
                 };
                 for (const auto& dir : dirs) {
-                    if (!std::filesystem::exists(dir) || !std::filesystem::is_directory(dir)) continue;
-                    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-                        if (!entry.is_regular_file()) continue;
-                        const auto& p = entry.path();
-                        if (hasExtensionIgnoreCase(p, L".png") || hasExtensionIgnoreCase(p, L".jpg") ||
-                            hasExtensionIgnoreCase(p, L".jpeg") || hasExtensionIgnoreCase(p, L".bmp")) {
-                            return QString::fromStdWString(p.wstring());
+                    std::error_code ec;
+                    if (!std::filesystem::exists(dir, ec) || ec || !std::filesystem::is_directory(dir, ec) || ec) {
+                        continue;
+                    }
+                    std::filesystem::directory_iterator it(dir, ec);
+                    const std::filesystem::directory_iterator end;
+                    while (!ec && it != end) {
+                        std::error_code entry_ec;
+                        if (it->is_regular_file(entry_ec) && !entry_ec) {
+                            const auto& p = it->path();
+                            if (hasExtensionIgnoreCase(p, L".png") || hasExtensionIgnoreCase(p, L".jpg") ||
+                                hasExtensionIgnoreCase(p, L".jpeg") || hasExtensionIgnoreCase(p, L".bmp")) {
+                                return QString::fromStdWString(p.wstring());
+                            }
                         }
+                        it.increment(ec);
                     }
                 }
             }
         }
         return {};
     };
-    auto showPreview = [this, preview, note, guideImagePath](const CalibrationItem& item) {
+    struct CachedGuidePreview {
+        QImage image;
+        QString fallback_text;
+    };
+    auto preview_cache = std::make_shared<QHash<QString, CachedGuidePreview>>();
+    auto showPreview = [preview, note, guideImagePath, preview_cache](const CalibrationItem& item) {
         note->setText(item.note);
+        if (const auto cached = preview_cache->constFind(item.key); cached != preview_cache->constEnd()) {
+            if (!cached->image.isNull()) {
+                preview->setText({});
+                preview->setPreviewImage(cached->image);
+            } else {
+                preview->setText(cached->fallback_text);
+            }
+            return;
+        }
         const QString image_path = guideImagePath(item.key);
         if (image_path.isEmpty()) {
-            preview->setPixmap({});
-            preview->setText(QStringLiteral("暂无预览图\n%1").arg(item.name));
+            const QString msg = QStringLiteral("暂无预览图\n%1").arg(item.name);
+            preview_cache->insert(item.key, CachedGuidePreview{{}, msg});
+            preview->setText(msg);
             return;
         }
         cv::Mat image_mat = loadPreviewImage(image_path);
@@ -1211,14 +1300,15 @@ void MainWindow::openRegionCalibrationWindow() {
             }
         }
         if (image.isNull()) {
-            preview->setPixmap({});
-            preview->setText(QStringLiteral("预览图读取失败\n%1\n%2").arg(item.name, image_path));
+            const QString msg = QStringLiteral("预览图读取失败\n%1\n%2").arg(item.name, image_path);
+            preview_cache->insert(item.key, CachedGuidePreview{{}, msg});
+            preview->setText(msg);
             return;
         }
-        const QPixmap pixmap = QPixmap::fromImage(image);
+        const QImage scaled = image.scaled(preview->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        preview_cache->insert(item.key, CachedGuidePreview{scaled, {}});
         preview->setText({});
-        const QPixmap scaled = pixmap.scaled(preview->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        preview->setPixmap(scaled);
+        preview->setPreviewImage(scaled);
     };
     const CalibrationItem default_item{QStringLiteral("默认预览"), "default", false, QStringLiteral("默认预览：移动到左侧按钮查看该区域校准建议。")};
     showPreview(default_item);
@@ -1696,6 +1786,13 @@ void MainWindow::openHotkeySettingsWindow() {
         window->installEventFilter(follower);
         auto* hide_filter = new HideCloseCallbackFilter([this] { cancelCaptureHotkey(true); }, window);
         window->installEventFilter(hide_filter);
+        auto* mouse_filter = new MouseHotkeyCaptureFilter([this](const QString& key) {
+            if (capturing_action_.isEmpty()) return false;
+            return captureHotkey(key, {});
+        }, window);
+        if (qApp) {
+            qApp->installEventFilter(mouse_filter);
+        }
         applyThemedPopupWindow(window, config_);
         hotkey_settings_window_ = window;
         connect(window, &QObject::destroyed, this, [this] {
@@ -1709,7 +1806,8 @@ void MainWindow::openHotkeySettingsWindow() {
 
 void MainWindow::openFullHelpWindow() {
     const auto pdf_path = config_.paths().readmePdfFile();
-    if (!std::filesystem::exists(pdf_path)) {
+    std::error_code pdf_ec;
+    if (!std::filesystem::exists(pdf_path, pdf_ec) || pdf_ec) {
         if (help_window_) {
             showWindowInsideScreen(help_window_);
             return;
@@ -1853,8 +1951,11 @@ bool MainWindow::captureHotkey(const QString& key, const QStringList& modifiers)
         const auto it = existing_hotkeys.find(key_name);
         return it == existing_hotkeys.end() ? fallback : it->second;
     };
+    const bool action_shares_hold = isSharedHoldHotkeyAction(action_std);
     const bool conflict = std::any_of(existing_hotkeys.begin(), existing_hotkeys.end(), [&](const auto& item) {
-        return item.first != action_std && pubg::equivalentHotkey(item.second, combo_std);
+        if (item.first == action_std) return false;
+        if (action_shares_hold && isSharedHoldHotkeyAction(item.first)) return false;
+        return pubg::equivalentHotkey(item.second, combo_std);
     });
     if (conflict ||
         (action_std == "fire_key" &&
@@ -2045,6 +2146,8 @@ QString MainWindow::formatHotkey(const std::string& value) const {
     if (lower == QStringLiteral("mouse_right") || lower == QStringLiteral("rbutton")) return QStringLiteral("鼠标右键");
     if (lower == QStringLiteral("mouse_left") || lower == QStringLiteral("lbutton")) return QStringLiteral("鼠标左键");
     if (lower == QStringLiteral("mouse_middle") || lower == QStringLiteral("mbutton")) return QStringLiteral("鼠标中键");
+    if (lower == QStringLiteral("mouse_x1") || lower == QStringLiteral("xbutton1")) return QStringLiteral("鼠标侧键1");
+    if (lower == QStringLiteral("mouse_x2") || lower == QStringLiteral("xbutton2")) return QStringLiteral("鼠标侧键2");
     return s.toUpper();
 }
 } // namespace pubg::ui
