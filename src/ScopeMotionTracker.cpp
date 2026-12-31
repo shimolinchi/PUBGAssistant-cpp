@@ -70,18 +70,25 @@ std::tuple<double, double, bool> ScopeMotionTracker::detectTopEdge(const cv::Mat
     col_edges_.reserve(static_cast<size_t>(w));
     col_scores_.reserve(static_cast<size_t>(w));
 
+    const float* base_ptr = bright_ratio_.ptr<float>(0);
+    const std::size_t row_stride = bright_ratio_.step1();
+    const double min_grad = config_.min_gradient;
+    const double min_bright = config_.min_bright_ratio;
     for (int x = 0; x < w; ++x) {
         int candidate = -1;
         double candidate_grad = 0.0;
+        const float* col_ptr = base_ptr + x;
+        float cur = *col_ptr;
         for (int y = 0; y < h - 1; ++y) {
-            const float cur = bright_ratio_.ptr<float>(y)[x];
-            const float nxt = bright_ratio_.ptr<float>(y + 1)[x];
+            col_ptr += row_stride;
+            const float nxt = *col_ptr;
             const double grad = static_cast<double>(nxt - cur);
-            if (grad >= config_.min_gradient && static_cast<double>(nxt) >= config_.min_bright_ratio) {
+            if (grad >= min_grad && static_cast<double>(nxt) >= min_bright) {
                 candidate = y;
                 candidate_grad = grad;
                 break;
             }
+            cur = nxt;
         }
         if (candidate < 0) {
             continue;

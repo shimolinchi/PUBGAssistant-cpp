@@ -26,7 +26,11 @@ Rect rectangle(const Json& doc) {
 bool installAutomaticRegionProfile(RegionManager& regions, const std::filesystem::path& path, std::string& error) {
     error.clear();
     try {
-        if (!std::filesystem::exists(path)) return true;
+        std::error_code exists_ec;
+        if (!std::filesystem::exists(path, exists_ec)) {
+            if (exists_ec) throw std::runtime_error("Cannot inspect automatic layout profile: " + exists_ec.message());
+            return true;
+        }
         auto document = std::make_shared<Json>(read(path));
         if (document->at("schema_version") != 1 || document->at("rules_version") != 1)
             throw std::invalid_argument("Unsupported automatic layout profile version");

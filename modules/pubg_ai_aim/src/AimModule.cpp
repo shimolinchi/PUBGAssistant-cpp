@@ -178,23 +178,28 @@ public:
         bool state_unchanged = false;
         {
             std::scoped_lock state_lock(state_mutex_);
+            const CombatContext& current = *combat_;
             weapon_or_scope_changed =
                 context.weapon.empty() ||
-                combat_.weapon != context.weapon ||
-                combat_.scope != context.scope ||
-                combat_.scope_zoom != context.scope_zoom;
+                current.weapon != context.weapon ||
+                current.scope != context.scope ||
+                current.scope_zoom != context.scope_zoom;
             if (!weapon_or_scope_changed) {
                 state_unchanged =
-                    combat_.firing == context.firing &&
-                    combat_.ads == context.ads &&
-                    combat_.lean_left == context.lean_left &&
-                    combat_.lean_right == context.lean_right &&
-                    combat_.stance == context.stance;
+                    current.firing == context.firing &&
+                    current.ads == context.ads &&
+                    current.lean_left == context.lean_left &&
+                    current.lean_right == context.lean_right &&
+                    current.stance == context.stance &&
+                    current.crouched == context.crouched &&
+                    current.grip == context.grip &&
+                    current.muzzle == context.muzzle &&
+                    current.stock == context.stock;
                 if (!state_unchanged) {
                     // In-combat action transitions (LMB fire/tap, RMB ADS, lean, stance) on the same
                     // active weapon/scope must not fence or discard in-flight GPU inference frames or
                     // wipe target velocity/PID history.
-                    combat_ = std::move(context);
+                    combat_ = std::make_shared<const CombatContext>(std::move(context));
                 }
             }
         }
@@ -204,11 +209,12 @@ public:
             }
             return;
         }
+        auto next_combat = std::make_shared<const CombatContext>(std::move(context));
         std::unique_lock output_lock(output_gate_);
         OutputFence fence(*this);
         {
             std::scoped_lock state_lock(state_mutex_);
-            combat_ = std::move(context);
+            combat_ = std::move(next_combat);
             ++safety_epoch_;
             snapshot_.detection_frame.reset();
         }
@@ -373,7 +379,7 @@ private:
 
     struct StateCopy {
         std::shared_ptr<const AimConfig> config;
-        CombatContext combat;
+        std::shared_ptr<const CombatContext> combat;
         ActivationState activation;
         std::uint64_t config_revision = 0;
         std::uint64_t safety_epoch = 0;
@@ -665,7 +671,12 @@ private:
                         continue;
                     }
                     if (captured.status == CaptureStatus::NoFrame) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        if (capture_ms < 0.5) {
+                            frame_deadline_.waitUntil(
+                                stop,
+                                Clock::now() + std::chrono::microseconds(500),
+                                frame_deadline_.revision());
+                        }
                         continue;
                     }
                     if (!captured.timing_error.empty()) {
@@ -707,7 +718,7 @@ private:
                 last_processed_sequence = frame->sequence;
                 last_processed_timestamp = frame->timestamp;
 
-                AimDecision decision = engine.process(*frame, state.combat, state.activation);
+                AimDecision decision = engine.process(*frame, *state.combat, state.activation);
                 decision.snapshot.running = true;
                 decision.snapshot.model_ready = true;
                 decision.snapshot.capture_ms = capture_ms;
@@ -807,7 +818,7 @@ private:
     std::atomic<bool> running_{false};
 
     std::shared_ptr<const AimConfig> config_;
-    CombatContext combat_{};
+    std::shared_ptr<const CombatContext> combat_{std::make_shared<const CombatContext>()};
     ActivationState activation_{};
     AimSnapshot snapshot_{};
     detail::RecognitionFrequency recognition_frequency_;
