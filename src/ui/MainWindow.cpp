@@ -129,7 +129,7 @@ private:
 
 class MouseHotkeyCaptureFilter final : public QObject {
 public:
-    MouseHotkeyCaptureFilter(std::function<bool(const QString&)> callback, QObject* parent)
+    MouseHotkeyCaptureFilter(std::function<bool(const QString&, const QStringList&)> callback, QObject* parent)
         : QObject(parent), callback_(std::move(callback)) {}
 
 protected:
@@ -144,15 +144,22 @@ protected:
             case Qt::ForwardButton: key = QStringLiteral("mouse_x2"); break;
             default: break;
             }
-            if (!key.isEmpty() && callback_(key)) {
-                return true;
+            if (!key.isEmpty()) {
+                QStringList mods;
+                const auto qt_mods = mouse->modifiers();
+                if (qt_mods.testFlag(Qt::ControlModifier)) mods << QStringLiteral("<ctrl>");
+                if (qt_mods.testFlag(Qt::ShiftModifier)) mods << QStringLiteral("<shift>");
+                if (qt_mods.testFlag(Qt::AltModifier)) mods << QStringLiteral("<alt>");
+                if (callback_(key, mods)) {
+                    return true;
+                }
             }
         }
         return QObject::eventFilter(watched, event);
     }
 
 private:
-    std::function<bool(const QString&)> callback_;
+    std::function<bool(const QString&, const QStringList&)> callback_;
 };
 
 [[nodiscard]] constexpr bool isSharedHoldHotkeyAction(std::string_view action) noexcept {
@@ -1786,9 +1793,14 @@ void MainWindow::openHotkeySettingsWindow() {
         window->installEventFilter(follower);
         auto* hide_filter = new HideCloseCallbackFilter([this] { cancelCaptureHotkey(true); }, window);
         window->installEventFilter(hide_filter);
-        auto* mouse_filter = new MouseHotkeyCaptureFilter([this](const QString& key) {
+        auto* mouse_filter = new MouseHotkeyCaptureFilter([this](const QString& key, const QStringList& mods) {
             if (capturing_action_.isEmpty()) return false;
-            return captureHotkey(key, {});
+#ifdef _WIN32
+            (void)mods;
+            return captureHotkey(key, activeModifierNames());
+#else
+            return captureHotkey(key, mods);
+#endif
         }, window);
         if (qApp) {
             qApp->installEventFilter(mouse_filter);
@@ -1927,7 +1939,7 @@ bool MainWindow::captureHotkey(const QString& key, const QStringList& modifiers)
     const bool single_only = capturing_action_ == "throw" || capturing_action_ == "toggle_equipment" ||
                              capturing_action_ == "game_minimap" || capturing_action_ == "open_large_map" ||
                              capturing_action_ == "hip_aim_key" || capturing_action_ == "ai_aim_hold" ||
-                             capturing_action_ == "sprint_key" ||
+                             capturing_action_ == "mortar_auto_aim" || capturing_action_ == "sprint_key" ||
                              capturing_action_ == "fire_key";
     if (single_only && !modifiers.isEmpty()) {
         const QString action = capturing_action_;

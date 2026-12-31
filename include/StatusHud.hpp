@@ -69,8 +69,8 @@ private:
         render();
     }
     [[nodiscard]] std::string formatWeapon(const WeaponSlotInfo& info) const;
-    [[nodiscard]] std::string displayWeaponName(const std::string& name) const;
     [[nodiscard]] cv::Scalar statusColor(std::string_view name) const;
+    void rebuildWeaponLinesLocked();
     void rebuildMarkerBgrLocked();
     void messageLoop();
 
@@ -106,6 +106,8 @@ private:
     std::unordered_map<std::string, std::string> marker_hex_;
     std::unordered_map<std::string, cv::Scalar, RegionStringHash, std::equal_to<>> marker_bgr_;
     std::map<int, WeaponSlotInfo> equipment_;
+    std::string weapon1_line_ = "武器1: 无";
+    std::string weapon2_line_ = "武器2: 无";
 
     struct CachedDisplayNumbers {
         double font_size = 13.0;

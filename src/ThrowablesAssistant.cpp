@@ -29,14 +29,13 @@ std::string metersLabel(double dist) {
 
 
 
-int configuredKey(const Config& config, const char* name, const char* fallback) {
-    return InputController::parseVirtualKey(config.read([&](const Json& root) {
-        const auto hotkeys = root.find("hotkeys");
-        if (hotkeys == root.end() || !hotkeys->is_object())
-            return std::string(fallback);
-        const auto it = hotkeys->find(name);
-        return (it != hotkeys->end() && it->is_string()) ? it->get<std::string>() : std::string(fallback);
-    }));
+int lookupHotkeyInRoot(const Json& root, const char* name, const char* fallback) {
+    const auto hotkeys = root.find("hotkeys");
+    if (hotkeys == root.end() || !hotkeys->is_object())
+        return InputController::parseVirtualKey(fallback);
+    const auto it = hotkeys->find(name);
+    return InputController::parseVirtualKey(
+        (it != hotkeys->end() && it->is_string()) ? it->get<std::string>() : std::string(fallback));
 }
 
 const std::array<std::string, 4>& throwableColorOrder() {
@@ -187,6 +186,7 @@ void ThrowablesAssistant::onThrowKey(bool pressed) {
         struct ThrowActionConfig {
             ThrowableSettings settings;
             std::array<bool, 3> mode_configured{};
+            int sprint_key = 0;
         };
         const auto action_cfg = config_.read([](const Json& root) {
             ThrowActionConfig out;
@@ -203,6 +203,7 @@ void ThrowablesAssistant::onThrowKey(bool pressed) {
                     x_it != cfg.end() && x_it->is_array() && !x_it->empty() &&
                     y_it != cfg.end() && y_it->is_array() && !y_it->empty();
             }
+            out.sprint_key = lookupHotkeyInRoot(root, "sprint_key", "shift");
             return out;
         });
         const auto& settings = action_cfg.settings;
@@ -224,7 +225,7 @@ void ThrowablesAssistant::onThrowKey(bool pressed) {
             showWarning("当前距离缺少瞬爆时间");
             return;
         }
-        auto steps = throwableSequence(mode, cook, settings, configuredKey(config_, "sprint_key", "shift"));
+        auto steps = throwableSequence(mode, cook, settings, action_cfg.sprint_key);
         sequence_revision_ = revision;
         ++action_generation_;
         sequence_.start(std::move(steps), [this, revision] {
@@ -371,9 +372,6 @@ void ThrowablesAssistant::render() {
     const double cx = regions_.screenWidth() / 2.0;
     const double cy = regions_.screenHeight() / 2.0;
     std::vector<OverlayCommand> cmds;
-    cmds.reserve(17);
-    cmds.push_back({OverlayCommand::Type::Line, cx, cy, cx, regions_.screenHeight() * 0.9, 0, "",
-                    cv::Scalar(255, 255, 255), 1, 18, 255});
     constexpr double arc_span = 50.0 * std::numbers::pi / 180.0;
     const auto& color_order = throwableColorOrder();
     const double text_size = render_cfg.text_size;
@@ -389,6 +387,12 @@ void ThrowablesAssistant::render() {
         const auto [ratio, cook] = ballistics_.throwableElevationAndCook(dist, mode_index);
         if (!std::isfinite(ratio) || ratio <= 0.0 || !std::isfinite(cook) || cook <= 0.0) {
             continue;
+        }
+
+        if (drawn == 0) {
+            cmds.reserve(17);
+            cmds.push_back({OverlayCommand::Type::Line, cx, cy, cx, regions_.screenHeight() * 0.9, 0, "",
+                            cv::Scalar(255, 255, 255), 1, 18, 255});
         }
 
         const double y = regions_.screenHeight() * ratio;

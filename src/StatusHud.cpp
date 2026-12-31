@@ -63,6 +63,16 @@ constexpr std::string_view stanceDisplayName(std::string_view value) noexcept {
     return value;
 }
 
+std::string_view displayWeaponNameView(std::string_view name) noexcept {
+    if (name.empty()) {
+        return "无";
+    }
+    if (const auto* capability = specialWeapon(name)) {
+        return capability->display_name;
+    }
+    return name;
+}
+
 const cv::Scalar& aiAimHudColorBgr(AiAimHudState state) {
     static const cv::Scalar kRecognized = hexToBgr(aiAimHudColorHex(AiAimHudState::WeaponRecognized));
     static const cv::Scalar kWaiting = hexToBgr(aiAimHudColorHex(AiAimHudState::WaitingForWeapon));
@@ -86,6 +96,7 @@ StatusHud::StatusHud(Config& config, RegionManager& regions) : config_(config), 
     temporary_message_color_bgr_ = hexToBgr("#F59E0B");
     equipment_[1] = {};
     equipment_[2] = {};
+    rebuildWeaponLinesLocked();
     regions_.createOverlay(overlay_, L"PUBGAssistant Status", true);
     message_worker_ = std::thread(&StatusHud::messageLoop, this);
     render();
@@ -208,6 +219,7 @@ void StatusHud::setEquipment(const std::map<int, WeaponSlotInfo>& equipment_slot
                        });
         if (same) return;
         equipment_ = equipment_slots;
+        rebuildWeaponLinesLocked();
     }
     render();
 }
@@ -301,17 +313,11 @@ void StatusHud::messageLoop() {
     }
 }
 
-std::string StatusHud::displayWeaponName(const std::string& name) const {
-    if (name.empty()) {
-        return "无";
-    }
-    if (const auto* capability = specialWeapon(name)) return std::string(capability->display_name);
-    return name;
-}
-
 std::string StatusHud::formatWeapon(const WeaponSlotInfo& info) const {
-    std::string out = displayWeaponName(info.name);
-    out.reserve(out.size() + 48);
+    const std::string_view base = displayWeaponNameView(info.name);
+    std::string out;
+    out.reserve(base.size() + 48);
+    out.append(base.data(), base.size());
     auto appendPart = [&](std::string_view mapped_part, const std::string& raw) {
         if (!raw.empty()) {
             out += " | ";
@@ -323,6 +329,16 @@ std::string StatusHud::formatWeapon(const WeaponSlotInfo& info) const {
     appendPart(muzzleDisplayName(info.muzzle), info.muzzle);
     appendPart(stockDisplayName(info.stock), info.stock);
     return out;
+}
+
+void StatusHud::rebuildWeaponLinesLocked() {
+    static const WeaponSlotInfo kEmptySlot{};
+    const auto it1 = equipment_.find(1);
+    const auto it2 = equipment_.find(2);
+    const auto& w1 = it1 != equipment_.end() ? it1->second : kEmptySlot;
+    const auto& w2 = it2 != equipment_.end() ? it2->second : kEmptySlot;
+    weapon1_line_ = "武器1: " + formatWeapon(w1);
+    weapon2_line_ = "武器2: " + formatWeapon(w2);
 }
 
 cv::Scalar StatusHud::statusColor(std::string_view name) const {
@@ -435,22 +451,17 @@ void StatusHud::render() {
 
         y = top_y + layout.weapons_y;
         const auto white = statusColor("white");
-        static const WeaponSlotInfo kEmptySlot{};
-        const auto it1 = equipment_.find(1);
-        const auto it2 = equipment_.find(2);
-        const auto& w1 = it1 != equipment_.end() ? it1->second : kEmptySlot;
-        const auto& w2 = it2 != equipment_.end() ? it2->second : kEmptySlot;
-        cmds.push_back({OverlayCommand::Type::Text, base_x, y, 0, 0, 0, "武器1: " + formatWeapon(w1), white, 1, font, text_alpha});
+        cmds.push_back({OverlayCommand::Type::Text, base_x, y, 0, 0, 0, weapon1_line_, white, 1, font, text_alpha});
         y += line_gap;
-        cmds.push_back({OverlayCommand::Type::Text, base_x, y, 0, 0, 0, "武器2: " + formatWeapon(w2), white, 1, font, text_alpha});
+        cmds.push_back({OverlayCommand::Type::Text, base_x, y, 0, 0, 0, weapon2_line_, white, 1, font, text_alpha});
         y += line_gap;
         const std::string_view pose = current_stance_.empty() ? std::string_view("未知") : stanceDisplayName(current_stance_);
         const std::string_view peek = peek_direction_ == 1 ? std::string_view("左") : (peek_direction_ == 2 ? std::string_view("右") : std::string_view("???"));
-        const std::string weapon_label = displayWeaponName(current_weapon_);
+        const std::string_view weapon_label = displayWeaponNameView(current_weapon_);
         std::string current_line;
         current_line.reserve(64);
         current_line += "当前: ";
-        current_line += weapon_label;
+        current_line.append(weapon_label.data(), weapon_label.size());
         current_line += " | ";
         current_line.append(pose.data(), pose.size());
         if (peek_direction_visible_) {
