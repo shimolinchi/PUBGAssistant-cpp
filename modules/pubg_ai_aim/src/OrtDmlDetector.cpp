@@ -93,23 +93,7 @@ public:
             throw std::runtime_error("ONNX inference cancelled before Run");
         }
         preprocess(frame);
-
-        const std::array<std::int64_t, 4> dimensions{
-            1,
-            3,
-            config_.decoder.input_height,
-            config_.decoder.input_width,
-        };
-        OrtValue* input = nullptr;
-        check(api_->CreateTensorWithDataAsOrtValue(
-            memory_info_,
-            input_tensor_.data(),
-            input_tensor_.size() * sizeof(float),
-            dimensions.data(),
-            dimensions.size(),
-            ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-            &input));
-        ValueGuard input_guard(api_, input);
+        OrtValue* input = ensureInputTensorValue();
 
         const char* input_names[]{config_.input_name.c_str()};
         const char* output_names[]{config_.output_name.c_str()};
@@ -159,14 +143,9 @@ public:
             throw std::runtime_error("ONNX output0 layout does not match configured [1,C,N]");
         }
 
-        std::size_t element_count = 0;
-        check(api_->GetTensorShapeElementCount(shape, &element_count));
         const std::size_t required =
             static_cast<std::size_t>(expected_channels) *
             static_cast<std::size_t>(config_.decoder.anchor_count);
-        if (element_count != required) {
-            throw std::runtime_error("ONNX output0 element count does not match the YOLOv8 layout");
-        }
 
         float* output_data = nullptr;
         check(api_->GetTensorMutableData(output, reinterpret_cast<void**>(&output_data)));
@@ -495,8 +474,41 @@ private:
         }
     }
 
+    OrtValue* ensureInputTensorValue() {
+        const int w = config_.decoder.input_width;
+        const int h = config_.decoder.input_height;
+        const float* ptr = input_tensor_.data();
+        if (cached_input_value_ && cached_input_ptr_ == ptr &&
+            cached_input_w_ == w && cached_input_h_ == h) {
+            return cached_input_value_;
+        }
+        if (cached_input_value_) {
+            api_->ReleaseValue(cached_input_value_);
+            cached_input_value_ = nullptr;
+        }
+        const std::array<std::int64_t, 4> dimensions{1, 3, h, w};
+        OrtValue* created = nullptr;
+        check(api_->CreateTensorWithDataAsOrtValue(
+            memory_info_,
+            input_tensor_.data(),
+            input_tensor_.size() * sizeof(float),
+            dimensions.data(),
+            dimensions.size(),
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            &created));
+        cached_input_value_ = created;
+        cached_input_ptr_ = ptr;
+        cached_input_w_ = w;
+        cached_input_h_ = h;
+        return cached_input_value_;
+    }
+
     void cleanup() noexcept {
         if (api_) {
+            if (cached_input_value_) {
+                api_->ReleaseValue(cached_input_value_);
+                cached_input_value_ = nullptr;
+            }
             if (memory_info_) {
                 api_->ReleaseMemoryInfo(memory_info_);
                 memory_info_ = nullptr;
@@ -530,6 +542,10 @@ private:
     OrtSessionOptions* session_options_ = nullptr;
     OrtSession* session_ = nullptr;
     OrtMemoryInfo* memory_info_ = nullptr;
+    OrtValue* cached_input_value_ = nullptr;
+    const float* cached_input_ptr_ = nullptr;
+    int cached_input_w_ = 0;
+    int cached_input_h_ = 0;
     bool dml_enabled_ = false;
     std::vector<float> input_tensor_;
     std::vector<std::size_t> x_byte_offsets_;

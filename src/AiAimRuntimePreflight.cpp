@@ -372,41 +372,51 @@ bool bcryptSucceeded(const NTSTATUS status) noexcept {
     return status >= 0;
 }
 
+struct CachedSha256Provider {
+    BCryptAlgorithm algorithm;
+    DWORD object_length = 0;
+    bool valid = false;
+
+    CachedSha256Provider() noexcept {
+        if (!bcryptSucceeded(BCryptOpenAlgorithmProvider(
+                algorithm.output(), BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
+            return;
+        }
+        DWORD hash_length = 0;
+        DWORD bytes_written = 0;
+        if (!bcryptSucceeded(BCryptGetProperty(
+                algorithm.get(), BCRYPT_OBJECT_LENGTH,
+                reinterpret_cast<PUCHAR>(&object_length), sizeof(object_length),
+                &bytes_written, 0)) || object_length == 0) {
+            return;
+        }
+        if (!bcryptSucceeded(BCryptGetProperty(
+                algorithm.get(), BCRYPT_HASH_LENGTH,
+                reinterpret_cast<PUCHAR>(&hash_length), sizeof(hash_length),
+                &bytes_written, 0)) || hash_length != 32) {
+            return;
+        }
+        valid = true;
+    }
+};
+
 bool sha256File(
     const std::filesystem::path& path,
     const std::stop_token stop,
     std::string& digest,
     std::string& error) {
-    BCryptAlgorithm algorithm;
-    if (!bcryptSucceeded(BCryptOpenAlgorithmProvider(
-            algorithm.output(), BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
+    static const CachedSha256Provider provider;
+    if (!provider.valid) {
         error = "Cannot initialize Windows SHA-256 provider";
         return false;
     }
 
-    DWORD object_length = 0;
-    DWORD hash_length = 0;
-    DWORD bytes_written = 0;
-    if (!bcryptSucceeded(BCryptGetProperty(
-            algorithm.get(), BCRYPT_OBJECT_LENGTH,
-            reinterpret_cast<PUCHAR>(&object_length), sizeof(object_length),
-            &bytes_written, 0)) || object_length == 0) {
-        error = "Cannot query Windows SHA-256 object size";
-        return false;
-    }
-    if (!bcryptSucceeded(BCryptGetProperty(
-            algorithm.get(), BCRYPT_HASH_LENGTH,
-            reinterpret_cast<PUCHAR>(&hash_length), sizeof(hash_length),
-            &bytes_written, 0)) || hash_length != 32) {
-        error = "Windows SHA-256 provider returned an unexpected digest size";
-        return false;
-    }
-
-    std::vector<unsigned char> hash_object(object_length);
-    std::vector<unsigned char> hash_bytes(hash_length);
+    constexpr DWORD hash_length = 32;
+    std::vector<unsigned char> hash_object(provider.object_length);
+    std::array<unsigned char, hash_length> hash_bytes{};
     BCryptHash hash;
     if (!bcryptSucceeded(BCryptCreateHash(
-            algorithm.get(), hash.output(), hash_object.data(), object_length,
+            provider.algorithm.get(), hash.output(), hash_object.data(), provider.object_length,
             nullptr, 0, 0))) {
         error = "Cannot create Windows SHA-256 hash";
         return false;
