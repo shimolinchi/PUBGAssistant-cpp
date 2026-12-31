@@ -71,10 +71,16 @@ private:
     int fps_ = 15;
 
     // 各类别模板匹配阈值。名称阈值和配件阈值分开，便于后续调参。
-    static double thresholdFor(std::string_view key);
+    static constexpr double thresholdFor(std::string_view key) noexcept {
+        if (key == "names") return 0.55;
+        if (key == "scopes") return 0.65;
+        if (key == "grips" || key == "muzzles" || key == "stocks") return 0.4;
+        return 0.0;
+    }
 
     // 装备栏模板缓存：武器名走灰度模板，配件走带 mask 的彩色模板，编号用于判断装备栏打开。
     std::unordered_map<std::string, std::vector<cv::Mat>> name_templates_;
+    RegionSize name_fallback_size_{237, 36};
     std::unordered_map<std::string, std::vector<MaskedTemplate>> scope_templates_;
     std::unordered_map<std::string, std::vector<MaskedTemplate>> grip_templates_;
     std::unordered_map<std::string, std::vector<MaskedTemplate>> muzzle_templates_;

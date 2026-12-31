@@ -236,6 +236,21 @@ QString functionKeyFromNativeScanCode(quint32 scan_code) {
     }
 }
 
+std::string defaultHotkeyFallbackForAction(const QString& action) {
+    if (action == QLatin1String("fire_key")) return "end";
+    if (action == QLatin1String("mortar_auto_aim")) return "mouse_right";
+    if (action == QLatin1String("ai_aim_hold")) return "mouse_right";
+    if (action == QLatin1String("toggle_window")) return "<home>";
+    if (action == QLatin1String("game_minimap")) return "n";
+    if (action == QLatin1String("hip_aim_key")) return "mouse_right";
+    if (action == QLatin1String("sprint_key")) return "shift";
+    if (action == QLatin1String("open_large_map")) return "m";
+    if (action == QLatin1String("marker_prev")) return "<up>";
+    if (action == QLatin1String("marker_next")) return "<down>";
+    if (action == QLatin1String("throw")) return "b";
+    return "";
+}
+
 QString supportedHotkeyFromEvent(QKeyEvent* event) {
     if (const QString physical_function_key = functionKeyFromNativeScanCode(event->nativeScanCode());
         !physical_function_key.isEmpty()) {
@@ -247,6 +262,11 @@ QString supportedHotkeyFromEvent(QKeyEvent* event) {
     if (event->key() == Qt::Key_Tab) return QStringLiteral("tab");
     if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) return QStringLiteral("<enter>");
     if (event->key() == Qt::Key_Space) return QStringLiteral("<space>");
+    if (event->key() == Qt::Key_Backspace) return QStringLiteral("backspace");
+    if (event->key() == Qt::Key_Insert) return QStringLiteral("insert");
+    if (event->key() == Qt::Key_Delete) return QStringLiteral("delete");
+    if (event->key() == Qt::Key_PageUp) return QStringLiteral("pageup");
+    if (event->key() == Qt::Key_PageDown) return QStringLiteral("pagedown");
     if (event->key() == Qt::Key_End) return QStringLiteral("end");
     if (event->key() == Qt::Key_Home) return QStringLiteral("<home>");
     if (event->key() == Qt::Key_Left) return QStringLiteral("<left>");
@@ -295,6 +315,11 @@ QString supportedHotkeyFromWindowsMessage(const MSG* msg) {
     if (vk == VK_TAB) return QStringLiteral("tab");
     if (vk == VK_RETURN) return QStringLiteral("<enter>");
     if (vk == VK_SPACE) return QStringLiteral("<space>");
+    if (vk == VK_BACK) return QStringLiteral("backspace");
+    if (vk == VK_INSERT) return QStringLiteral("insert");
+    if (vk == VK_DELETE) return QStringLiteral("delete");
+    if (vk == VK_PRIOR) return QStringLiteral("pageup");
+    if (vk == VK_NEXT) return QStringLiteral("pagedown");
     if (vk == VK_END) return QStringLiteral("end");
     if (vk == VK_HOME) return QStringLiteral("<home>");
     if (vk == VK_LEFT) return QStringLiteral("<left>");
@@ -317,6 +342,11 @@ QString supportedHotkeyFromLowLevelHook(const KBDLLHOOKSTRUCT* kb) {
     if (vk == VK_TAB) return QStringLiteral("tab");
     if (vk == VK_RETURN) return QStringLiteral("<enter>");
     if (vk == VK_SPACE) return QStringLiteral("<space>");
+    if (vk == VK_BACK) return QStringLiteral("backspace");
+    if (vk == VK_INSERT) return QStringLiteral("insert");
+    if (vk == VK_DELETE) return QStringLiteral("delete");
+    if (vk == VK_PRIOR) return QStringLiteral("pageup");
+    if (vk == VK_NEXT) return QStringLiteral("pagedown");
     if (vk == VK_END) return QStringLiteral("end");
     if (vk == VK_HOME) return QStringLiteral("<home>");
     if (vk == VK_LEFT) return QStringLiteral("<left>");
@@ -651,8 +681,35 @@ void MainWindow::setAiAimState(bool enabled) {
 
 void MainWindow::buildMapTab(QWidget* tab) {
     tab->setFixedSize(262, 299);
-    const auto ui_state = config_.read([](const Json& data) {
-        return data.value("ui_state", Json::object());
+    struct MapTabInitialState {
+        std::string color_mode = "normal";
+        std::array<bool, 4> categories{true, true, true, true};
+        int map_index = 0;
+        int marker_size_index = 1;
+    };
+    const auto initial = config_.read([](const Json& data) {
+        MapTabInitialState state;
+        const auto root_mode = data.find("pnt_color_mode");
+        if (root_mode != data.end() && root_mode->is_string()) {
+            state.color_mode = root_mode->get<std::string>();
+        }
+        const auto ui = data.find("ui_state");
+        if (ui != data.end() && ui->is_object()) {
+            const auto ui_mode = ui->find("pnt_color_mode");
+            if (ui_mode != ui->end() && ui_mode->is_string()) {
+                state.color_mode = ui_mode->get<std::string>();
+            }
+            state.map_index = ui->value("map_index", 0);
+            state.marker_size_index = ui->value("marker_size_index", 1);
+            const auto cat = ui->find("map_point_categories");
+            if (cat != ui->end() && cat->is_object()) {
+                static constexpr const char* kCatKeys[4]{"vehicles", "planes", "rooms", "other"};
+                for (int i = 0; i < 4; ++i) {
+                    state.categories[static_cast<std::size_t>(i)] = cat->value(kCatKeys[i], true);
+                }
+            }
+        }
+        return state;
     });
     QStringList maps{QStringLiteral("艾伦格"), QStringLiteral("米拉玛"), QStringLiteral("泰戈"), QStringLiteral("荣都"), QStringLiteral("帝斯顿"), QStringLiteral("维寒迪")};
     QStringList full{QStringLiteral("艾伦格 (Erangel)"), QStringLiteral("米拉玛 (Miramar)"), QStringLiteral("泰戈 (Taego)"), QStringLiteral("荣都 (Rondo)"), QStringLiteral("帝斯顿 (Deston)"), QStringLiteral("维寒迪 (Vikendi)")};
@@ -695,10 +752,7 @@ void MainWindow::buildMapTab(QWidget* tab) {
         {QStringLiteral("红色盲"), "protanopia"},
         {QStringLiteral("蓝色盲"), "tritanopia"},
     };
-    const QString current_mode = QString::fromStdString(config_.read([](const Json& data) {
-        const auto ui = data.value("ui_state", Json::object());
-        return ui.value("pnt_color_mode", data.value("pnt_color_mode", std::string("normal")));
-    }));
+    const QString current_mode = QString::fromStdString(initial.color_mode);
     for (const auto& mode : modes) {
         auto* b = new RoundedButton(mode.first, mode_frame);
         b->configure(61, 30, 12, 13);
@@ -715,12 +769,11 @@ void MainWindow::buildMapTab(QWidget* tab) {
     group_frame->setGeometry(1, 266, 260, 30);
     QStringList groups{QStringLiteral("载具"), QStringLiteral("飞机"), QStringLiteral("密室"), QStringLiteral("其他")};
     QStringList keys{"vehicles", "planes", "rooms", "other"};
-    const Json category_state = ui_state.value("map_point_categories", Json::object());
     for (int i = 0; i < 4; ++i) {
         auto* b = new RoundedButton(groups[i], group_frame);
         b->configure(61, 30, 12, 13);
         b->setToggleMode(true);
-        const bool active = category_state.value(keys[i].toStdString(), true);
+        const bool active = initial.categories[static_cast<std::size_t>(i)];
         b->setActive(active);
         b->setGeometry(2 + i * 65, 0, 61, 30);
         group_buttons_[keys[i]] = b;
@@ -735,8 +788,8 @@ void MainWindow::buildMapTab(QWidget* tab) {
             config_.save();
         });
     }
-    selectMap(std::clamp(ui_state.value("map_index", 0), 0, static_cast<int>(maps.size()) - 1));
-    selectMarkerSize(std::clamp(ui_state.value("marker_size_index", 1), 0, 2));
+    selectMap(std::clamp(initial.map_index, 0, static_cast<int>(maps.size()) - 1));
+    selectMarkerSize(std::clamp(initial.marker_size_index, 0, 2));
 }
 void MainWindow::buildLaunchTab(QWidget* tab) {
     tab->setFixedSize(262, 299);
@@ -1291,18 +1344,7 @@ void MainWindow::buildKeyTab(QWidget* tab) {
         desc->setStyleSheet(QStringLiteral("color:%1;font-family:'Microsoft YaHei';font-size:13px;font-weight:700;").arg(theme.label));
         layout->addWidget(desc);
 
-        const std::string fallback = action == "fire_key" ? "end"
-            : action == "mortar_auto_aim" ? "mouse_right"
-            : action == "ai_aim_hold" ? "mouse_right"
-            : action == "toggle_window" ? "<home>"
-            : action == "game_minimap" ? "n"
-            : action == "hip_aim_key" ? "mouse_right"
-            : action == "sprint_key" ? "shift"
-            : action == "open_large_map" ? "m"
-            : action == "marker_prev" ? "<up>"
-            : action == "marker_next" ? "<down>"
-            : action == "throw" ? "b"
-            : "";
+        const std::string fallback = defaultHotkeyFallbackForAction(action);
         const std::string configured = hotkeyValue(action, fallback);
         const QString display = editable
             ? (configured.empty() ? QStringLiteral("未设置") : formatHotkey(configured))
@@ -1504,8 +1546,9 @@ void MainWindow::toggleDebugOverlay() {
 void MainWindow::drawDebugOverlay() {
     std::vector<OverlayCommand> cmds;
     const auto layout = regions_.layoutSnapshot();
+    cmds.reserve(layout->regions.size() * 2 + 1);
     for (const auto& [region_name, physical] : layout->regions) {
-            if (!layout->region(region_name)) continue;
+            if (layout->invalid_regions.contains(region_name)) continue;
             const auto rect = regionOverlayRectangle(physical, regions_.geometry());
             if (!rect) continue;
             cv::Scalar color = cv::Scalar(255, 255, 255);
@@ -1706,6 +1749,10 @@ void MainWindow::mousePressEvent(QMouseEvent* event) {
 void MainWindow::mouseMoveEvent(QMouseEvent* event) { if (event->buttons() & Qt::LeftButton) move(event->globalPosition().toPoint() - drag_offset_); }
 void MainWindow::keyPressEvent(QKeyEvent* event) {
     if (!capturing_action_.isEmpty()) {
+        if (event->key() == Qt::Key_Escape) {
+            cancelCaptureHotkey(true);
+            return;
+        }
         const QString key = supportedHotkeyFromEvent(event);
         if (!key.isEmpty()) captureHotkey(key, activeModifierNames(event));
         return;
@@ -1718,6 +1765,11 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr
     if (!capturing_action_.isEmpty() && eventType == "windows_generic_MSG") {
         auto* msg = static_cast<MSG*>(message);
         if (msg && (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN)) {
+            if (static_cast<int>(msg->wParam) == VK_ESCAPE) {
+                cancelCaptureHotkey(true);
+                if (result) *result = 0;
+                return true;
+            }
             const QString key = supportedHotkeyFromWindowsMessage(msg);
             if (!key.isEmpty()) {
                 const bool captured = captureHotkey(key, activeModifierNames());
@@ -1752,17 +1804,27 @@ void MainWindow::cancelCaptureHotkey(bool restore_label) {
     const QString action = capturing_action_;
     capturing_action_.clear();
     if (restore_label && hotkey_labels_.contains(action) && hotkey_labels_[action]) {
-        const std::string action_key = action.toStdString();
-        const auto stored = config_.read([&](const Json& data) {
-            const auto hk = data.find("hotkeys");
-            return (hk != data.end() && hk->is_object()) ? hk->value(action_key, std::string("")) : std::string("");
-        });
-        hotkey_labels_[action]->setText(formatHotkey(stored));
+        const auto hotkeys = config_.hotkeys();
+        const auto it = hotkeys.find(action.toStdString());
+        const std::string stored = it != hotkeys.end() ? it->second : defaultHotkeyFallbackForAction(action);
+        hotkey_labels_[action]->setText(stored.empty() ? QStringLiteral("未设置") : formatHotkey(stored));
     }
 }
 
 bool MainWindow::captureHotkey(const QString& key, const QStringList& modifiers) {
     if (capturing_action_.isEmpty() || key.isEmpty()) return false;
+
+    auto scheduleRestoreLabel = [this](const QString& action) {
+        QTimer::singleShot(1000, this, [this, action] {
+            if (capturing_action_ == action) return;
+            if (hotkey_labels_.contains(action) && hotkey_labels_[action]) {
+                const auto hotkeys = config_.hotkeys();
+                const auto it = hotkeys.find(action.toStdString());
+                const std::string stored = it != hotkeys.end() ? it->second : defaultHotkeyFallbackForAction(action);
+                hotkey_labels_[action]->setText(stored.empty() ? QStringLiteral("未设置") : formatHotkey(stored));
+            }
+        });
+    };
 
     const bool single_only = capturing_action_ == "throw" || capturing_action_ == "toggle_equipment" ||
                              capturing_action_ == "game_minimap" || capturing_action_ == "open_large_map" ||
@@ -1771,16 +1833,9 @@ bool MainWindow::captureHotkey(const QString& key, const QStringList& modifiers)
                              capturing_action_ == "fire_key";
     if (single_only && !modifiers.isEmpty()) {
         const QString action = capturing_action_;
-        if (hotkey_labels_.contains(action)) {
+        if (hotkey_labels_.contains(action) && hotkey_labels_[action]) {
             hotkey_labels_[action]->setText(QStringLiteral("仅允许单键"));
-            QTimer::singleShot(1000, this, [this, action] {
-                if (hotkey_labels_.contains(action)) {
-                    const auto stored = config_.read([&](const Json& data) {
-                        return data.value("hotkeys", Json::object()).value(action.toStdString(), std::string(""));
-                    });
-                    hotkey_labels_[action]->setText(formatHotkey(stored));
-                }
-            });
+            scheduleRestoreLabel(action);
         }
         capturing_action_.clear();
         stopCaptureHook();
@@ -1807,16 +1862,9 @@ bool MainWindow::captureHotkey(const QString& key, const QStringList& modifiers)
         (action_std == "toggle_window" &&
          pubg::equivalentHotkey(combo_std, hotkeyOr("fire_key", "end")))) {
         const QString action = capturing_action_;
-        if (hotkey_labels_.contains(action)) {
+        if (hotkey_labels_.contains(action) && hotkey_labels_[action]) {
             hotkey_labels_[action]->setText(QStringLiteral("按键冲突"));
-            QTimer::singleShot(1000, this, [this, action] {
-                if (hotkey_labels_.contains(action)) {
-                    const auto stored = config_.read([&](const Json& data) {
-                        return data.value("hotkeys", Json::object()).value(action.toStdString(), std::string(""));
-                    });
-                    hotkey_labels_[action]->setText(formatHotkey(stored));
-                }
-            });
+            scheduleRestoreLabel(action);
         }
         capturing_action_.clear();
         stopCaptureHook();
@@ -1827,7 +1875,9 @@ bool MainWindow::captureHotkey(const QString& key, const QStringList& modifiers)
     config_.write([&](Json& data) {
         data["hotkeys"][action.toStdString()] = combo.toStdString();
     });
-    if (hotkey_labels_.contains(action)) hotkey_labels_[action]->setText(formatHotkey(combo.toStdString()));
+    if (hotkey_labels_.contains(action) && hotkey_labels_[action]) {
+        hotkey_labels_[action]->setText(formatHotkey(combo.toStdString()));
+    }
     capturing_action_.clear();
     stopCaptureHook();
     config_.save();
@@ -1842,7 +1892,13 @@ LRESULT CALLBACK MainWindow::captureKeyboardProc(int nCode, WPARAM wParam, LPARA
         const bool down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
         if (down) {
             const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-            if (kb) {
+            if (kb && !(kb->flags & LLKHF_INJECTED)) {
+                if (static_cast<int>(kb->vkCode) == VK_ESCAPE) {
+                    QMetaObject::invokeMethod(self, [self] {
+                        self->cancelCaptureHotkey(true);
+                    }, Qt::QueuedConnection);
+                    return 1;
+                }
                 const QString key = supportedHotkeyFromLowLevelHook(kb);
                 if (!key.isEmpty()) {
                     const QStringList modifiers = activeModifierNames();

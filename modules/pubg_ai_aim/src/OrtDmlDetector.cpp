@@ -174,11 +174,14 @@ public:
             std::span<const float>(output_data, required),
             config_.decoder,
             config_.compatibility);
-        const float scale_x = static_cast<float>(frame.width) /
-            static_cast<float>(config_.decoder.input_width);
-        const float scale_y = static_cast<float>(frame.height) /
-            static_cast<float>(config_.decoder.input_height);
-        scaleDetectionBoxes(detections, scale_x, scale_y);
+        if (frame.width != config_.decoder.input_width ||
+            frame.height != config_.decoder.input_height) {
+            const float scale_x = static_cast<float>(frame.width) /
+                static_cast<float>(config_.decoder.input_width);
+            const float scale_y = static_cast<float>(frame.height) /
+                static_cast<float>(config_.decoder.input_height);
+            scaleDetectionBoxes(detections, scale_x, scale_y);
+        }
         return detections;
     }
 

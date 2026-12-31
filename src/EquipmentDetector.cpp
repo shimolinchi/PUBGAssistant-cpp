@@ -8,6 +8,7 @@
 
 #include <condition_variable>
 #include <cctype>
+#include <optional>
 #include <thread>
 #include <opencv2/imgcodecs.hpp>
 #include <stdexcept>
@@ -113,6 +114,10 @@ EquipmentDetector::EquipmentDetector(const std::filesystem::path& templates_root
       capture_factory_(capture_factory ? std::move(capture_factory) : [] { return std::make_unique<ScreenCapture>(); }) {
     const auto root = templates_root / "equipments";
     name_templates_ = TemplateMatcher::loadGrayTemplates(root / "names");
+    if (!name_templates_.empty() && !name_templates_.begin()->second.empty()) {
+        const auto& first = name_templates_.begin()->second.front();
+        name_fallback_size_ = {first.cols, first.rows};
+    }
     scope_templates_ = TemplateMatcher::loadMaskedTemplates(root / "scopes");
     grip_templates_ = TemplateMatcher::loadMaskedTemplates(root / "grips");
     muzzle_templates_ = TemplateMatcher::loadMaskedTemplates(root / "muzzles");
@@ -144,15 +149,6 @@ EquipmentDetector::EquipmentDetector(const std::filesystem::path& templates_root
 
 EquipmentDetector::~EquipmentDetector() {
     setEnabled(false);
-}
-
-double EquipmentDetector::thresholdFor(std::string_view key) {
-    if (key == "names") return 0.55;
-    if (key == "scopes") return 0.65;
-    if (key == "grips") return 0.4;
-    if (key == "muzzles") return 0.4;
-    if (key == "stocks") return 0.4;
-    return 0.0;
 }
 
 bool EquipmentDetector::setEnabled(bool enabled, Callback cb) {
@@ -213,12 +209,7 @@ std::map<int, WeaponSlotInfo> EquipmentDetector::currentWeapons() const {
 }
 
 std::pair<int, int> EquipmentDetector::nameTargetSize(std::string_view region_key, const RegionLayout& layout) const {
-    RegionSize fallback{237, 36};
-    if (!name_templates_.empty() && !name_templates_.begin()->second.empty()) {
-        const auto& first = name_templates_.begin()->second.front();
-        fallback = {first.cols, first.rows};
-    }
-    const auto size = layout.targetSize(region_key, fallback);
+    const auto size = layout.targetSize(region_key, name_fallback_size_);
     return {size.width, size.height};
 }
 
@@ -372,7 +363,7 @@ void EquipmentDetector::requestScan() {
 
 void EquipmentDetector::run() {
     std::unique_ptr<IFrameCapture> capture;
-    Slot2CoWorker slot2_worker(*this);
+    std::optional<Slot2CoWorker> slot2_worker;
     bool was_open = false;
     while (!stopping_.load() && !worker_.stopRequested()) {
         {
@@ -402,14 +393,13 @@ void EquipmentDetector::run() {
             const std::uint64_t session_id = session_id_.load();
 
             const auto layout = regions_.layoutSnapshot();
-            const bool n1 = detectWeaponNumber(*capture, 1, *layout);
-            const bool n2 = detectWeaponNumber(*capture, 2, *layout);
+            const bool equipment_open = detectWeaponNumber(*capture, 1, *layout) ||
+                                        detectWeaponNumber(*capture, 2, *layout);
             if (!active_ || session_id != session_id_.load()) {
                 was_open = false;
                 scan_requested_.store(false);
                 return;
             }
-            const bool equipment_open = n1 || n2;
             const bool forced = scan_requested_.exchange(false);
             urgent_scan_.store(false);
 
@@ -427,7 +417,10 @@ void EquipmentDetector::run() {
                 }
                 emitStatus("opened");
                 if (!was_open || forced || confirming_until > start) {
-                    scanCurrentEquipment(*capture, slot2_worker, session_id);
+                    if (!slot2_worker) {
+                        slot2_worker.emplace(*this);
+                    }
+                    scanCurrentEquipment(*capture, *slot2_worker, session_id);
                 }
             } else {
                 double confirming_until = 0.0;
