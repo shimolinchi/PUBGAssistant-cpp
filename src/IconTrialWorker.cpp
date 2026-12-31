@@ -6,18 +6,24 @@
 #include <QJsonDocument>
 #include <QStandardPaths>
 #include <windows.h>
+#include <array>
+#include <charconv>
 #include <cmath>
 #include <mutex>
 #include <stdexcept>
 namespace pubg {
 namespace {
 QString path(const std::filesystem::path& p) { return QString::fromStdWString(p.wstring()); }
+bool isRegularFileNoThrow(const std::filesystem::path& p) noexcept {
+    std::error_code ec;
+    return std::filesystem::is_regular_file(p, ec) && !ec;
+}
 QString interpreter(const std::filesystem::path& dir) {
     QFile file(path(dir/"python-path.txt"));
     if (file.open(QIODevice::ReadOnly)) {
         const QString configured = QString::fromUtf8(file.readAll()).trimmed();
         if (!configured.isEmpty() &&
-            std::filesystem::is_regular_file(std::filesystem::path(configured.toStdWString()))) {
+            isRegularFileNoThrow(std::filesystem::path(configured.toStdWString()))) {
             return configured;
         }
     }
@@ -52,9 +58,9 @@ bool IconTrialWorker::gameForeground() {
         const bool ok = QueryFullProcessImageNameW(handle, 0, name, &size);
         CloseHandle(handle);
         if (ok && size > 0) {
-            const QString full = QString::fromWCharArray(name, static_cast<qsizetype>(size));
+            const QStringView full(reinterpret_cast<const char16_t*>(name), static_cast<qsizetype>(size));
             const qsizetype slash = std::max(full.lastIndexOf(QLatin1Char('\\')), full.lastIndexOf(QLatin1Char('/')));
-            const QStringView base = slash >= 0 ? QStringView(full).mid(slash + 1) : QStringView(full);
+            const QStringView base = slash >= 0 ? full.mid(slash + 1) : full;
             is_game = base.compare(QLatin1StringView("TslGame.exe"), Qt::CaseInsensitive) == 0;
         }
     }
@@ -67,11 +73,11 @@ bool IconTrialWorker::gameForeground() {
     return is_game;
 }
 bool iconTrialAvailable(const std::filesystem::path& d, IconMethod method) {
-    if (!std::filesystem::is_regular_file(d/"worker.py") || interpreter(d).isEmpty()) return false;
+    if (!isRegularFileNoThrow(d/"worker.py") || interpreter(d).isEmpty()) return false;
     switch(method) {
-    case IconMethod::Official: return std::filesystem::is_regular_file(d/"official/MK47.png");
-    case IconMethod::Mobile: return std::filesystem::is_regular_file(d/"mobile.pt");
-    case IconMethod::Parser: return std::filesystem::is_regular_file(d/"weapon_classifierv1.0.pth");
+    case IconMethod::Official: return isRegularFileNoThrow(d/"official/MK47.png");
+    case IconMethod::Mobile: return isRegularFileNoThrow(d/"mobile.pt");
+    case IconMethod::Parser: return isRegularFileNoThrow(d/"weapon_classifierv1.0.pth");
     case IconMethod::Hosted: return !qEnvironmentVariableIsEmpty("ROBOFLOW_API_KEY");
     default: return false;
     }
@@ -136,7 +142,14 @@ std::pair<std::string,double> IconTrialWorker::classify(const std::filesystem::p
     }
     if (cancelled() || (method==IconMethod::Hosted && !gameForeground())) return {};
     const cv::Mat contiguous = frame.isContinuous() ? frame : frame.clone();
-    const QByteArray header = "RAW " + QByteArray::number(contiguous.cols) + ' ' + QByteArray::number(contiguous.rows) + '\n';
+    std::array<char, 64> header_buf{'R', 'A', 'W', ' '};
+    auto [p1, ec1] = std::to_chars(header_buf.data() + 4, header_buf.data() + header_buf.size() - 2, contiguous.cols);
+    if (ec1 != std::errc{}) throw std::runtime_error("Icon header width overflow");
+    *p1++ = ' ';
+    auto [p2, ec2] = std::to_chars(p1, header_buf.data() + header_buf.size() - 1, contiguous.rows);
+    if (ec2 != std::errc{}) throw std::runtime_error("Icon header height overflow");
+    *p2++ = '\n';
+    const qint64 header_len = static_cast<qint64>(p2 - header_buf.data());
     const qint64 payload_bytes = static_cast<qint64>(contiguous.total() * contiguous.elemSize());
     bool exchange_complete = false;
     ScopeExit close_on_desync([&]() noexcept {
@@ -144,7 +157,7 @@ std::pair<std::string,double> IconTrialWorker::classify(const std::filesystem::p
             close();
         }
     });
-    if (process_.write(header) != header.size() ||
+    if (process_.write(header_buf.data(), header_len) != header_len ||
         process_.write(reinterpret_cast<const char*>(contiguous.data), payload_bytes) != payload_bytes ||
         !process_.waitForBytesWritten(1000)) {
         throw std::runtime_error("Icon classifier input failed");

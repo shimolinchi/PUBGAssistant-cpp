@@ -99,7 +99,8 @@ class Mobile:
     def __call__(self,image):
         x=cv2.resize(gray(image),self.size,interpolation=cv2.INTER_AREA).astype("float32")
         x-=cv2.GaussianBlur(x,(9,9),0)
-        x=np.clip(x/max(8.,float(x.std())), -4,4)
+        x*=1.0/max(8.0,float(x.std()))
+        np.clip(x,-4.0,4.0,out=x)
         with self.torch.inference_mode():
             conf,idx=self.net(self.torch.from_numpy(x)[None,None]).softmax(1)[0].max(0)
         idx_i = int(idx)
@@ -160,7 +161,12 @@ class Hosted:
 
 
 def _read_exact(stream, count: int) -> bytes:
-    buf = bytearray()
+    if count <= 0:
+        return b""
+    first = stream.read(count)
+    if not first or len(first) == count:
+        return first or b""
+    buf = bytearray(first)
     while len(buf) < count:
         chunk = stream.read(count - len(buf))
         if not chunk:

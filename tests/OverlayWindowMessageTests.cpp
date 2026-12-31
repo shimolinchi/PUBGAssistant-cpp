@@ -86,6 +86,24 @@ void testLayeredDrawingAndWorkerPublication() {
     overlay.pumpMessages();
     const HWND hwnd = FindWindowW(L"PUBGAssistant-cppOverlay", L"overlay-native-fixture");
     require(hwnd != nullptr, "fixture handle unavailable");
+    require((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0,
+            "overlay window must carry WS_EX_NOACTIVATE so HUD toggles never steal game focus");
+    require(SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0) == MA_NOACTIVATE,
+            "overlay window must reject mouse activation");
+    std::thread visibility_worker([&] {
+        overlay.show(false);
+        overlay.show(false);
+    });
+    visibility_worker.join();
+    overlay.pumpMessages();
+    require(IsWindowVisible(hwnd) == FALSE, "worker show(false) did not hide overlay");
+    std::thread restore_worker([&] {
+        overlay.show(true);
+        overlay.show(true);
+    });
+    restore_worker.join();
+    overlay.pumpMessages();
+    require(IsWindowVisible(hwnd) != FALSE, "worker show(true) did not restore overlay");
     pubg::OverlayCommand rectangle{pubg::OverlayCommand::Type::Rect, 0, 0, 64, 64, 0, "", {0, 0, 255}, 0};
     overlay.setCommands({rectangle});
     GdiFlush();

@@ -57,6 +57,7 @@ private:
     std::atomic<DWORD> owner_thread_id_{0};
     std::atomic_bool destroying_{false};
     std::atomic_bool render_pending_{false};
+    std::atomic_int visible_state_{-1};
     RECT window_dirty_{0, 0, 0, 0};
     bool initial_frame_rendered_ = false;
 #endif

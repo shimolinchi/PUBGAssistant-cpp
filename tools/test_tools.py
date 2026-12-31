@@ -79,6 +79,26 @@ def test_icon_worker_unicode_imread_and_small_crop_safety(tmp_path):
     assert loaded is not None and loaded.shape == (12, 24) and int(loaded[0, 0]) == 200
     assert worker._imread_gray(unicode_dir / 'missing.png') is None
 
+    import io
+    assert worker._read_exact(io.BytesIO(b'abcdef'), 6) == b'abcdef'
+    assert worker._read_exact(io.BytesIO(b'abc'), 6) == b''
+
+    class ChunkedStream:
+        def __init__(self, chunks):
+            self._chunks = list(chunks)
+
+        def read(self, n):
+            if not self._chunks:
+                return b''
+            head = self._chunks.pop(0)
+            if len(head) > n:
+                self._chunks.insert(0, head[n:])
+                return head[:n]
+            return head
+
+    assert worker._read_exact(ChunkedStream([b'ab', b'cd', b'ef']), 6) == b'abcdef'
+    assert worker._read_exact(ChunkedStream([b'ab', b'']), 6) == b''
+
 
 def test_marker_tool_missing_rules_or_colour_fails_without_an_output(tmp_path, monkeypatch):
     monkeypatch.setattr(template, 'OUTPUT_DIR', tmp_path / 'out')

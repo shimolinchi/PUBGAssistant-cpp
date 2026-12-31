@@ -280,6 +280,7 @@ void OverlayWindow::close() {
         hwnd_ = nullptr;
         owner_thread_id_ = 0;
     }
+    visible_state_.store(-1);
     window_dirty_ = {0, 0, 0, 0};
     initial_frame_rendered_ = false;
 #endif
@@ -302,6 +303,7 @@ bool OverlayWindow::createAt(const std::wstring& title, int left, int top, int w
 #ifdef _WIN32
     destroying_.store(false);
     render_pending_.store(false);
+    visible_state_.store(-1);
     window_dirty_ = {0, 0, 0, 0};
     initial_frame_rendered_ = false;
 #endif
@@ -322,7 +324,7 @@ bool OverlayWindow::createAt(const std::wstring& title, int left, int top, int w
         wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
         RegisterClassW(&wc);
     });
-    DWORD ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+    DWORD ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     if (click_through) {
         ex |= WS_EX_TRANSPARENT;
     }
@@ -333,7 +335,8 @@ bool OverlayWindow::createAt(const std::wstring& title, int left, int top, int w
         owner_thread_id_ = 0;
         return false;
     }
-    ShowWindow(hwnd_, SW_SHOW);
+    ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+    visible_state_.store(1);
     if (exclude_from_capture) {
         constexpr DWORD kWdaExcludeFromCapture = 0x00000011;
         if (!SetWindowDisplayAffinity(hwnd_, kWdaExcludeFromCapture)) {
@@ -355,10 +358,14 @@ bool OverlayWindow::createAt(const std::wstring& title, int left, int top, int w
 void OverlayWindow::show(bool visible) {
 #ifdef _WIN32
     if (hwnd_ && !destroying_.load()) {
+        const int target = visible ? 1 : 0;
+        if (visible_state_.exchange(target) == target) {
+            return;
+        }
         if (isOwnerThread()) {
-            ShowWindow(hwnd_, visible ? SW_SHOW : SW_HIDE);
-        } else {
-            PostMessageW(hwnd_, kOverlayShowMessage, visible ? 1 : 0, 0);
+            ShowWindow(hwnd_, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+        } else if (!PostMessageW(hwnd_, kOverlayShowMessage, visible ? 1 : 0, 0)) {
+            visible_state_.store(-1);
         }
     }
 #else
@@ -630,10 +637,14 @@ LRESULT CALLBACK OverlayWindow::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         break;
     case kOverlayShowMessage:
         if (self && !self->destroying_.load()) {
-            ShowWindow(hwnd, wp ? SW_SHOW : SW_HIDE);
+            const int latest = self->visible_state_.load();
+            const bool make_visible = latest >= 0 ? (latest != 0) : (wp != 0);
+            ShowWindow(hwnd, make_visible ? SW_SHOWNOACTIVATE : SW_HIDE);
             return 0;
         }
         break;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
     case WM_CLOSE:
         if (self) {
             self->destroying_.store(true);

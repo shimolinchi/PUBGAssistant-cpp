@@ -458,6 +458,13 @@ private:
             cached_dst_h_ = output_height;
             cached_stride_ = frame.stride;
         }
+        static constexpr std::array<float, 256> kByteToNormFloat = []() constexpr {
+            std::array<float, 256> lut{};
+            for (std::size_t i = 0; i < 256; ++i) {
+                lut[i] = static_cast<float>(i) * (1.0F / 255.0F);
+            }
+            return lut;
+        }();
         float* r_plane = input_tensor_.data();
         float* g_plane = r_plane + plane;
         float* b_plane = g_plane + plane;
@@ -469,9 +476,9 @@ private:
                 const std::size_t row_base = static_cast<std::size_t>(y) * output_width;
                 for (int x = 0; x < output_width; ++x) {
                     const auto* pixel = row + x_offsets[x];
-                    r_plane[row_base + x] = static_cast<float>(pixel[0]) * kInv255;
-                    g_plane[row_base + x] = static_cast<float>(pixel[1]) * kInv255;
-                    b_plane[row_base + x] = static_cast<float>(pixel[2]) * kInv255;
+                    r_plane[row_base + x] = kByteToNormFloat[pixel[0]];
+                    g_plane[row_base + x] = kByteToNormFloat[pixel[1]];
+                    b_plane[row_base + x] = kByteToNormFloat[pixel[2]];
                 }
             }
         } else {
@@ -480,9 +487,9 @@ private:
                 const std::size_t row_base = static_cast<std::size_t>(y) * output_width;
                 for (int x = 0; x < output_width; ++x) {
                     const auto* pixel = row + x_offsets[x];
-                    b_plane[row_base + x] = static_cast<float>(pixel[0]) * kInv255;
-                    g_plane[row_base + x] = static_cast<float>(pixel[1]) * kInv255;
-                    r_plane[row_base + x] = static_cast<float>(pixel[2]) * kInv255;
+                    b_plane[row_base + x] = kByteToNormFloat[pixel[0]];
+                    g_plane[row_base + x] = kByteToNormFloat[pixel[1]];
+                    r_plane[row_base + x] = kByteToNormFloat[pixel[2]];
                 }
             }
         }
