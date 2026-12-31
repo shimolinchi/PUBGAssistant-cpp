@@ -25,6 +25,7 @@ ElevationRadar::~ElevationRadar() {
 
 void ElevationRadar::clearObservation() {
     { std::lock_guard lock(mutex_); elevations_.clear(); published_layout_.reset(); }
+    render_generation_.fetch_add(1, std::memory_order_release);
     overlay_.clear();
 }
 void ElevationRadar::setEnabled(bool enabled) {
@@ -35,6 +36,7 @@ void ElevationRadar::setDisplay(bool display) {
     if (display_.exchange(display) == display) {
         return;
     }
+    render_generation_.fetch_add(1, std::memory_order_release);
     if (!display) {
         overlay_.clear();
     }
@@ -47,6 +49,7 @@ void ElevationRadar::setMarkerColors(std::vector<MarkerColor> colors) {
         colors_ = std::move(colors);
         ++colors_revision_; elevations_.clear(); published_layout_.reset();
     }
+    render_generation_.fetch_add(1, std::memory_order_release);
     overlay_.clear();
 }
 
@@ -69,7 +72,10 @@ void ElevationRadar::run() {
     std::shared_ptr<const RegionLayout> last_layout;
     std::vector<MarkerColor> colors;
     std::vector<cv::Scalar> color_bgrs;
+    std::vector<double> next_values;
     std::uint64_t last_colors_revision = 0;
+    std::uint64_t last_render_gen = 0;
+    bool drew_empty_overlay = false;
     cv::Mat hsv;
     cv::Mat mask;
     while (!worker_.stopRequested()) {
@@ -77,10 +83,11 @@ void ElevationRadar::run() {
         worker_.guardedStep([&] {
         const auto layout = regions_.layoutSnapshot();
         const auto rect = layout->region("elevation_region");
-        if (!rect) { clearObservation(); return; }
+        if (!rect) { clearObservation(); drew_empty_overlay = false; return; }
         if (layout != last_layout) {
             clearObservation();
             last_layout = layout;
+            drew_empty_overlay = false;
             matcher_.setScale(elevationTemplateScale(regions_));
         }
         if (!capture) capture = capture_factory_();
@@ -101,15 +108,14 @@ void ElevationRadar::run() {
                     color_bgrs.push_back(hexToBgr(col.hex));
                 }
                 last_colors_revision = colors_revision;
+                drew_empty_overlay = false;
             }
         }
         const bool show_overlay = display_.load(std::memory_order_relaxed);
-        ElevationMap next;
-        next.reserve(colors.size());
+        next_values.assign(colors.size(), 0.0);
         std::vector<OverlayCommand> cmds;
-        if (show_overlay) {
-            cmds.reserve(colors.size() * 2);
-        }
+        const int origin_dx = rect->left - regions_.screenLeft();
+        const int origin_dy = rect->top - regions_.screenTop();
         for (std::size_t idx = 0; idx < colors.size(); ++idx) {
             const auto& c = colors[idx];
             cv::inRange(hsv, c.lower_hsv, c.upper_hsv, mask);
@@ -117,32 +123,43 @@ void ElevationRadar::run() {
             const double best_y = match.y;
             if (best_y >= 0.0) {
                 const double ratio = best_y / std::max(1, rect->height);
-                next[c.name] = ratio;
+                next_values[idx] = ratio;
                 if (show_overlay) {
+                    if (cmds.empty()) {
+                        cmds.reserve(colors.size() * 2);
+                    }
                     constexpr double padding = 2.0;
-                    const double x1 = rect->left - regions_.screenLeft() + match.left - padding;
-                    const double y1 = rect->top - regions_.screenTop() + match.top - padding;
-                    const double x2 = rect->left - regions_.screenLeft() + match.right + padding;
-                    const double y2 = rect->top - regions_.screenTop() + match.bottom + padding;
+                    const double x1 = origin_dx + match.left - padding;
+                    const double y1 = origin_dy + match.top - padding;
+                    const double x2 = origin_dx + match.right + padding;
+                    const double y2 = origin_dy + match.bottom + padding;
                     const auto& color = color_bgrs[idx];
                     cmds.push_back({OverlayCommand::Type::Rect, x1, y1, x2, y2, 0, "", color, 0, 18, 70});
                     cmds.push_back({OverlayCommand::Type::Rect, x1, y1, x2, y2, 0, "", color, 2, 18, 220});
                 }
-            } else {
-                next[c.name] = 0.0;
             }
         }
         {
             std::lock_guard lock(mutex_);
             if (colors_revision != colors_revision_ || layout != regions_.layoutSnapshot()) return;
             published_layout_ = layout;
-            elevations_ = std::move(next);
+            for (std::size_t idx = 0; idx < colors.size(); ++idx) {
+                elevations_[colors[idx].name] = next_values[idx];
+            }
         }
+        const std::uint64_t render_gen = render_generation_.load(std::memory_order_acquire);
         if (show_overlay) {
-            overlay_.setCommands(std::move(cmds));
+            if (!cmds.empty() || !drew_empty_overlay || last_render_gen != render_gen) {
+                const bool is_empty = cmds.empty();
+                overlay_.setCommands(std::move(cmds));
+                drew_empty_overlay = is_empty;
+                last_render_gen = render_gen;
+            }
+        } else {
+            drew_empty_overlay = false;
         }
         overlay_.pumpMessages();
-        }, [&] { capture.reset(); clearObservation(); });
+        }, [&] { capture.reset(); clearObservation(); drew_empty_overlay = false; });
         if (!worker_.waitFor(std::chrono::milliseconds(sleepMsForFps(fps_, nowSeconds() - start)))) break;
     }
 }

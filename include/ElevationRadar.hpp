@@ -48,6 +48,7 @@ private:
     FrameCaptureFactory capture_factory_;
     std::shared_ptr<const RegionLayout> published_layout_;
     std::uint64_t colors_revision_ = 0;
+    std::atomic_uint64_t render_generation_{1};
     RecognitionThread worker_{"ElevationRadar"};
 
     // 外部依赖：配置提供颜色阈值和模板路径，RegionManager 提供 elevation_region。

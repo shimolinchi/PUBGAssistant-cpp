@@ -44,10 +44,11 @@ private:
     FrameCaptureFactory capture_factory_;
     std::shared_ptr<const RegionLayout> published_layout_;
     std::uint64_t colors_revision_ = 0;
+    std::atomic_uint64_t render_generation_{1};
     RecognitionThread worker_{"MinimapRadar"};
 
     // 将检测结果画到 overlay 上，主要用于调试和实时距离显示。
-    void draw(const std::vector<TargetPoint>& points, const Rect& rect);
+    void draw(const std::vector<TargetPoint>& points, const std::vector<cv::Scalar>& point_bgrs, const Rect& rect);
 
     // 外部依赖：配置提供颜色/模板路径，RegionManager 提供 minimap_region 和屏幕尺寸。
     Config& config_;

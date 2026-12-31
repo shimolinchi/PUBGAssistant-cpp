@@ -124,12 +124,14 @@ std::pair<std::string, double> WeaponIconModel::classify(const cv::Mat& bgr) con
     // computing identical 5x5 correlation + bias + ReLU + 4x4 max pooling across all 24 channels.
     cv::copyMakeBorder(small, padded, 2, 2, 2, 2, cv::BORDER_CONSTANT, 0.0);
     col_patches.create(height * width, 25, CV_32F);
+    const float* padded_base = padded.ptr<float>(0);
+    const std::size_t padded_stride = padded.step1();
+    float* patch = col_patches.ptr<float>(0);
     for (int y = 0; y < height; ++y) {
-        for (int x = 0; x < width; ++x) {
-            float* patch = col_patches.ptr<float>(y * width + x);
-            for (int ky = 0; ky < 5; ++ky) {
-                const float* row = padded.ptr<float>(y + ky) + x;
-                std::copy_n(row, 5, patch + ky * 5);
+        for (int x = 0; x < width; ++x, patch += 25) {
+            const float* src_row = padded_base + static_cast<std::size_t>(y) * padded_stride + x;
+            for (int ky = 0; ky < 5; ++ky, src_row += padded_stride) {
+                std::copy_n(src_row, 5, patch + ky * 5);
             }
         }
     }
@@ -139,6 +141,8 @@ std::pair<std::string, double> WeaponIconModel::classify(const cv::Mat& bgr) con
     features.create(1, channels * pooled_area, CV_32F);
     float* dst = features.ptr<float>();
     const float* bias_ptr = offsets_.ptr<float>(0);
+    const float* conv_base = conv_out.ptr<float>(0);
+    const std::size_t conv_stride = conv_out.step1();
     constexpr int pooled_cols = width / pool;
     constexpr int pooled_rows = height / pool;
     for (int py = 0; py < pooled_rows; ++py) {
@@ -148,7 +152,7 @@ std::pair<std::string, double> WeaponIconModel::classify(const cv::Mat& bgr) con
             for (int dy = 0; dy < pool; ++dy) {
                 const int row_base = (py * pool + dy) * width + px * pool;
                 for (int dx = 0; dx < pool; ++dx) {
-                    const float* row = conv_out.ptr<float>(row_base + dx);
+                    const float* row = conv_base + static_cast<std::size_t>(row_base + dx) * conv_stride;
                     for (int c = 0; c < channels; ++c) {
                         peaks[static_cast<std::size_t>(c)] =
                             std::max(peaks[static_cast<std::size_t>(c)], row[c]);
@@ -165,11 +169,24 @@ std::pair<std::string, double> WeaponIconModel::classify(const cv::Mat& bgr) con
     cv::gemm(features, hidden_weights_, 1, hidden_bias_, 1, activation, cv::GEMM_2_T);
     cv::max(activation, 0, activation);
     cv::gemm(activation, output_weights_, 1, output_bias_, 1, logits, cv::GEMM_2_T);
-    cv::Point best;
-    double highest;
-    cv::minMaxLoc(logits, nullptr, &highest, nullptr, &best);
-    cv::exp(logits - highest, logits);
-    const double confidence = 1.0 / cv::sum(logits)[0];
-    return {best.x > 0 && confidence >= 0.80 ? names_[best.x] : std::string{}, confidence};
+
+    const int class_count = logits.cols;
+    if (class_count <= 0) return {};
+    const float* logit_ptr = logits.ptr<float>(0);
+    int best_idx = 0;
+    float highest = logit_ptr[0];
+    for (int i = 1; i < class_count; ++i) {
+        if (logit_ptr[i] > highest) {
+            highest = logit_ptr[i];
+            best_idx = i;
+        }
+    }
+    double exp_sum = 0.0;
+    for (int i = 0; i < class_count; ++i) {
+        exp_sum += static_cast<double>(std::exp(logit_ptr[i] - highest));
+    }
+    const double confidence = exp_sum > 0.0 ? (1.0 / exp_sum) : 0.0;
+    return {best_idx > 0 && confidence >= 0.80 ? names_[static_cast<std::size_t>(best_idx)] : std::string{},
+            confidence};
 }
 } // namespace pubg

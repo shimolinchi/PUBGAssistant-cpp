@@ -112,7 +112,7 @@ WeaponDetector::Match WeaponDetector::identifyOnce(IFrameCapture& capture, IconM
     }
 
 
-    std::string best;
+    const std::string* best_name = nullptr;
     double best_score = 0.0;
     const std::string* cached_name = nullptr;
     bool cached_allowed = false;
@@ -132,13 +132,13 @@ WeaponDetector::Match WeaponDetector::identifyOnce(IFrameCapture& capture, IconM
         cv::minMaxLoc(res, nullptr, &max_val);
         if (std::isfinite(max_val) && max_val > best_score) {
             best_score = max_val;
-            best = tpl.name;
+            best_name = &tpl.name;
         }
     }
     if (layout != regions_.layoutSnapshot()) return {"", 0.0};
-    const double th = best == "Grenade" ? 0.70 : threshold_;
-    if (!best.empty() && best_score >= th) {
-        return {best, best_score, true};
+    const double th = (best_name && *best_name == "Grenade") ? 0.70 : threshold_;
+    if (best_name && best_score >= th) {
+        return {*best_name, best_score, true};
     }
     return {"", best_score, true};
 }
