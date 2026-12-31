@@ -18,6 +18,14 @@ from train.weapon_icons.train_mobile import model_for
 from train.weapon_icons.train_weapon_icons import dataset, feature, sample
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def real_samples(manifest, allowed_splits, labels, size):
     label_ids = {name: idx for idx, name in enumerate(labels)}
     with manifest.open(encoding="utf-8-sig", newline="") as stream:
@@ -157,6 +165,7 @@ def main():
     for epoch in range(1, epochs + 1):
         start = time.monotonic()
         loss_sum = torch.zeros((), device=device)
+        seen_samples = 0
         net.train()
         for ids in torch.randperm(len(y), device=y.device).split(args.batch_size):
             if len(ids) < 2:
@@ -167,12 +176,14 @@ def main():
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=args.bf16):
                 loss = nn.functional.cross_entropy(net(batch_x), batch_y, label_smoothing=.015)
             loss_sum += loss.detach() * len(ids)
+            seen_samples += len(ids)
             loss.backward()
             opt.step()
         schedule.step()
         net.eval()
+        mean_loss = float(loss_sum) / max(1, seen_samples)
         if not validations:
-            print(f"epoch={epoch} loss={float(loss_sum)/len(y):.5f} seconds={time.monotonic()-start:.2f}", flush=True)
+            print(f"epoch={epoch} loss={mean_loss:.5f} seconds={time.monotonic()-start:.2f}", flush=True)
             continue
         scores = []
         with torch.inference_mode():
@@ -191,7 +202,7 @@ def main():
             torch.save(dict(epoch=epoch, weights=best_weights, validation=scores), candidate)
             candidate.replace(args.output.with_suffix(".best.pth"))
         print(f"epoch={epoch} validation(real,synthetic)={scores} selected={best_epoch}", flush=True)
-        print(f"loss={float(loss_sum)/len(y):.5f} seconds={time.monotonic()-start:.2f}", flush=True)
+        print(f"loss={mean_loss:.5f} seconds={time.monotonic()-start:.2f}", flush=True)
         if args.patience and epoch - best_epoch >= args.patience:
             break
     if validations:
@@ -210,9 +221,9 @@ def main():
         synthetic_per_class=args.synthetic_per_class,
         real_train=real_count, synthetic_train=synthetic_count, real_validation=val_counts[0], synthetic_validation=val_counts[1],
         selection="validation" if validations else "final_epoch",
-        labels=labels, threshold=args.threshold, prior_sha256=hashlib.sha256(args.prior.read_bytes()).hexdigest(),
-        split_sha256=hashlib.sha256(args.split.read_bytes()).hexdigest(),
-        sha256=hashlib.sha256(args.output.read_bytes()).hexdigest()), indent=2), encoding="utf-8")
+        labels=labels, threshold=args.threshold, prior_sha256=_sha256_file(args.prior),
+        split_sha256=_sha256_file(args.split),
+        sha256=_sha256_file(args.output)), indent=2), encoding="utf-8")
     tmp_meta.replace(meta_path)
 
 

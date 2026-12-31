@@ -95,7 +95,9 @@ def generate(row, output):
         dest = folder / f"{original.stem}_a{index+1:02}.png"
         ok, data = cv2.imencode(".png", variant, [cv2.IMWRITE_PNG_COMPRESSION, 1])
         if not ok: raise ValueError(dest)
-        dest.write_bytes(data.tobytes())
+        tmp_dest = dest.with_name(f"{dest.name}.tmp")
+        tmp_dest.write_bytes(data.tobytes())
+        tmp_dest.replace(dest)
         result.append(dict(path=str(dest.resolve()), label=row["label"], session=row["session"],
                            split=row["split"]+"_aug", pixel_sha256=digest))
     return result
