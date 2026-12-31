@@ -35,12 +35,17 @@ void RegionCalibrationOverlay::paintEvent(QPaintEvent*) {
     if (mode_ == Mode::Scale) {
         p.drawLine(start_, current_);
     } else {
-        QRect r(start_, current_);
+        QPoint end = current_;
         if (force_square_) {
-            int side = std::max(std::abs(r.width()), std::abs(r.height()));
-            r = QRect(start_, QPoint(start_.x() + (r.width() >= 0 ? side : -side), start_.y() + (r.height() >= 0 ? side : -side)));
+            const int dx = current_.x() - start_.x();
+            const int dy = current_.y() - start_.y();
+            const int side = std::max(std::abs(dx), std::abs(dy));
+            end = QPoint(start_.x() + (dx >= 0 ? side : -side),
+                         start_.y() + (dy >= 0 ? side : -side));
         }
-        p.drawRect(r.normalized());
+        const QRect box(QPoint(std::min(start_.x(), end.x()), std::min(start_.y(), end.y())),
+                        QPoint(std::max(start_.x(), end.x()), std::max(start_.y(), end.y())));
+        p.drawRect(box);
     }
 }
 

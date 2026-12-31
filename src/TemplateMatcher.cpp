@@ -272,7 +272,7 @@ std::vector<cv::Mat> TemplateMatcher::loadScaledAlphaBinaryTemplates(const std::
 std::pair<std::string, double> TemplateMatcher::matchGray(
     const cv::Mat& roi_gray,
     const std::unordered_map<std::string, std::vector<cv::Mat>>& templates) {
-    std::string best;
+    const std::string* best_name = nullptr;
     double best_score = 0.0;
     thread_local cv::Mat res;
     for (const auto& [name, list] : templates) {
@@ -282,20 +282,24 @@ std::pair<std::string, double> TemplateMatcher::matchGray(
             }
             cv::matchTemplate(roi_gray, tpl, res, cv::TM_CCOEFF_NORMED);
             double max_val = 0.0;
-            cv::minMaxLoc(res, nullptr, &max_val);
+            if (res.rows == 1 && res.cols == 1) {
+                max_val = static_cast<double>(*res.ptr<float>(0));
+            } else {
+                cv::minMaxLoc(res, nullptr, &max_val);
+            }
             if (std::isfinite(max_val) && max_val > best_score) {
                 best_score = max_val;
-                best = name;
+                best_name = &name;
             }
         }
     }
-    return {best, best_score};
+    return {best_name ? *best_name : std::string{}, best_score};
 }
 
 std::pair<std::string, double> TemplateMatcher::matchMasked(
     const cv::Mat& roi_bgr,
     const std::unordered_map<std::string, std::vector<MaskedTemplate>>& templates) {
-    std::string best;
+    const std::string* best_name = nullptr;
     double best_score = 0.0;
     thread_local cv::Mat res;
     for (const auto& [name, list] : templates) {
@@ -309,14 +313,18 @@ std::pair<std::string, double> TemplateMatcher::matchMasked(
                 cv::matchTemplate(roi_bgr, tpl.image, res, cv::TM_CCOEFF_NORMED, tpl.mask);
             }
             double max_val = 0.0;
-            cv::minMaxLoc(res, nullptr, &max_val);
+            if (res.rows == 1 && res.cols == 1) {
+                max_val = static_cast<double>(*res.ptr<float>(0));
+            } else {
+                cv::minMaxLoc(res, nullptr, &max_val);
+            }
             if (std::isfinite(max_val) && max_val > best_score) {
                 best_score = max_val;
-                best = name;
+                best_name = &name;
             }
         }
     }
-    return {best, best_score};
+    return {best_name ? *best_name : std::string{}, best_score};
 }
 
 } // namespace pubg

@@ -85,6 +85,21 @@ int main(int argc,char** argv) {
         require(changed && regions.getRealRegion("manual_region")==pubg::Rect{1935,-210,31,31},
             "manual overlay applied wrong mixed-DPI origin or extra pixel");
         QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+
+        // Verify force_square left-by-1px drag preview and saved rectangle agree (dx = -1 < 0 must extend left, not flip right).
+        auto* sq_overlay=new pubg::ui::RegionCalibrationOverlay(regions,"square_region",
+            pubg::ui::RegionCalibrationOverlay::Mode::Region,true);
+        bool sq_changed=false;QObject::connect(sq_overlay,&pubg::ui::RegionCalibrationOverlay::calibrationClosed,[&](bool value){sq_changed=value;});
+        QMouseEvent sq_press(QEvent::MouseButtonPress,QPointF(50,20),QPointF(50,20),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+        QMouseEvent sq_move(QEvent::MouseMove,QPointF(49,40),QPointF(49,40),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+        QMouseEvent sq_release(QEvent::MouseButtonRelease,QPointF(49,40),QPointF(49,40),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+        QApplication::sendEvent(sq_overlay,&sq_press);
+        QApplication::sendEvent(sq_overlay,&sq_move);
+        (void)sq_overlay->grab();
+        QApplication::sendEvent(sq_overlay,&sq_release);
+        require(sq_changed && regions.getRealRegion("square_region")==pubg::Rect{1965,-210,31,31},
+            "force_square left-drag flipped sign or mismatched physical rectangle");
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
         std::cout<<"Calibration UI strategy injection, draft/save/failure, reopen and mixed-DPI drag passed\n";
         return 0;
     } catch(const std::exception& error) {std::cerr<<error.what()<<'\n';return 1;}
