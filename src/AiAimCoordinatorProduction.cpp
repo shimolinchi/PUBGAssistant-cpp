@@ -2,6 +2,7 @@
 
 #include "AiAimCoordinator.hpp"
 #include "AiAimRuntimePreflight.hpp"
+#include "IconScreenCapture.hpp"
 #include "RegionManager.hpp"
 #include "ResourcePaths.hpp"
 #include "pubg_ai_aim/WindowsAdapters.hpp"
@@ -13,6 +14,30 @@ namespace pubg {
 namespace {
 
 using namespace pubg::ai_aim;
+
+class LeasedDxgiFrameSource final : public IFrameSource {
+public:
+    LeasedDxgiFrameSource(
+        std::shared_ptr<void> dxgi_session_lease,
+        std::unique_ptr<IFrameSource> inner)
+        : dxgi_session_lease_(std::move(dxgi_session_lease)),
+          inner_(std::move(inner)) {}
+
+    ~LeasedDxgiFrameSource() override {
+        // Release DxgiFrameSource's IDXGIOutputDuplication BEFORE returning
+        // the per-process output duplication slot back to IconScreenCapture.
+        inner_.reset();
+        dxgi_session_lease_.reset();
+    }
+
+    CaptureStatus capture(Frame& frame, std::stop_token stop) override {
+        return inner_->capture(frame, stop);
+    }
+
+private:
+    std::shared_ptr<void> dxgi_session_lease_;
+    std::unique_ptr<IFrameSource> inner_;
+};
 
 void throwIfInitializationStopped(const std::stop_token stop) {
     if (stop.stop_requested()) {
@@ -81,7 +106,11 @@ AiAimCoordinator::ModuleFactory makeProductionModuleFactory(
         detector_config.decoder = aim_config.detector;
         detector_config.compatibility = aim_config.compatibility;
 
-        auto frame_source = makeDxgiFrameSource(capture_config);
+        auto dxgi_session_lease = acquireExclusiveDxgiOutputSession();
+        auto raw_frame_source = makeDxgiFrameSource(capture_config);
+        auto frame_source = std::make_unique<LeasedDxgiFrameSource>(
+            std::move(dxgi_session_lease),
+            std::move(raw_frame_source));
         throwIfInitializationStopped(stop);
         auto detector = makeOrtDmlDetector(detector_config);
         throwIfInitializationStopped(stop);

@@ -821,11 +821,23 @@ void testDetectorConfigSyncAndBackendStatus() {
     auto state = std::make_shared<InternalProbeState>();
     state->pending_frames.store(1);
     auto sink = std::make_shared<RecordingSink>();
+    aim::AimModule external_module(config, sink);
+    CHECK(external_module.detectorBackend() == "external");
+
     aim::AimModule module(
         config,
         std::make_unique<ProbeFrameSource>(state),
         std::make_unique<ProbeDetector>(state),
         sink);
+    CHECK(module.detectorBackend() == "probe");
+    // Repeated identical blocked/allowed updateActivation calls must be safe no-ops.
+    aim::ActivationState blocked1;
+    blocked1.enabled = true;
+    blocked1.game_foreground = false;
+    module.updateActivation(blocked1);
+    blocked1.blocking_ui_open = true;
+    module.updateActivation(blocked1);
+    module.updateActivation(enabledActivation());
     module.updateActivation(enabledActivation());
     CHECK(module.start());
     CHECK(waitUntil(

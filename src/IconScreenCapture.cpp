@@ -69,14 +69,42 @@ cv::Mat iconSrgbFromScRgb(const cv::Mat& rgbaHalf, float sdrWhiteScale) {
     }();
     const float* fp16_lut = halfFloatLut().data();
     const float invWhite = 1.0f / sdrWhiteScale;
+    struct CachedDirectLut {
+        float white_scale = -1.0f;
+        std::uint16_t knee = 0;
+        std::array<uchar, 0x7C00> lut{};
+    };
+    thread_local CachedDirectLut direct_cache;
+    if (direct_cache.white_scale != sdrWhiteScale) {
+        std::uint16_t knee = 0;
+        for (std::uint32_t h = 0; h < direct_cache.lut.size(); ++h) {
+            const float v = fp16_lut[h] * invWhite;
+            if (v <= 0.9f) {
+                knee = static_cast<std::uint16_t>(h);
+            }
+            const float clamped = std::clamp(v, 0.0f, 1.0f);
+            direct_cache.lut[h] = srgb[static_cast<std::size_t>(clamped * 8192.0f + 0.5f)];
+        }
+        direct_cache.knee = knee;
+        direct_cache.white_scale = sdrWhiteScale;
+    }
+    const std::uint16_t knee = direct_cache.knee;
+    const uchar* direct_lut = direct_cache.lut.data();
     cv::Mat bgr(rgbaHalf.size(), CV_8UC3);
     for (int y = 0; y < rgbaHalf.rows; ++y) {
         const auto* src = reinterpret_cast<const std::uint16_t*>(rgbaHalf.ptr(y));
         auto* out = bgr.ptr<cv::Vec3b>(y);
         for (int x = 0; x < rgbaHalf.cols; ++x) {
-            const float r = fp16_lut[src[x * 4 + 0]] * invWhite;
-            const float g = fp16_lut[src[x * 4 + 1]] * invWhite;
-            const float b = fp16_lut[src[x * 4 + 2]] * invWhite;
+            const std::uint16_t hr = src[x * 4 + 0];
+            const std::uint16_t hg = src[x * 4 + 1];
+            const std::uint16_t hb = src[x * 4 + 2];
+            if (hr <= knee && hg <= knee && hb <= knee) {
+                out[x] = cv::Vec3b(direct_lut[hb], direct_lut[hg], direct_lut[hr]);
+                continue;
+            }
+            const float r = fp16_lut[hr] * invWhite;
+            const float g = fp16_lut[hg] * invWhite;
+            const float b = fp16_lut[hb] * invWhite;
             const float rgb[3] = {r, g, b};
             // Preserve SDR midtones and hue. Roll off only the brightest tenth and HDR highlights.
             const float peak = std::max({r, g, b});
@@ -132,10 +160,19 @@ struct Desktop {
     std::chrono::steady_clock::time_point refresh{};
     Rect previous{};
     cv::Mat last;
+    std::size_t yield_count = 0;
+
+    void releaseDuplicationLocked() noexcept {
+        duplication.Reset();
+        staging.Reset();
+        last.release();
+        previous = {};
+    }
 
     void reset() {
-        staging.Reset(); duplication.Reset(); context.Reset(); device.Reset(); output.Reset(); factory.Reset();
-        monitor = nullptr; last.release(); previous = {};
+        releaseDuplicationLocked();
+        context.Reset(); device.Reset(); output.Reset(); factory.Reset();
+        monitor = nullptr;
     }
 
     void select(HMONITOR target) {
@@ -200,8 +237,9 @@ struct Desktop {
         }
         check(result, "AcquireNextFrame");
         ScopeExit release([&] { duplication->ReleaseFrame(); });
-        if (info.LastPresentTime.QuadPart == 0 && !last.empty() && previous == rect) {
-            return last.clone();
+        if (!resource || (info.LastPresentTime.QuadPart == 0 && !last.empty() && previous == rect)) {
+            if (!last.empty() && previous == rect) return last.clone();
+            return sdrFallback.grabBgr(rect);
         }
         ComPtr<ID3D11Texture2D> texture;
         check(resource.As(&texture), "Desktop texture");
@@ -262,16 +300,39 @@ public:
         if (!target) return {};
         {
             std::lock_guard lock(desktop_->mutex);
-            try {
-                desktop_->select(target);
-                if (desktop_->hdr) {
-                    return desktop_->grab(rect, sdr_);
-                }
-            } catch (...) { desktop_->reset(); throw; }
+            if (desktop_->yield_count == 0) {
+                try {
+                    desktop_->select(target);
+                    if (desktop_->hdr) {
+                        return desktop_->grab(rect, sdr_);
+                    }
+                } catch (...) { desktop_->reset(); throw; }
+            }
         }
         return sdr_.grabBgr(rect);
     }
 };
 }
 std::unique_ptr<IFrameCapture> makeIconScreenCapture() { return std::make_unique<IconCapture>(); }
+
+std::shared_ptr<void> acquireExclusiveDxgiOutputSession() {
+    auto desktop = sharedDesktop();
+    {
+        std::lock_guard lock(desktop->mutex);
+        ++desktop->yield_count;
+        desktop->releaseDuplicationLocked();
+    }
+    return std::shared_ptr<void>(nullptr, [desktop = std::move(desktop)](void*) noexcept {
+        std::lock_guard lock(desktop->mutex);
+        if (desktop->yield_count > 0) {
+            --desktop->yield_count;
+        }
+    });
+}
+
+bool isDxgiOutputSessionYielded() noexcept {
+    auto desktop = sharedDesktop();
+    std::lock_guard lock(desktop->mutex);
+    return desktop->yield_count > 0;
+}
 } // namespace pubg
