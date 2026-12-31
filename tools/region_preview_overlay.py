@@ -30,6 +30,7 @@ WS_EX_TRANSPARENT = 0x00000020
 WS_EX_LAYERED = 0x00080000
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
@@ -255,7 +256,7 @@ def make_clickthrough(window: tk.Toplevel) -> None:
         set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
         set_long.restype = ctypes.c_ssize_t
         style = int(get_long(hwnd, GWL_EXSTYLE))
-        style |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+        style |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
         set_long(hwnd, GWL_EXSTYLE, style)
     except Exception:
         pass

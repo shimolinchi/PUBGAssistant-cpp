@@ -2,6 +2,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import threading
 import requests
 import cv2
 import numpy as np
@@ -17,13 +18,20 @@ def main():
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    revision = requests.get("https://api.github.com/repos/pubg/api-assets/commits/master", timeout=15)
+    tls = threading.local()
+    def get_session():
+        s = getattr(tls, "session", None)
+        if s is None:
+            s = requests.Session()
+            tls.session = s
+        return s
+    revision = get_session().get("https://api.github.com/repos/pubg/api-assets/commits/master", timeout=15)
     revision.raise_for_status()
     sha = revision.json()["sha"]
     def fetch(folder):
         name = ALIASES.get(folder.name, folder.name)
         url = f"https://raw.githubusercontent.com/pubg/api-assets/{sha}/Assets/Icons/Item/Weapon/Main/Item_Weapon_{name}_C.png"
-        response = requests.get(url, timeout=20)
+        response = get_session().get(url, timeout=20)
         if response.status_code == 404:
             return
         response.raise_for_status()
@@ -33,10 +41,16 @@ def main():
         ok, encoded = cv2.imencode(".png", img[:, :, 3])
         if not ok:
             raise ValueError(name)
-        (args.output / (folder.name + ".png")).write_bytes(encoded.tobytes())
+        dest = args.output / (folder.name + ".png")
+        tmp_dest = dest.with_name(f"{dest.name}.tmp")
+        tmp_dest.write_bytes(encoded.tobytes())
+        tmp_dest.replace(dest)
     with ThreadPoolExecutor(6) as pool:
         list(pool.map(fetch, (p for p in args.templates.iterdir() if p.is_dir())))
-    (args.output/"SOURCE.txt").write_text(f"https://github.com/pubg/api-assets/tree/{sha}/Assets/Icons/Item/Weapon/Main\n",encoding="utf8")
+    src_file = args.output / "SOURCE.txt"
+    tmp_src = src_file.with_name("SOURCE.txt.tmp")
+    tmp_src.write_text(f"https://github.com/pubg/api-assets/tree/{sha}/Assets/Icons/Item/Weapon/Main\n", encoding="utf-8")
+    tmp_src.replace(src_file)
     print(len(list(args.output.glob("*.png"))), "official silhouettes")
 
 if __name__=="__main__":
