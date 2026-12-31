@@ -54,13 +54,13 @@ class SpecialAssistants {
 
     void run();
     AssistDisplayStyle resolveDisplayStyle(CachedDisplayConfig& cache, int fallback_text_size) const;
-    void drawRocket(const DistanceMap& dists, const std::unordered_map<std::string, std::string>& hex,
+    void drawRocket(const DistanceMap& dists, const std::unordered_map<std::string, cv::Scalar>& bgr_map,
                     const AssistDisplayStyle& style, std::vector<OverlayCommand>& cmds);
     enum class ScopedWeapon { Vss, Crossbow };
     void drawScopedRuler(ScopedWeapon weapon, CrosshairTracker& tracker, const DistanceMap& dists,
-                         const std::unordered_map<std::string, std::string>& hex, const AssistDisplayStyle& style,
+                         const std::unordered_map<std::string, cv::Scalar>& bgr_map, const AssistDisplayStyle& style,
                          std::vector<OverlayCommand>& cmds);
-    void drawCenterNotice(const std::string& text, const std::string& color_hex,
+    void drawCenterNotice(const std::string& text, const cv::Scalar& bgr,
                           std::vector<OverlayCommand>& cmds) const;
     void drawDistancePanelRow(const DistanceMap& dists, const ElevationMap& elevs,
                               const std::array<cv::Scalar, 4>& panel_bgr, const AssistDisplayStyle& style,

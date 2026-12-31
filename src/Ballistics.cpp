@@ -76,6 +76,11 @@ std::optional<double> Ballistics::crossbowDrop(double distance) const {
 }
 double Ballistics::throwableElevationRatio(double distance, int mode) const { return snapshot()->elevations[modeIndex(mode)].sample(distance); }
 double Ballistics::throwableCookTime(double distance, int mode) const { return snapshot()->times[modeIndex(mode)].sample(distance); }
+std::pair<double, double> Ballistics::throwableElevationAndCook(double distance, int mode) const {
+    const auto data = snapshot();
+    const int idx = modeIndex(mode);
+    return {data->elevations[idx].sample(distance), data->times[idx].sample(distance)};
+}
 double Ballistics::mortarTrueDistance(double horizontal, double elevation) const {
     if (!std::isfinite(horizontal) || !std::isfinite(elevation)) return 0;
     if (horizontal <= 0) return horizontal;

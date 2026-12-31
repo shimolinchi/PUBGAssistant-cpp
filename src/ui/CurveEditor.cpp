@@ -322,19 +322,20 @@ void CurveEditor::paintEvent(QPaintEvent*) {
         p.drawText(QRectF(0, pr.top() - 28, pr.left() - 4, 18),
                    Qt::AlignRight | Qt::AlignVCenter, left_axis_label_);
     }
+    static const QColor kRightAxisColor(0xEA, 0x58, 0x0C);
     if (has_right_axis) {
         const double right_step = fractionalTickStep(right_min_y, right_max_y, 12);
         const double first_right_tick = std::ceil(right_min_y / right_step) * right_step;
         for (double value = first_right_tick; value <= right_max_y + right_step * 0.25; value += right_step) {
             const double y = pr.bottom() - (value - right_min_y) / (right_max_y - right_min_y) * pr.height();
             if (y < pr.top() - 0.5 || y > pr.bottom() + 0.5) continue;
-            p.setPen(QColor("#EA580C"));
+            p.setPen(kRightAxisColor);
             p.setFont(tick_font);
             p.drawText(QRectF(pr.right() + 6, y - 9, width() - pr.right() - 8, 18),
                        Qt::AlignLeft | Qt::AlignVCenter, QString::number(value, 'f', right_step < 1.0 ? 2 : 0));
         }
         if (!right_axis_label_.isEmpty()) {
-            p.setPen(QColor("#EA580C"));
+            p.setPen(kRightAxisColor);
             p.setFont(tick_font);
             p.drawText(QRectF(pr.right() + 6, pr.top() - 28, width() - pr.right() - 8, 18),
                        Qt::AlignLeft | Qt::AlignVCenter, right_axis_label_);
@@ -357,7 +358,7 @@ void CurveEditor::paintEvent(QPaintEvent*) {
     p.setPen(QPen(axis_color_, 2));
     p.drawRect(pr);
     if (has_right_axis) {
-        p.setPen(QPen(QColor("#EA580C"), 2));
+        p.setPen(QPen(kRightAxisColor, 2));
         p.drawLine(QPointF(pr.right(), pr.top()), QPointF(pr.right(), pr.bottom()));
     }
 
@@ -380,25 +381,31 @@ void CurveEditor::paintEvent(QPaintEvent*) {
         legend_x += 16 + text_w + 22;
     }
 
-    for (const auto& c : curves_) {
+    const QPen outline_pen(point_outline_color_, 3);
+    const QPen selected_pen(QColor(0xFA, 0xCC, 0x15), 3);
+    const QPen unselected_pen(axis_color_, 1);
+    const bool has_selection = !selected_points_.empty();
+    for (int ci = 0; ci < static_cast<int>(curves_.size()); ++ci) {
+        const auto& c = curves_[static_cast<size_t>(ci)];
         if (!c.xs || !c.ys) continue;
-        QPolygonF poly;
         const size_t n = std::min(c.xs->size(), c.ys->size());
-        const auto [curve_min_y, curve_max_y] = yRangeForCurve(static_cast<int>(&c - &curves_[0]), min_y, max_y);
+        QPolygonF poly;
+        poly.reserve(static_cast<qsizetype>(n));
+        const auto [curve_min_y, curve_max_y] = yRangeForCurve(ci, min_y, max_y);
         for (size_t i = 0; i < n; ++i) poly << toScreen((*c.xs)[i], (*c.ys)[i], min_x, max_x, curve_min_y, curve_max_y);
         p.setPen(QPen(c.color, 2));
         p.setBrush(Qt::NoBrush);
         p.drawPolyline(poly);
-        p.setPen(QPen(point_outline_color_, 3));
+        p.setPen(outline_pen);
         p.setBrush(c.color);
         for (int i = 0; i < poly.size(); ++i) {
             const auto& pt = poly[i];
             p.drawEllipse(pt, 5, 5);
-            p.setPen(QPen(isSelected(static_cast<int>(&c - &curves_[0]), i) ? QColor("#FACC15") : axis_color_,
-                          isSelected(static_cast<int>(&c - &curves_[0]), i) ? 3 : 1));
-            p.drawEllipse(pt, isSelected(static_cast<int>(&c - &curves_[0]), i) ? 7 : 5,
-                          isSelected(static_cast<int>(&c - &curves_[0]), i) ? 7 : 5);
-            p.setPen(QPen(point_outline_color_, 3));
+            const bool selected = has_selection && isSelected(ci, i);
+            p.setPen(selected ? selected_pen : unselected_pen);
+            const qreal radius = selected ? 7.0 : 5.0;
+            p.drawEllipse(pt, radius, radius);
+            p.setPen(outline_pen);
         }
     }
 }

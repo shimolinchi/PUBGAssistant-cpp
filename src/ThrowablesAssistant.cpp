@@ -18,6 +18,15 @@ std::string oneDecimal(double value) {
     return ec == std::errc{} ? std::string(buf.data(), static_cast<std::size_t>(end - buf.data())) : "0.0";
 }
 
+std::string metersLabel(double dist) {
+    std::array<char, 24> buf{};
+    const int meters = static_cast<int>(std::round(dist));
+    const auto [end, ec] = std::to_chars(buf.data(), buf.data() + buf.size() - 1, meters);
+    if (ec != std::errc{}) return std::to_string(meters) + "m";
+    *end = 'm';
+    return std::string(buf.data(), static_cast<std::size_t>((end + 1) - buf.data()));
+}
+
 
 
 int configuredKey(const Config& config, const char* name, const char* fallback) {
@@ -271,13 +280,14 @@ void ThrowablesAssistant::drawWarningBox(const std::string& text) {
     const double box_h = 42.0;
     const double box_x = regions_.screenWidth() / 2.0 - box_w / 2.0;
     const double box_y = regions_.screenHeight() * 0.8 - box_h;
-    const auto bgr = hexToBgr("#E74C3C");
+    static const cv::Scalar bgr(0x3C, 0x4C, 0xE7);
+    static const cv::Scalar white(255, 255, 255);
     overlay_.setCommands({OverlayCommand{OverlayCommand::Type::RoundedRect, box_x, box_y, box_x + box_w, box_y + box_h,
                                          10, "", bgr, 0, 18, 89},
                           OverlayCommand{OverlayCommand::Type::RoundedRect, box_x, box_y, box_x + box_w, box_y + box_h,
                                          10, "", bgr, 2, 18, 204},
                           OverlayCommand{OverlayCommand::Type::TextCenter, box_x, box_y, box_x + box_w, box_y + box_h,
-                                         0, text, hexToBgr("#FFFFFF"), 1, 18, 255}});
+                                         0, text, white, 1, 18, 255}});
     overlay_.pumpMessages();
 }
 
@@ -374,8 +384,7 @@ void ThrowablesAssistant::render() {
             continue;
 
         const int mode_index = throwableMode(dist, settings);
-        const double ratio = ballistics_.throwableElevationRatio(dist, mode_index);
-        const double cook = ballistics_.throwableCookTime(dist, mode_index);
+        const auto [ratio, cook] = ballistics_.throwableElevationAndCook(dist, mode_index);
         if (!std::isfinite(ratio) || ratio <= 0.0 || !std::isfinite(cook) || cook <= 0.0) {
             continue;
         }
@@ -384,7 +393,7 @@ void ThrowablesAssistant::render() {
         const auto& bgr = color_bgr[i];
         cmds.push_back({OverlayCommand::Type::Line, cx - 30, y, cx + 30, y, 0, "", bgr, 1});
         cmds.push_back({OverlayCommand::Type::Text, cx + 34, y - 10, 0, 0, 0,
-                        std::to_string(static_cast<int>(std::round(dist))) + "m", bgr, 1,
+                        metersLabel(dist), bgr, 1,
                         text_size, text_alpha});
 
         const double clamped_cook = std::clamp(cook, 0.0, total_time);
@@ -397,7 +406,9 @@ void ThrowablesAssistant::render() {
         const double vlen = std::max(1.0, std::hypot(vx, vy));
         cmds.push_back({OverlayCommand::Type::Line, mark_x - 2.0, mark_y, mark_x - 2.0 + vx / vlen * pointer_len,
                         mark_y + vy / vlen * pointer_len, 0, "", bgr, 2});
-        cmds.push_back({OverlayCommand::Type::Text, mark_x + 10, mark_y - 7, 0, 0, 0, oneDecimal(cook) + "s", bgr, 1,
+        std::string secs = oneDecimal(cook);
+        secs.push_back('s');
+        cmds.push_back({OverlayCommand::Type::Text, mark_x + 10, mark_y - 7, 0, 0, 0, std::move(secs), bgr, 1,
                         text_size, text_alpha});
         ++drawn;
     }

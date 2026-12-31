@@ -12,11 +12,25 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <numbers>
 
 namespace pubg {
 
 namespace {
+const cv::Scalar kWhiteBgr(255, 255, 255);
+const cv::Scalar kBlackBgr(0, 0, 0);
+const cv::Scalar kNoticeRedBgr(0x3C, 0x4C, 0xE7);
+
+std::string metersLabel(double dist) {
+    std::array<char, 24> buf{};
+    const int meters = static_cast<int>(std::round(dist));
+    const auto [end, ec] = std::to_chars(buf.data(), buf.data() + buf.size() - 1, meters);
+    if (ec != std::errc{}) return std::to_string(meters) + "m";
+    *end = 'm';
+    return std::string(buf.data(), static_cast<std::size_t>((end + 1) - buf.data()));
+}
+
 AssistHudLayout assistHudLayout(const RegionManager& regions, double scale) {
     return distancePanelLayout(regions.getRealRegion("minimap_region"), regions.geometry().desktop, scale);
 }
@@ -26,12 +40,22 @@ const std::array<std::string, 4>& panelColorNames() {
     return names;
 }
 
-std::array<cv::Scalar, 4> resolvePanelBgr(const std::unordered_map<std::string, std::string>& hex) {
+std::unordered_map<std::string, cv::Scalar> resolveMarkerBgrMap(
+    const std::unordered_map<std::string, std::string>& hex) {
+    std::unordered_map<std::string, cv::Scalar> out;
+    out.reserve(hex.size());
+    for (const auto& [name, code] : hex) {
+        out.emplace(name, hexToBgr(code));
+    }
+    return out;
+}
+
+std::array<cv::Scalar, 4> resolvePanelBgr(const std::unordered_map<std::string, cv::Scalar>& bgr_map) {
     std::array<cv::Scalar, 4> out{};
     const auto& names = panelColorNames();
     for (std::size_t i = 0; i < names.size(); ++i) {
-        const auto it = hex.find(names[i]);
-        out[i] = hexToBgr(it != hex.end() ? it->second : "#FFFFFF");
+        const auto it = bgr_map.find(names[i]);
+        out[i] = it != bgr_map.end() ? it->second : kWhiteBgr;
     }
     return out;
 }
@@ -166,39 +190,39 @@ AssistDisplayStyle SpecialAssistants::resolveDisplayStyle(CachedDisplayConfig& c
     const double raw_size = cache.has_text_size ? cache.raw_text_size : static_cast<double>(fallback_text_size);
     return {cache.panel_scale, static_cast<int>(std::round(std::clamp(raw_size, 12.0, 28.0))), cache.text_alpha};
 }
-void SpecialAssistants::drawRocket(const DistanceMap& dists, const std::unordered_map<std::string, std::string>& hex,
+void SpecialAssistants::drawRocket(const DistanceMap& dists,
+                                   const std::unordered_map<std::string, cv::Scalar>& bgr_map,
                                    const AssistDisplayStyle& style, std::vector<OverlayCommand>& cmds) {
     const int width = regions_.screenWidth(), height = regions_.screenHeight();
     const double cx = width / 2., cy = height / 2.;
-    cmds.push_back({OverlayCommand::Type::Line, cx, cy, cx, height * .9, 0, "", hexToBgr("#FFFFFF"), 1, 18, 255});
+    cmds.push_back({OverlayCommand::Type::Line, cx, cy, cx, height * .9, 0, "", kWhiteBgr, 1, 18, 255});
     const double font = style.text_size;
     const int alpha = style.text_alpha;
     for (const auto& [color, distance] : dists) {
         const auto mark = rocketRulerMark(width, height, distance, ballistics_.rocketRatio(distance));
         if (!mark)
             continue;
-        const auto hex_it = hex.find(color);
-        const auto bgr = hexToBgr(hex_it != hex.end() ? hex_it->second : "#FFFFFF");
+        const auto bgr_it = bgr_map.find(color);
+        const auto& bgr = bgr_it != bgr_map.end() ? bgr_it->second : kWhiteBgr;
         cmds.push_back({OverlayCommand::Type::Line, mark->x - 28, mark->y, mark->x + 28, mark->y, 0, "", bgr, 2});
         cmds.push_back({OverlayCommand::Type::Text, mark->x + 36, mark->y - 10, 0, 0, 0,
-                        std::to_string(static_cast<int>(std::round(distance))) + "m", bgr, 1, font, alpha});
+                        metersLabel(distance), bgr, 1, font, alpha});
     }
 }
 
 void SpecialAssistants::drawScopedRuler(ScopedWeapon weapon, CrosshairTracker& tracker, const DistanceMap& dists,
-                                        const std::unordered_map<std::string, std::string>& hex,
+                                        const std::unordered_map<std::string, cv::Scalar>& bgr_map,
                                         const AssistDisplayStyle& style, std::vector<OverlayCommand>& cmds) {
     const bool crossbow = weapon == ScopedWeapon::Crossbow;
     const auto tracked = tracker.sample(crosshair_epoch_.load());
     if (!tracked) {
-        drawCenterNotice(crossbow ? "未找到十字弩准星" : "未找到VSS准星", "#E74C3C", cmds);
+        drawCenterNotice(crossbow ? "未找到十字弩准星" : "未找到VSS准星", kNoticeRedBgr, cmds);
         return;
     }
     const double cx = tracked->x - regions_.screenLeft(), cy = tracked->y - regions_.screenTop();
     if (crossbow) {
-        const auto black = hexToBgr("#000000");
-        cmds.push_back({OverlayCommand::Type::Line, cx - 7, cy - 7, cx + 7, cy + 7, 0, "", black, 2});
-        cmds.push_back({OverlayCommand::Type::Line, cx - 7, cy + 7, cx + 7, cy - 7, 0, "", black, 2});
+        cmds.push_back({OverlayCommand::Type::Line, cx - 7, cy - 7, cx + 7, cy + 7, 0, "", kBlackBgr, 2});
+        cmds.push_back({OverlayCommand::Type::Line, cx - 7, cy + 7, cx + 7, cy - 7, 0, "", kBlackBgr, 2});
     }
     const double font = style.text_size;
     const int alpha = style.text_alpha;
@@ -209,27 +233,26 @@ void SpecialAssistants::drawScopedRuler(ScopedWeapon weapon, CrosshairTracker& t
                      : vssRulerMark(regions_.screenHeight(), cx, cy, distance, ballistics_.vssDrop(distance));
         if (!mark)
             continue;
-        const auto hex_it = hex.find(color);
-        const auto bgr = hexToBgr(hex_it != hex.end() ? hex_it->second : "#FFFFFF");
+        const auto bgr_it = bgr_map.find(color);
+        const auto& bgr = bgr_it != bgr_map.end() ? bgr_it->second : kWhiteBgr;
         cmds.push_back({OverlayCommand::Type::Line, cx - length, mark->y, cx + length, mark->y, 0, "", bgr, 2});
         cmds.push_back({OverlayCommand::Type::Text, cx + length + 8, mark->y - (crossbow ? 10 : 9), 0, 0, 0,
-                        std::to_string(static_cast<int>(std::round(distance))) + "m", bgr, 1, font, alpha});
+                        metersLabel(distance), bgr, 1, font, alpha});
     }
 }
 
-void SpecialAssistants::drawCenterNotice(const std::string& text, const std::string& color_hex,
+void SpecialAssistants::drawCenterNotice(const std::string& text, const cv::Scalar& bgr,
                                          std::vector<OverlayCommand>& cmds) const {
     const double box_w = 300.0;
     const double box_h = 42.0;
     const double box_x = regions_.screenWidth() / 2.0 - box_w / 2.0;
     const double box_y = regions_.screenHeight() * 0.8 - box_h;
-    const auto bgr = hexToBgr(color_hex);
     cmds.push_back(
         {OverlayCommand::Type::RoundedRect, box_x, box_y, box_x + box_w, box_y + box_h, 10, "", bgr, 0, 18, 89});
     cmds.push_back(
         {OverlayCommand::Type::RoundedRect, box_x, box_y, box_x + box_w, box_y + box_h, 10, "", bgr, 2, 18, 204});
     cmds.push_back({OverlayCommand::Type::TextCenter, box_x, box_y, box_x + box_w, box_y + box_h, 0, text,
-                    hexToBgr("#FFFFFF"), 1, 18, 255});
+                    kWhiteBgr, 1, 18, 255});
 }
 
 void SpecialAssistants::drawDistancePanelRow(const DistanceMap& dists, const ElevationMap& elevs,
@@ -257,11 +280,11 @@ void SpecialAssistants::drawDistancePanelRow(const DistanceMap& dists, const Ele
             text = "距离过近";
             fill_alpha = 51;
         } else if (dist > 0.0 && !has_elevation) {
-            text = std::to_string(static_cast<int>(std::round(dist))) + "m";
+            text = metersLabel(dist);
             fill_alpha = 128;
             font_size = active_font_size;
         } else if (true_dist > 0.0) {
-            text = std::to_string(static_cast<int>(std::round(true_dist))) + "m";
+            text = metersLabel(true_dist);
             fill_alpha = 179;
             font_size = active_font_size;
         }
@@ -279,7 +302,8 @@ void SpecialAssistants::run() {
     CrosshairTracker tracker(regions_, services_.capture);
     bool idle_cleared = true;
     std::unordered_map<std::string, std::string> hex;
-    std::array<cv::Scalar, 4> panel_bgr = resolvePanelBgr(hex);
+    std::unordered_map<std::string, cv::Scalar> bgr_map = resolveMarkerBgrMap(hex);
+    std::array<cv::Scalar, 4> panel_bgr = resolvePanelBgr(bgr_map);
     std::uint64_t local_hex_revision = 0;
     CachedDisplayConfig display_cache;
     while (!stopped_.load() && !worker_.stopRequested()) {
@@ -321,8 +345,10 @@ void SpecialAssistants::run() {
                         }
                     }
                 }
-                if (hex_updated)
-                    panel_bgr = resolvePanelBgr(hex);
+                if (hex_updated) {
+                    bgr_map = resolveMarkerBgrMap(hex);
+                    panel_bgr = resolvePanelBgr(bgr_map);
+                }
                 const bool needs_distances = mortar || rocket || vss || crossbow;
                 if (!needs_distances) {
                     tracker.clear();
@@ -353,12 +379,12 @@ void SpecialAssistants::run() {
                                              layout.large_y, layout.box_w, layout.box_h, layout.spacing, cmds, true);
                 }
                 if (rocket)
-                    drawRocket(dists, hex, resolveDisplayStyle(display_cache, 18), cmds);
+                    drawRocket(dists, bgr_map, resolveDisplayStyle(display_cache, 18), cmds);
                 if (vss)
-                    drawScopedRuler(ScopedWeapon::Vss, tracker, dists, hex, resolveDisplayStyle(display_cache, 16),
+                    drawScopedRuler(ScopedWeapon::Vss, tracker, dists, bgr_map, resolveDisplayStyle(display_cache, 16),
                                     cmds);
                 if (crossbow)
-                    drawScopedRuler(ScopedWeapon::Crossbow, tracker, dists, hex, resolveDisplayStyle(display_cache, 16),
+                    drawScopedRuler(ScopedWeapon::Crossbow, tracker, dists, bgr_map, resolveDisplayStyle(display_cache, 16),
                                     cmds);
                 publication_.publishIfLatest(ticket, [&] {
                     overlay_.setCommands(std::move(cmds));

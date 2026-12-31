@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 namespace pubg {
 
@@ -38,6 +39,9 @@ public:
     // 投掷物：根据距离返回捏雷/释放计时。
     // ThrowablesAssistant 会用它决定自动松开左键的时间。
     double throwableCookTime(double distance, int throw_mode = 0) const;
+
+    // 投掷物：单次快照同时采样抬高比例与瞬爆时间，避免 100 Hz 渲染时重复加锁。
+    [[nodiscard]] std::pair<double, double> throwableElevationAndCook(double distance, int throw_mode = 0) const;
 
     // 迫击炮：根据小地图水平距离和垂直测高比例估算真实打击距离。
     // 读取 mortar_config.a_param/b_param；这是 Python 版高低差修正的简化迁移。

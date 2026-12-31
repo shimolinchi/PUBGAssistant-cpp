@@ -101,9 +101,10 @@ void RoundedButton::paintEvent(QPaintEvent*) {
         bg = g_hover;
     }
 
+    static const QColor kWarningRed(0xEF, 0x44, 0x44);
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
-    painter.setPen(QPen(warning_ ? QColor("#EF4444") : g_border, warning_ ? 2 : 1));
+    painter.setPen(QPen(warning_ ? kWarningRed : g_border, warning_ ? 2 : 1));
     painter.setBrush(bg);
     const QRectF box = rect().adjusted(0.5, 0.5, -0.5, -0.5);
     painter.drawRoundedRect(box, radius_, radius_);
@@ -113,7 +114,7 @@ void RoundedButton::paintEvent(QPaintEvent*) {
     painter.drawText(rect(), Qt::AlignCenter, text());
     if (warning_) {
         painter.setFont(warn_font_);
-        painter.setPen(QColor("#EF4444"));
+        painter.setPen(kWarningRed);
         painter.drawText(rect().adjusted(0, 0, -8, 0), Qt::AlignRight | Qt::AlignVCenter, QStringLiteral("!"));
     }
 }
